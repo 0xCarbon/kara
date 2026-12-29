@@ -165,7 +165,6 @@ go_test(
     embed = [":lisafs"],
 )
 
-
 # golden_corpus exposes the ABI golden vectors (real go_marshal outputs) for
 # the conformance test, the fuzz seed corpus, and the testsuite wire replay.
 filegroup(
@@ -201,7 +200,6 @@ go_test(
     ],
 )
 
-
 go_test(
     name = "fuzz_test",
     size = "medium",
@@ -224,14 +222,14 @@ sh_test(
     name = "plain_go_import_test",
     srcs = ["plain_go_import_test.sh"],
     args = [
-        "$(location //:gopath)",
-        "$(location //:go.mod)",
-        "$(location //:go.sum)",
+        "$(rootpath //:gopath)",
+        "$(rootpath //:go.mod)",
+        "$(rootpath //:go.sum)",
     ],
     data = [
-        "//:gopath",
         "//:go.mod",
         "//:go.sum",
+        "//:gopath",
     ],
     tags = [
         "manual",

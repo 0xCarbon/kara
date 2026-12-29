@@ -98,7 +98,7 @@ func (s *Sandbox) startFDParking(conf *config.Config, spec *specs.Spec, files pa
 	started := make(chan struct{})
 	go func() {
 		defer close(started)
-		if err := s.spawnFDParking(sidecarSocket, predicates, files); err != nil {
+		if err := s.spawnFDParking(conf, sidecarSocket, predicates, files); err != nil {
 			log.Warningf("PERF: FD parking: cannot start sidecar %q: %v. This slows down gVisor sandbox teardown, and ends the host CPU idle state cap if there is one.", gvisorbinaries.FDParking.Name, err)
 		}
 		if sidecarSocket != nil {
@@ -114,7 +114,7 @@ func (s *Sandbox) startFDParking(conf *config.Config, spec *specs.Spec, files pa
 // spawnFDParking starts the FD parking sidecar.
 // `socket` is its end of the socket from the Sentry, or nil.
 // `predicates` describe the FDs that it takes from the Sentry.
-func (s *Sandbox) spawnFDParking(socket *os.File, predicates []string, files parkedFDs) error {
+func (s *Sandbox) spawnFDParking(conf *config.Config, socket *os.File, predicates []string, files parkedFDs) error {
 	pidfd, err := specutils.OpenProcess(s.Pid.Load(), s.PidIdentity)
 	if err != nil {
 		return fmt.Errorf("cannot open sandbox process: %w", err)
@@ -139,7 +139,7 @@ func (s *Sandbox) spawnFDParking(socket *os.File, predicates []string, files par
 	for _, f := range files {
 		fds = append(fds, f.Fd())
 	}
-	pid, err := gvisorbinaries.FDParking.ForkExec(gvisorbinaries.Options{
+	pid, err := gvisorbinaries.ForConfig(conf).ForkExec(&gvisorbinaries.FDParking, gvisorbinaries.Options{
 		Argv:  append([]string{gvisorbinaries.FDParking.Name, strconv.Itoa(len(files))}, predicates...),
 		Files: fds,
 		// The sidecar must outlive this process and not die with its session.

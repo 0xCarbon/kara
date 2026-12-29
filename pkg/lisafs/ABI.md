@@ -1,9 +1,7 @@
 # LISAFS Wire Protocol ABI — Version 1 (frozen)
 
 This document is the byte-level contract of the LISAFS protocol implemented by
-`pkg/lisafs` (client) and served by `runsc/fsgofer` and third-party gofers
-(the reference external consumer is Oca's hand-rolled server in
-`oca/gofer/lisafs_wire.go`). It is **machine-checked**: `abi_conformance_test.go`
+`pkg/lisafs` (client) and served by `runsc/gofer/fs` and third-party gofers. It is **machine-checked**: `abi_conformance_test.go`
 pins every size and offset asserted below and replays golden bytes produced by
 the real `go_marshal` code in `testdata/golden/`. If this document and the code
 disagree, the code is wrong *or the ABI was broken* — either way CI must fail.
@@ -37,6 +35,7 @@ disagree, the code is wrong *or the ABI was broken* — either way CI must fail.
 * `SizedString` = `u16 length + raw bytes` (not NUL terminated, not u32).
 * `StringArray` = `u16 count + count × SizedString`.
 * `FdArray` = `u16 count + count × u64 FDID`.
+* `GIDArray` = `u32 count + count × u32 GID` (`u32` count because a process may hold up to `NGROUPS_MAX = 65536` supplementary groups).
 * Dynamic trailing buffers (e.g. `PWriteReq.Buf`) follow their length field
   with **no trailing padding** (`PWriteReq` = `u64 Offset + u64 FD +
   u32 NumBytes + NumBytes bytes`, size `20 + len(Buf)`; contrast the fixed

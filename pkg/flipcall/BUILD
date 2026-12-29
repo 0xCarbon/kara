@@ -12,9 +12,9 @@ go_library(
         "flipcall_unsafe.go",
         "futex_linux.go",
         "futex_stub.go",
-        "seam.go",
         "io.go",
         "packet_window.go",
+        "seam.go",
     ],
     importpath = "gvisor.dev/gvisor/pkg/flipcall",
     visibility = ["//visibility:public"],
@@ -32,7 +32,7 @@ go_test(
     name = "flipcall_layout_test",
     size = "small",
     srcs = ["flipcall_layout_test.go"],
-    library = ":flipcall",
+    embed = [":flipcall"],
 )
 
 go_test(
@@ -40,6 +40,7 @@ go_test(
     size = "small",
     srcs = [
         "flipcall_example_test.go",
+        "flipcall_layout_test.go",
         "flipcall_test.go",
     ],
     embed = [":flipcall"],

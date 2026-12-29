@@ -1907,7 +1907,7 @@ func donateProcUmounter(conf *config.Config, donations *donation.Agency) error {
 		return nil
 	}
 	b := &gvisorbinaries.ProcUmounter
-	p, err := b.Path()
+	p, err := gvisorbinaries.ForConfig(conf).Path(b)
 	if err != nil {
 		return fmt.Errorf("sidecar %q not usable: %w", b.Name, err)
 	}

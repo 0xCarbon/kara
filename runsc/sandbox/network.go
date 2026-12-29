@@ -768,14 +768,15 @@ func (s *Sandbox) startProxy(conf *config.Config, spec *specs.Spec, udsHost *os.
 		}
 	}
 
-	binPath, err := gvisorbinaries.Netgofer.Path()
+	resolver := gvisorbinaries.ForConfig(conf)
+	binPath, err := resolver.Path(&gvisorbinaries.Netgofer)
 	if err != nil {
 		return fmt.Errorf("locating netgofer binary: %w", err)
 	}
 
 	cmd := exec.Command(binPath, conf.ToFlags()...)
 	cmd.Dir = "/"
-	cmd.Env = gvisorbinaries.WithEnforceRelease(slices.DeleteFunc(os.Environ(), func(env string) bool { return strings.HasPrefix(env, "GOMAXPROCS=") }))
+	cmd.Env = resolver.WithEnforceRelease(slices.DeleteFunc(os.Environ(), func(env string) bool { return strings.HasPrefix(env, "GOMAXPROCS=") }))
 	cmd.SysProcAttr = &unix.SysProcAttr{
 		Setsid: true,
 	}

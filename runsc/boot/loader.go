@@ -2583,6 +2583,9 @@ func newRootNetworkNamespace(conf *config.Config, clock tcpip.Clock, userns *aut
 		if conf.AllowPacketEndpointWrite {
 			return nil, nil, fmt.Errorf("--egress-fd is incompatible with --allow-packet-socket-write (ungated packet-socket egress)")
 		}
+		if conf.Netgofer.AllowLoopback() {
+			return nil, nil, fmt.Errorf("--egress-fd is incompatible with --netgofer=proxy-loopback (ungated loopback egress)")
+		}
 	}
 	// Create an empty network stack because the network namespace may be empty at
 	// this point. Netns is configured before Run() is called. Netstack is

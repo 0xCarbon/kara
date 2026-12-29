@@ -285,6 +285,11 @@ func TestEgressGateConfigRejections(t *testing.T) {
 			conf: &config.Config{Network: config.NetworkSandbox, AllowPacketEndpointWrite: true},
 			want: "--allow-packet-socket-write",
 		},
+		{
+			name: "netgofer proxy-loopback",
+			conf: &config.Config{Network: config.NetworkSandbox, Netgofer: config.NetgoferModeProxyLoopback},
+			want: "--netgofer=proxy-loopback",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

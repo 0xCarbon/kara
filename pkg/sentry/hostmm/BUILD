@@ -32,5 +32,13 @@ go_test(
     size = "small",
     srcs = ["mseal_test.go"],
     embed = [":hostmm"],
-    deps = ["@org_golang_x_sys//unix:go_default_library"],
+    deps = select({
+        "@io_bazel_rules_go//go/platform:android": [
+            "@org_golang_x_sys//unix:go_default_library",
+        ],
+        "@io_bazel_rules_go//go/platform:linux": [
+            "@org_golang_x_sys//unix:go_default_library",
+        ],
+        "//conditions:default": [],
+    }),
 )

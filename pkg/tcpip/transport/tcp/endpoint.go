@@ -396,8 +396,8 @@ type Endpoint struct {
 	// mid-L7-hold: the gate session cannot be replayed across a checkpoint,
 	// so the flow must terminate at restore regardless of live-migration
 	// mode (fail closed; no buffered prefix may escape unclassified).
-	egressL7Terminate bool `state:"nosave"`
-	lastErrorMu lastErrorMutex `state:"nosave"`
+	egressL7Terminate bool           `state:"nosave"`
+	lastErrorMu       lastErrorMutex `state:"nosave"`
 
 	// lastError is the last error reported by the endpoint.
 	// +checklocks:lastErrorMu

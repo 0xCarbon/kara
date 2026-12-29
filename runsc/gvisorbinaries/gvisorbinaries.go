@@ -139,6 +139,7 @@ func (r Resolver) dir() (string, error) {
 	}
 	return DirForExecutable(r.executablePath)
 }
+
 // WithEnforceRelease returns envv with `GVISOR_ENFORCE_RELEASE` set for
 // sidecar processes. Exec and ForkExec apply it automatically
 // Callers that spawn a sidecar through other means (manual `exec.Cmd`)

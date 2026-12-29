@@ -18,7 +18,37 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"gvisor.dev/gvisor/runsc/config"
 )
+
+func TestForConfigExecutablePath(t *testing.T) {
+	t.Setenv(sidecarBinariesDirEnv, "")
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "runsc")
+	if err := os.WriteFile(exe, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sidecarDir := filepath.Join(dir, binDirName)
+	if err := os.Mkdir(sidecarDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range []*Binary{&ProcUmounter, &Netgofer, &FDParking} {
+		p := filepath.Join(sidecarDir, b.Name)
+		if err := os.WriteFile(p, nil, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	conf := &config.Config{ExecutablePath: exe}
+	r := ForConfig(conf)
+	for _, b := range []*Binary{&ProcUmounter, &Netgofer, &FDParking} {
+		got, err := r.Path(b)
+		want := filepath.Join(sidecarDir, b.Name)
+		if err != nil || got != want {
+			t.Fatalf("ForConfig(%q).Path(%q) = %q, %v; want %q", exe, b.Name, got, err, want)
+		}
+	}
+}
 
 func TestDirForExecutable(t *testing.T) {
 	for _, name := range []string{"Adjacent", "LinkTarget", "LinkNeighbor", "Override", "Missing"} {

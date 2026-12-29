@@ -833,7 +833,6 @@ func testStateAfterInitKilled(t *testing.T, conf *config.Config, restored bool) 
 	}
 }
 
-
 // TestPortForwardDialProbe exercises the minimum host-to-sandbox dial
 // surface used for health probes without exec-in-sandbox (wave-04):
 // Container.PortForward donates one file descriptor and the sandbox splices

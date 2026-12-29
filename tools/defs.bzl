@@ -274,7 +274,7 @@ def go_library(name, srcs, deps = [], imports = [], stateify = True, force_add_s
             for suffix in state_sets.keys()
         ]
 
-        if force_add_state_pkg or "//pkg/state" not in all_deps:
+        if force_add_state_pkg or type(all_deps) != "list" or "//pkg/state" not in all_deps:
             all_deps = all_deps + ["//pkg/state"]
 
     if marshal:
