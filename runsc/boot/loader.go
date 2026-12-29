@@ -2582,7 +2582,10 @@ func (l *Loader) WaitExit() linux.WaitStatus {
 
 func validateEgressGateTaskCaps(caps *auth.TaskCapabilities) error {
 	if caps == nil {
-		return nil
+		// auth.NewUserCredentials interprets a nil TaskCapabilities as granting
+		// all capabilities (including CAP_NET_ADMIN), so an egress-gated
+		// sandbox must require an explicit capability set.
+		return fmt.Errorf("--egress-fd requires explicit exec capabilities without CAP_NET_ADMIN")
 	}
 	netAdmin := auth.CapabilitySetOf(linux.CAP_NET_ADMIN)
 	if (caps.BoundingCaps|caps.EffectiveCaps|caps.InheritableCaps|caps.PermittedCaps|caps.AmbientCaps)&netAdmin != 0 {

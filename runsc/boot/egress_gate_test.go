@@ -365,6 +365,7 @@ func TestEgressGateSubcontainerExecAndRestoreRejectCapNetAdmin(t *testing.T) {
 		name string
 		caps *auth.TaskCapabilities
 	}{
+		{"nil", nil},
 		{"Bounding", &auth.TaskCapabilities{BoundingCaps: netAdmin}},
 		{"Effective", &auth.TaskCapabilities{EffectiveCaps: netAdmin}},
 		{"Inheritable", &auth.TaskCapabilities{InheritableCaps: netAdmin}},
@@ -379,6 +380,25 @@ func TestEgressGateSubcontainerExecAndRestoreRejectCapNetAdmin(t *testing.T) {
 		})
 	}
 
+	// Empty non-nil TaskCapabilities must pass the gate check on a gated loader
+	// (reaching the next lifecycle check instead of failing on capabilities).
+	if _, err := l.executeAsync(&control.ExecArgs{ContainerID: "sub", Capabilities: &auth.TaskCapabilities{}}); err == nil || !strings.Contains(err.Error(), "not started") {
+		t.Fatalf("executeAsync(empty non-nil) error = %v, want container-not-started (not CAP_NET_ADMIN)", err)
+	}
+
+	// Ungated loader must continue accepting nil TaskCapabilities.
+	ungated := &Loader{
+		root:          containerInfo{conf: &config.Config{}},
+		processes:     map[execID]*execProcess{{cid: "sub"}: {}},
+		failedToStart: make(map[string]struct{}),
+	}
+	if _, err := ungated.executeAsync(&control.ExecArgs{ContainerID: "sub", Capabilities: nil}); err == nil || !strings.Contains(err.Error(), "not started") {
+		t.Fatalf("ungated executeAsync(nil) error = %v, want container-not-started", err)
+	}
+
+	if err := validateEgressGateTaskCaps(&auth.TaskCapabilities{}); err != nil {
+		t.Fatalf("validateEgressGateTaskCaps(empty) rejected: %v", err)
+	}
 	if err := validateEgressGateTaskCaps(&auth.TaskCapabilities{EffectiveCaps: auth.CapabilitySetOf(linux.CAP_NET_BIND_SERVICE)}); err != nil {
 		t.Fatalf("validateEgressGateTaskCaps rejected non-admin cap: %v", err)
 	}
@@ -390,10 +410,24 @@ func TestEgressGateSubcontainerExecAndRestoreRejectCapNetAdmin(t *testing.T) {
 	}
 
 	proc := &control.Proc{CheckExec: l.checkExecCaps}
-	if _, _, _, err := control.ExecAsync(proc, &control.ExecArgs{
-		Capabilities: &auth.TaskCapabilities{PermittedCaps: netAdmin},
-	}); err == nil || !strings.Contains(err.Error(), "CAP_NET_ADMIN") {
-		t.Fatalf("control.ExecAsync error = %v, want CAP_NET_ADMIN rejection", err)
+	for _, tc := range []struct {
+		name string
+		caps *auth.TaskCapabilities
+	}{
+		{"nil", nil},
+		{"Permitted", &auth.TaskCapabilities{PermittedCaps: netAdmin}},
+	} {
+		t.Run("control.ExecAsync/"+tc.name, func(t *testing.T) {
+			if _, _, _, err := control.ExecAsync(proc, &control.ExecArgs{Capabilities: tc.caps}); err == nil || !strings.Contains(err.Error(), "CAP_NET_ADMIN") {
+				t.Fatalf("control.ExecAsync(%s) error = %v, want CAP_NET_ADMIN rejection", tc.name, err)
+			}
+		})
+	}
+	if err := ungated.checkExecCaps(&control.ExecArgs{Capabilities: nil}); err != nil {
+		t.Fatalf("ungated checkExecCaps(nil) = %v, want nil", err)
+	}
+	if err := l.checkExecCaps(&control.ExecArgs{Capabilities: &auth.TaskCapabilities{}}); err != nil {
+		t.Fatalf("gated checkExecCaps(empty) = %v, want nil", err)
 	}
 }
 
