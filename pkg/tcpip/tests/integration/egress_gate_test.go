@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // Package egressgate_test exercises the stack-level egress gate
-// (stack.Options.EgressGate, Oca #447): TCP connect admission, the L7
+// (stack.Options.EgressGate): TCP connect admission, the L7
 // prefix-mirroring hold/release state machine, UDP datagram gating, and the
 // stock (nil gate) behavior.
 package egressgate_test

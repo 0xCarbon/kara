@@ -183,8 +183,8 @@ func TestCheckpointCleansImageWhenSandboxDies(t *testing.T) {
 // TestCheckpointRestorePassFDDonation verifies the restored stdio / pass-FD
 // re-donation contract (wave-04): host resources that back guest descriptors
 // are keyed at save time by (container name, descriptor number) and are
-// re-bound at restore to NEWLY donated host files. oca's suspend tier depends
-// on this to swap a saved init's stdio for a fresh full-duplex endpoint.
+// re-bound at restore to NEWLY donated host files. Embedder suspend tiers
+// depend on this to swap a saved init's stdio for a fresh full-duplex endpoint.
 //
 // The container's guest fd 3 is a host pipe read-end via Args.PassFiles. The
 // container is checkpointed while blocked reading fd 3; the restore donates a

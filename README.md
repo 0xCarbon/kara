@@ -2,7 +2,7 @@
 
 # Kara
 
-**The sandbox kernel for [`oca`](https://github.com/0xCarbon/oca) — a [`gVisor`](https://github.com/google/gvisor) fork with runtime integrations and groundwork for future host ports.**
+**A [`gVisor`](https://github.com/google/gvisor) fork with external-gofer, egress/ingress, and checkpoint/restore integrations for sandbox embedders.**
 
 *Kara — Tupi-Guarani for skin, bark, husk: the layer that wraps and protects what lives inside.*
 
@@ -24,8 +24,9 @@
 
 Kara is 0xCarbon's fork of [gVisor](https://github.com/google/gvisor), the
 user-space kernel that implements the Linux system surface and isolates
-workloads from the host. The fork's mission: serve as the **sandbox kernel
-for the [`oca`](https://github.com/0xCarbon/oca) agent runtime**. Running
+workloads from the host. The fork's mission: serve as an **embeddable sandbox
+kernel with external-gofer, egress-gate, ingress-relay, and checkpoint/restore
+integrations**. Running
 sandboxes currently requires **Linux**. Interfaces and compilation stubs prepare
 selected packages for future macOS and Windows backends; those backends and
 their isolation boundaries are not implemented.
@@ -60,13 +61,11 @@ rebasable (see [Fork delta](#fork-delta) and
   and selected Darwin compilation checks. Capability descriptions do not replace
   kernel or permission checks, and LISAFS still uses its concrete Linux paths.
 
-## Kara and oca
+## Embedder Architecture
 
-[`oca`](https://github.com/0xCarbon/oca) is the agent sandbox runtime that
-consumes Kara: it drives `runsc` with donated gofer FDs and an egress gate,
-and suspends/resumes agents through checkpoint/restore. Oca owns the agent
-lifecycle; Kara owns the kernel it runs on. The end state: **oca builds
-against Kara master with zero ocadiff patches**.
+External sandbox runtimes consume Kara by driving `runsc` with donated gofer
+FDs (`--io-fds`), an egress gate (`--egress-fd`), and a host ingress relay
+(`--ingress-fd`), and suspending/resuming workloads through checkpoint/restore.
 
 ## Getting started
 

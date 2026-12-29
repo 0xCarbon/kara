@@ -138,7 +138,7 @@ type Stack struct {
 	// TODO(gvisor.dev/issue/4595): S/R this field.
 	tables *IPTables `state:"nosave"`
 
-	// egressGate, when non-nil, gates outbound TCP/UDP flows (Oca #447).
+	// egressGate, when non-nil, gates outbound TCP/UDP flows.
 	egressGate EgressGate `state:"nosave"`
 
 	// egressGated records that this stack was created with an egress gate
@@ -322,7 +322,7 @@ type Options struct {
 
 	// EgressGate, when non-nil, is consulted before every outbound TCP
 	// connect and every outbound UDP datagram; returning a non-nil error
-	// denies the flow. Oca #447: the patched-runsc netstack egress gate.
+	// denies the flow (netstack egress gate).
 	EgressGate EgressGate
 }
 
@@ -2739,7 +2739,7 @@ func (s *Stack) IPTables() *IPTables {
 // EgressGate is consulted by the netstack before an outbound TCP connect,
 // before each outbound UDP datagram, and before releasing the initial payload
 // of an admitted outbound TCP flow when set via Options.EgressGate. Returning a
-// non-nil tcpip.Error denies the flow (Oca #447/#448).
+// non-nil tcpip.Error denies the flow.
 type EgressGate interface {
 	CheckTCP(dst tcpip.FullAddress) tcpip.Error
 	CheckUDP(dst tcpip.FullAddress) tcpip.Error

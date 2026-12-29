@@ -178,7 +178,7 @@ type CreateOptions struct {
 	EgressFile *os.File
 
 	// IngressFile is the AF_UNIX connection to the host-ingress relay that
-	// is re-donated into the sandbox netstack (Oca #541 --ingress-fd).
+	// is re-donated into the sandbox netstack (--ingress-fd).
 	// Consumed on success.
 	IngressFile *os.File
 

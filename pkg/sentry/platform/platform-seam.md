@@ -36,8 +36,7 @@ their seams:
 
 ### 2.1 macOS — Virtualization.framework ("vz" backend)
 
-Per oca's specced deployment (oca `spec/04-SANDBOX.md` §macOS VM mode),
-production sandboxes on macOS are full vz VMs (virtio-fs + vsock +
+On macOS, production sandboxes run as full vz VMs (virtio-fs + vsock +
 gvisor-tap-vsock) and the sentry is NOT the isolation layer there. The seam
 work in this repo serves the other mode: hosting the **sentry itself** on
 macOS (development, tooling, local compute), where the sentry needs:

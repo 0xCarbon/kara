@@ -98,7 +98,7 @@ type Create struct {
 	ioFDs sandboxsetup.IntFlags
 
 	// egressFD is the AF_UNIX FD to the Oca egress flow gate, or -1 when the
-	// egress data path is disabled (Oca #447). Re-donated to the sandbox.
+	// egress data path is disabled. Re-donated to the sandbox.
 	egressFD int
 
 	// ingressFD is the AF_UNIX FD to the host-ingress relay, or -1 when

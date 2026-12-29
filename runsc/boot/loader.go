@@ -2738,7 +2738,7 @@ type sandboxNetstackCreator struct {
 	allowLiveTCPMigration    bool
 	tcpDelayedACK            config.TCPDelayedACK
 	uid                      uniqueid.Provider
-	egressFD                 *int // Oca #447: nil when disabled
+	egressFD                 *int // nil when egress gate is disabled
 	// egressGated persists enforcement added at restore, even when the
 	// original creator had no donated egressFD.
 	egressGated bool

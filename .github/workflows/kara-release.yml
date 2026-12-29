@@ -1,0 +1,76 @@
+name: Kara Release
+
+# Builds //:release (runsc + matching gvisor-bin/ sidecars), packages them
+# into a versioned tarball with SHA-512 checksum, and attaches both to the
+# GitHub Release for kara-* tags.
+
+"on":
+  push:
+    tags:
+      - "kara-*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to package and publish (e.g. kara-20261229.0)"
+        required: true
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & publish kara release (linux-amd64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: ./.github/actions/setup-bazel
+
+      - name: Build //:release
+        run: bazel build //:release
+
+      - name: Package tarball and SHA-512 checksum
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          STAGE="dist/kara-${TAG}-linux-amd64"
+          mkdir -p "${STAGE}"
+          cp -a bazel-bin/release/. "${STAGE}/"
+          chmod +x "${STAGE}/runsc"
+          test -d "${STAGE}/gvisor-bin"
+          test -x "${STAGE}/gvisor-bin/gvisor_sentry"
+          "${STAGE}/runsc" --version
+          "${STAGE}/runsc" help create | grep -q -- 'io-fds'
+          "${STAGE}/runsc" help create | grep -q -- 'egress-fd'
+          "${STAGE}/runsc" help create | grep -q -- 'ingress-fd'
+          "${STAGE}/runsc" help restore | grep -q -- 'io-fds'
+          "${STAGE}/runsc" help restore | grep -q -- 'egress-fd'
+          "${STAGE}/runsc" help restore | grep -q -- 'ingress-fd'
+          "${STAGE}/gvisor-bin/gvisor_sentry" help boot | grep -q -- 'egress-fd'
+          TARBALL="dist/kara-${TAG}-linux-amd64.tar.gz"
+          tar -C "${STAGE}" -czf "${TARBALL}" .
+          (cd dist && sha512sum "kara-${TAG}-linux-amd64.tar.gz" > "kara-${TAG}-linux-amd64.tar.gz.sha512")
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          TARBALL="dist/kara-${TAG}-linux-amd64.tar.gz"
+          CHECKSUM="dist/kara-${TAG}-linux-amd64.tar.gz.sha512"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${TARBALL}" "${CHECKSUM}" --clobber
+          else
+            gh release create "${TAG}" "${TARBALL}" "${CHECKSUM}" \
+              --title "Kara ${TAG}" \
+              --notes "Kara release bundle containing \`runsc\` and matching \`gvisor-bin/\` sidecars."
+          fi

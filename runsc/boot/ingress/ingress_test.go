@@ -181,7 +181,7 @@ func loopback16() [16]byte {
 
 func TestWireFormatGolden(t *testing.T) {
 	// The wire format is frozen and shared byte-for-byte with the oca host
-	// relay (github.com/0xCarbon/oca/network/ingress.go). These are the oca
+	// relay wire format. These are the v1 protocol constants.
 	// golden vectors; any drift here breaks the managed sandbox protocol.
 
 	// OPEN(connID=7, target 127.0.0.1:8080): 24-byte body.

@@ -364,7 +364,7 @@ type Args struct {
 	IOFiles []*os.File
 
 	// EgressFile is the AF_UNIX FD to the Oca egress flow gate, donated to
-	// the sandbox as --egress-fd (Oca #447). Nil when disabled.
+	// the sandbox as --egress-fd. Nil when disabled.
 	EgressFile *os.File
 
 	// IngressFile is the AF_UNIX FD to the host-ingress relay, donated

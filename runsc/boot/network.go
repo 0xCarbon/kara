@@ -442,7 +442,7 @@ func networkProtocol(addr netip.Addr) tcpip.NetworkProtocolNumber {
 	return ipv6.ProtocolNumber
 }
 
-// --- Egress flow gate (Oca #447) ---------------------------------------------
+// --- Egress flow gate -------------------------------------------------------
 //
 // egressGateClient is the Sentry-side client of the Oca egress data path. Oca
 // donates one AF_UNIX stream FD (--egress-fd); for every outbound TCP connect
@@ -457,7 +457,7 @@ func networkProtocol(addr netip.Addr) tcpip.NetworkProtocolNumber {
 // (a reused conn could read flow N's late reply as flow N+1's verdict). The host
 // call deadline includes waiting for other flows, so a slow host cannot create
 // an unbounded queue under the callers' endpoint locks. The wire format mirrors
-// github.com/0xCarbon/oca/network (gate.go) byte-for-byte; the leading version
+// the frozen v1 egress-gate wire format byte-for-byte; the leading version
 // byte makes any drift fail closed instead of misparsing the tuple.
 const (
 	egressGateProtocolVersion = 1
