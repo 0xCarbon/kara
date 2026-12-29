@@ -42,9 +42,12 @@ func (vfs *VirtualFilesystem) NewAnonVirtualDentry(name string) VirtualDentry {
 	}
 }
 
-const (
-	anonfsBlockSize = hostarch.PageSize // via fs/libfs.c:pseudo_fs_fill_super()
+// anonfsBlockSize returns the block size of anonfs, which is the page size.
+func anonfsBlockSize() uint32 {
+	return uint32(hostarch.PageSize)
+}
 
+const (
 	// Mode, UID, and GID for a generic anonfs file.
 	anonFileMode = 0600 // no type is correct
 	anonFileUID  = auth.RootKUID
@@ -98,6 +101,11 @@ type anonDentry struct {
 func (fs *anonFilesystem) Release(ctx context.Context) {
 }
 
+// DrainDentryCache implements FilesystemImpl.DrainDentryCache.
+func (fs *anonFilesystem) DrainDentryCache(ctx context.Context) error {
+	return linuxerr.EOPNOTSUPP
+}
+
 // Sync implements FilesystemImpl.Sync.
 func (fs *anonFilesystem) Sync(ctx context.Context) error {
 	return nil
@@ -118,6 +126,11 @@ func (fs *anonFilesystem) GetDentryAt(ctx context.Context, rp *ResolvingPath, op
 	}
 	if opts.CheckSearchable {
 		return nil, linuxerr.ENOTDIR
+	}
+	if opts.CheckReadable {
+		if err := GenericCheckPermissions(rp.Credentials(), MayRead, anonFileMode, nil, anonFileUID, anonFileGID); err != nil {
+			return nil, err
+		}
 	}
 	// anonDentry no-ops refcounting.
 	return rp.Start(), nil
@@ -193,6 +206,11 @@ func (fs *anonFilesystem) SetStatAt(ctx context.Context, rp *ResolvingPath, opts
 	if !rp.Done() || rp.MustBeDir() {
 		return linuxerr.ENOTDIR
 	}
+	if opts.Stat.Mask&linux.STATX_SIZE != 0 {
+		// Anonymous files are not regular files, so they cannot be
+		// truncated.
+		return linuxerr.EINVAL
+	}
 	// Linux actually permits anon_inode_inode's metadata to be set, which is
 	// visible to all users of anon_inode_inode. We just silently ignore
 	// metadata changes.
@@ -207,7 +225,7 @@ func (fs *anonFilesystem) StatAt(ctx context.Context, rp *ResolvingPath, opts St
 	// See fs/anon_inodes.c:anon_inode_init() => fs/libfs.c:alloc_anon_inode().
 	return linux.Statx{
 		Mask:     linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_NLINK | linux.STATX_UID | linux.STATX_GID | linux.STATX_INO | linux.STATX_SIZE | linux.STATX_BLOCKS,
-		Blksize:  anonfsBlockSize,
+		Blksize:  anonfsBlockSize(),
 		Nlink:    1,
 		UID:      uint32(anonFileUID),
 		GID:      uint32(anonFileGID),
@@ -227,7 +245,7 @@ func (fs *anonFilesystem) StatFSAt(ctx context.Context, rp *ResolvingPath) (linu
 	}
 	return linux.Statfs{
 		Type:      linux.ANON_INODE_FS_MAGIC,
-		BlockSize: anonfsBlockSize,
+		BlockSize: int64(anonfsBlockSize()),
 	}, nil
 }
 
@@ -313,6 +331,25 @@ func (fs *anonFilesystem) IsDescendant(vfsroot, vd VirtualDentry) bool {
 	return vfsroot == vd
 }
 
+// WalkAncestors implements FilesystemImpl.WalkAncestors.
+func (fs *anonFilesystem) WalkAncestors(d *Dentry, visit func(*Dentry) bool) {
+	visit(d)
+}
+
+// CachedChild implements FilesystemImpl.CachedChild.
+func (fs *anonFilesystem) CachedChild(d *Dentry, name string) *Dentry {
+	return nil
+}
+
+// LandlockCheckedOps implements LandlockCheckingFilesystemImpl.LandlockCheckedOps.
+// anonfs performs none of the path operations that Landlock checks, so it
+// declares all of them.
+func (fs *anonFilesystem) LandlockCheckedOps() LandlockOps {
+	return LandlockOpOpen | LandlockOpMkdir | LandlockOpMknod | LandlockOpSymlink |
+		LandlockOpUnlink | LandlockOpRmdir | LandlockOpLink | LandlockOpRename |
+		LandlockOpTruncate
+}
+
 // PrependPath implements FilesystemImpl.PrependPath.
 func (fs *anonFilesystem) PrependPath(ctx context.Context, vfsroot, vd VirtualDentry, b *fspath.Builder) error {
 	b.PrependComponent(fmt.Sprintf("anon_inode:%s", vd.dentry.impl.(*anonDentry).name))
@@ -348,6 +385,11 @@ func (d *anonDentry) InotifyWithParent(ctx context.Context, events, cookie uint3
 // Watches implements DentryImpl.Watches.
 func (d *anonDentry) Watches() *Watches {
 	return &d.watches
+}
+
+// LandlockSlot implements DentryImpl.LandlockSlot.
+func (d *anonDentry) LandlockSlot() LandlockSlot {
+	return nil
 }
 
 // OnZeroWatches implements Dentry.OnZeroWatches.

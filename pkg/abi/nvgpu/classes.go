@@ -70,6 +70,7 @@ const (
 	NV50_P2P                         = 0x0000503b
 	NV50_THIRD_PARTY_P2P             = 0x0000503c
 	NV50_MEMORY_VIRTUAL              = 0x000050a0
+	NV_MNCC_SESSION                  = 0x000077cc
 	GT200_DEBUGGER                   = 0x000083de
 	MPS_COMPUTE                      = 0x0000900e
 	FERMI_TWOD_A                     = 0x0000902d
@@ -108,6 +109,7 @@ const (
 	AMPERE_COMPUTE_A                 = 0x0000c6c0
 	NVC6FA_VIDEO_OFA                 = 0x0000c6fa
 	BLACKWELL_USERMODE_A             = 0x0000c761
+	AMPERE_B                         = 0x0000c797
 	NVC7B0_VIDEO_DECODER             = 0x0000c7b0
 	AMPERE_DMA_COPY_B                = 0x0000c7b5
 	NVC7B7_VIDEO_ENCODER             = 0x0000c7b7
@@ -379,6 +381,15 @@ type NV503C_ALLOC_PARAMETERS struct {
 	Flags uint32
 }
 
+// NV77CC_ALLOC_PARAMETERS is the alloc params type for NV_MNCC_SESSION,
+// from src/common/sdk/nvidia/inc/class/cl77cc.h.
+//
+// +marshal
+type NV77CC_ALLOC_PARAMETERS struct {
+	_             structs.HostLayout
+	CapDescriptor uint64
+}
+
 // NV83DE_ALLOC_PARAMETERS is the alloc params type for GT200_DEBUGGER,
 // from src/common/sdk/nvidia/inc/class/cl83de.h.
 //
@@ -399,6 +410,16 @@ type NV_CTXSHARE_ALLOCATION_PARAMETERS struct {
 	HVASpace Handle
 	Flags    uint32
 	SubctxID uint32
+}
+
+// NV_CTXSHARE_ALLOCATION_PARAMETERS_V620 is the updated version of
+// NV_CTXSHARE_ALLOCATION_PARAMETERS since 620.70.06.
+//
+// +marshal
+type NV_CTXSHARE_ALLOCATION_PARAMETERS_V620 struct {
+	_ structs.HostLayout
+	NV_CTXSHARE_ALLOCATION_PARAMETERS
+	Reserved Handle
 }
 
 // NV_VASPACE_ALLOCATION_PARAMETERS is the alloc params type for
@@ -440,6 +461,29 @@ type NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS struct {
 	EngineType                  uint32
 	BIsCallingContextVgpuPlugin uint8
 	Pad0                        [3]byte
+}
+
+// NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS_V615 is the updated version of
+// NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS since 615.71.09.
+//
+// +marshal
+type NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS_V615 struct {
+	_ structs.HostLayout
+	NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS
+	Reserved      uint32
+	InternalFlags uint32
+}
+
+// NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS_V620 is the updated version of
+// NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS since 620.70.06.
+//
+// +marshal
+type NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS_V620 struct {
+	_ structs.HostLayout
+	NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS
+	Reserved      uint32
+	Reserved2     Handle
+	InternalFlags uint32
 }
 
 // NV_MEMORY_DESC_PARAMS is from

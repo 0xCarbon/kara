@@ -26,10 +26,11 @@ import (
 	"bytes"
 	"fmt"
 	"hash/crc32"
+	"math"
+	"math/bits"
 	"os"
 
 	"golang.org/x/sys/unix"
-
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -89,7 +90,12 @@ const (
 //
 // This is not exhaustive, unused features are not listed.
 const (
-	FeatureIncompatSupported = 0x0
+	FeatureIncompatChunkedFile = 0x4
+	// FeatureIncompatDeviceTable is also Linux's
+	// EROFS_FEATURE_INCOMPAT_COMPR_HEAD2. Image.Inode refuses compressed
+	// inodes by their data layout whatever this bit says.
+	FeatureIncompatDeviceTable = 0x8
+	FeatureIncompatSupported   = FeatureIncompatChunkedFile | FeatureIncompatDeviceTable
 )
 
 // Sizes of on-disk structures in bytes.
@@ -98,7 +104,23 @@ const (
 	InodeCompactSize  = 32
 	InodeExtendedSize = 64
 	DirentSize        = 12
+	BlockMapEntrySize = 4
+	ChunkIndexSize    = 8
+	DeviceSlotSize    = 128
 )
+
+// Chunk formats of chunk-based inodes.
+//
+// Any formats that aren't in ChunkFormatSupported are incompatible with this
+// implementation.
+const (
+	ChunkFormatBlkBits   = 0x001f
+	ChunkFormatIndexes   = 0x0020
+	ChunkFormatSupported = ChunkFormatBlkBits | ChunkFormatIndexes
+)
+
+// NullAddr is the block address of a sparse hole.
+const NullAddr = math.MaxUint32
 
 // SuperBlock represents on-disk superblock.
 //
@@ -125,6 +147,10 @@ type SuperBlock struct {
 	DevTableSlotOff uint16
 	Reserved        [38]uint8
 }
+
+// maxBlockSizeBits caps the block size at 64 KiB, the largest page size of any
+// host that gVisor supports. Linux caps it at the host's own page size.
+const maxBlockSizeBits = 16
 
 // BlockSize returns the block size.
 func (sb *SuperBlock) BlockSize() uint32 {
@@ -193,6 +219,28 @@ type Dirent struct {
 	Reserved uint8
 }
 
+// ChunkIndex represents an on-disk chunk index entry.
+//
+// +marshal
+type ChunkIndex struct {
+	StartBlkHi uint16
+	DeviceID   uint16
+	StartBlkLo uint32
+}
+
+// DeviceSlot represents an on-disk device table entry, which describes one
+// extra device of an image.
+//
+// +marshal
+type DeviceSlot struct {
+	Tag       [64]uint8
+	BlocksLo  uint32
+	UniAddrLo uint32
+	BlocksHi  uint16
+	UniAddrHi uint16
+	Reserved  [52]uint8
+}
+
 // Nid returns the inode number of the inode referenced by this dirent.
 func (d *Dirent) Nid() uint64 {
 	// EROFS on-disk structures are always in little endian.
@@ -207,6 +255,27 @@ type Image struct {
 	src   *os.File `state:"nosave"`
 	bytes []byte   `state:"nosave"`
 	sb    SuperBlock
+
+	// devices are the image's extra devices, in device table order. The data
+	// of each device with blocks is in the image file at its unified address.
+	devices []device `state:"nosave"`
+
+	// deviceIDMask masks the device IDs in chunk indexes.
+	deviceIDMask uint16 `state:"nosave"`
+
+	// totalBlocks is the total number of blocks of the image and its extra
+	// devices.
+	totalBlocks uint64 `state:"nosave"`
+}
+
+// device is an extra device of an image, as the device table describes it.
+type device struct {
+	// uniAddr is the device's first block in the image's unified address
+	// space, or 0 if it has none.
+	uniAddr uint32
+
+	// blocks is the number of blocks of the device.
+	blocks uint32
 }
 
 // OpenImage returns an Image providing access to the contents in the image file src.
@@ -231,6 +300,9 @@ func OpenImage(src *os.File) (*Image, error) {
 	if err := i.initSuperBlock(); err != nil {
 		return nil, err
 	}
+	if err := i.initDevices(); err != nil {
+		return nil, err
+	}
 	cu.Release()
 	return i, nil
 }
@@ -251,9 +323,9 @@ func (i *Image) BlockSize() uint32 {
 	return i.sb.BlockSize()
 }
 
-// Blocks returns the total blocks of this image.
-func (i *Image) Blocks() uint32 {
-	return i.sb.Blocks
+// TotalBlocks returns the total blocks of this image and its extra devices.
+func (i *Image) TotalBlocks() uint64 {
+	return i.totalBlocks
 }
 
 // RootNid returns the root inode number of this image.
@@ -272,16 +344,16 @@ func (i *Image) initSuperBlock() error {
 		return fmt.Errorf("unknown magic: 0x%x", i.sb.Magic)
 	}
 
+	if i.sb.BlockSizeBits < uint8(hostarch.PageShift) || i.sb.BlockSizeBits > maxBlockSizeBits {
+		return fmt.Errorf("unsupported block size bits: %d", i.sb.BlockSizeBits)
+	}
+
 	if err := i.verifyChecksum(); err != nil {
 		return err
 	}
 
 	if featureIncompat := i.sb.FeatureIncompat & ^uint32(FeatureIncompatSupported); featureIncompat != 0 {
 		return fmt.Errorf("unsupported incompatible features detected: 0x%x", featureIncompat)
-	}
-
-	if i.BlockSize()%hostarch.PageSize != 0 {
-		return fmt.Errorf("unsupported block size: 0x%x", i.BlockSize())
 	}
 
 	return nil
@@ -309,6 +381,65 @@ func (i *Image) verifyChecksum() error {
 	}
 
 	return nil
+}
+
+// initDevices reads the image's extra devices from the device table.
+func (i *Image) initDevices() error {
+	i.totalBlocks = uint64(i.sb.Blocks)
+	if i.sb.FeatureIncompat&FeatureIncompatDeviceTable == 0 || i.sb.ExtraDevices == 0 {
+		return nil
+	}
+	n := i.sb.ExtraDevices
+	// Like Linux, ignore device ID bits above those needed to hold n.
+	i.deviceIDMask = uint16(uint32(1)<<bits.Len16(n) - 1)
+	fileBlocks := uint64(len(i.bytes)) >> i.sb.BlockSizeBits
+	i.devices = make([]device, n)
+	for k := range i.devices {
+		var slot DeviceSlot
+		if err := i.unmarshalAt(&slot, (uint64(i.sb.DevTableSlotOff)+uint64(k))*DeviceSlotSize); err != nil {
+			// Refuse the image rather than read the missing slot as zeroes.
+			return fmt.Errorf("slot of extra device %d is past the end of the image file", k+1)
+		}
+		// The high halves of the slot's fields are used only by 48-bit
+		// images, which are refused.
+		//
+		// Unlike Linux, which reads whatever is at a device's unified
+		// addresses, refuse a device whose data isn't in the image file.
+		if slot.BlocksLo != 0 {
+			if slot.UniAddrLo == 0 {
+				return fmt.Errorf("extra device %d has no unified address", k+1)
+			}
+			if end := uint64(slot.UniAddrLo) + uint64(slot.BlocksLo); end > fileBlocks {
+				return fmt.Errorf("extra device %d ends at block %d, past the end of the image file at block %d", k+1, end, fileBlocks)
+			}
+		}
+		i.devices[k] = device{uniAddr: slot.UniAddrLo, blocks: slot.BlocksLo}
+		i.totalBlocks += uint64(slot.BlocksLo)
+	}
+	return nil
+}
+
+// mapDev returns the block of the image file where the n blocks from block blk
+// of device dev start, or false if the image has no device dev or the blocks
+// run past the device's end. Like Linux without backing files, an extra
+// device's blocks are in the image file at the device's unified address.
+//
+// Unlike Linux, which reads whatever is at the unified addresses past a
+// device's end, mapDev refuses blocks past it, which belong to another device
+// or to none. A device whose data is in another file can have a slot with no
+// blocks, so all of its chunks are past its end.
+func (i *Image) mapDev(dev uint16, blk, n uint64) (uint64, bool) {
+	if dev == 0 {
+		return blk, true
+	}
+	if int(dev) > len(i.devices) {
+		return 0, false
+	}
+	d := i.devices[dev-1]
+	if blk+n > uint64(d.blocks) {
+		return 0, false
+	}
+	return uint64(d.uniAddr) + blk, true
 }
 
 // FD returns the host FD of underlying image file.
@@ -471,26 +602,32 @@ func (i *Image) Inode(nid uint64) (Inode, error) {
 	blockSize := uint64(i.BlockSize())
 	inode.blocks = (inode.size + (blockSize - 1)) / blockSize
 
+	// inodeEnd is the end of the inode. Inline data starts there, and the chunk
+	// map starts at the first entry-aligned offset after it. Linux also adds
+	// xattr_isize to inodeSize to find both. Safe to skip here because
+	// XattrCount != 0 is rejected above; revisit if EROFS xattr support is added.
+	inodeEnd := off + uint64(inodeSize)
+
 	switch dataLayout := inode.DataLayout(); dataLayout {
 	case InodeDataLayoutFlatInline:
-		// Inline data follows the inode and must fit within the block that holds
-		// it. The inode itself may straddle a block boundary, so measure the room
-		// from idataOff's offset within its block, not from blockSize-inodeSize.
-		//
-		// Linux also adds xattr_isize to inodeSize when locating the inline data.
-		// Safe to skip here because XattrCount != 0 is rejected above; revisit if
-		// EROFS xattr support is added.
-		idataOff := off + uint64(inodeSize)
+		// Inline data must fit within the block that holds it. The inode itself
+		// may straddle a block boundary, so measure the room from inodeEnd's
+		// offset within its block, not from blockSize-inodeSize.
 		tailSize := inode.size & (blockSize - 1)
-		if tailSize == 0 || (idataOff&(blockSize-1))+tailSize > blockSize {
+		if tailSize == 0 || (inodeEnd&(blockSize-1))+tailSize > blockSize {
 			log.Warningf("Inline data not found or cross block boundary at inode (nid=%v)", nid)
 			return Inode{}, linuxerr.EUCLEAN
 		}
-		inode.idataOff = idataOff
+		inode.idataOff = inodeEnd
 		fallthrough
 
 	case InodeDataLayoutFlatPlain:
 		inode.dataOff = i.sb.BlockAddrToOffset(rawBlockAddr)
+
+	case InodeDataLayoutChunkBased:
+		if err := inode.initChunks(inodeEnd, uint16(rawBlockAddr)); err != nil {
+			return Inode{}, err
+		}
 
 	default:
 		log.Warningf("Unsupported data layout 0x%x at inode (nid=%v)", dataLayout, nid)
@@ -522,6 +659,9 @@ type Inode struct {
 
 	// format is the format of this inode.
 	format uint16
+
+	// chunkFormat is the chunk format of a chunk-based inode.
+	chunkFormat uint16
 
 	// Metadata.
 	mode      uint16
@@ -624,59 +764,158 @@ func (i *Inode) GID() uint32 {
 	return i.gid
 }
 
-// DataOffset returns the data offset of this inode in image file.
-func (i *Inode) DataOffset() (uint64, error) {
-	// TODO: We don't support regular files with inline data yet, which means the image
-	// should be created with the "-E noinline_data" option. The "-E noinline_data" option
-	// was introduced for the DAX feature support in Linux [1].
-	// [1] https://github.com/erofs/erofs-utils/commit/60549d52c3b636f0ddd1d51b0c1517c1dee22595
-	if dataLayout := i.DataLayout(); dataLayout != InodeDataLayoutFlatPlain {
-		log.Warningf("Unsupported data layout 0x%x at inode (nid=%v)", dataLayout, i.Nid())
-		return 0, linuxerr.ENOTSUP
-	}
-	return i.dataOff, nil
-}
-
-// FileRange represents a range of bytes within the image file.
-type FileRange struct {
-	// Off is the offset of the range within the image file.
+// Extent describes a contiguous range of an inode's data.
+type Extent struct {
+	// Off is the offset of the extent within the file.
 	Off uint64
-	// Size is the length of the range in bytes.
-	Size uint64
-	// Bytes is the byte slice of the range within the image file.
-	Bytes []byte
+
+	// Length is the length of the extent in bytes. An extent that reaches
+	// the end of the file extends to a block boundary, except for tail-packed
+	// inline data.
+	Length uint64
+
+	// ImageOff is the offset of the extent's data within the image file. It
+	// is valid only if Mapped is true.
+	ImageOff uint64
+
+	// Mapped is false for a sparse hole, which reads as zeroes.
+	Mapped bool
+
+	// Inline is true for tail-packed inline data, which may be unaligned.
+	Inline bool
 }
 
-// DataRanges returns the ranges within the image file that hold this inode's
-// data, in file order. An inode's data occupies at most two ranges: a run of
-// plain data blocks and, for files with tail-packed inline data, the inline
-// tail. Entries that are not used (or hold no data) have a zero Size.
-func (i *Inode) DataRanges() ([2]FileRange, error) {
-	var ranges [2]FileRange
+// MapBlocks returns the extent containing offset off of this inode's data.
+//
+// Precondition: off < i.Size().
+func (i *Inode) MapBlocks(off uint64) (Extent, error) {
+	var e Extent
 	switch dataLayout := i.DataLayout(); dataLayout {
 	case InodeDataLayoutFlatPlain:
-		ranges[0] = FileRange{Off: i.dataOff, Size: i.size}
+		blockMask := uint64(i.image.BlockSize()) - 1
+		e = Extent{Length: (i.size + blockMask) &^ blockMask, ImageOff: i.dataOff, Mapped: true}
+		if e.Length < i.size {
+			return Extent{}, linuxerr.EUCLEAN
+		}
 
 	case InodeDataLayoutFlatInline:
-		idataSize := i.size & (uint64(i.image.BlockSize()) - 1)
-		ranges[0] = FileRange{Off: i.dataOff, Size: i.size - idataSize}
-		ranges[1] = FileRange{Off: i.idataOff, Size: idataSize}
+		tailOff := i.size &^ (uint64(i.image.BlockSize()) - 1)
+		if off < tailOff {
+			e = Extent{Length: tailOff, ImageOff: i.dataOff, Mapped: true}
+		} else {
+			e = Extent{Off: tailOff, Length: i.size - tailOff, ImageOff: i.idataOff, Mapped: true, Inline: true}
+		}
+
+	case InodeDataLayoutChunkBased:
+		var err error
+		if e, err = i.mapChunks(off); err != nil {
+			return Extent{}, err
+		}
 
 	default:
 		log.Warningf("Unsupported data layout 0x%x at inode (nid=%v)", dataLayout, i.Nid())
-		return [2]FileRange{}, linuxerr.ENOTSUP
+		return Extent{}, linuxerr.ENOTSUP
 	}
-	for j := range ranges {
-		if ranges[j].Size == 0 {
-			continue
-		}
-		bytes, err := i.image.BytesAt(ranges[j].Off, ranges[j].Size)
+	if e.Mapped && !i.image.checkRange(e.ImageOff, e.Length) {
+		log.Warningf("Invalid extent (off: 0x%x, length: 0x%x) at inode (nid=%v)", e.ImageOff, e.Length, i.Nid())
+		return Extent{}, linuxerr.EUCLEAN
+	}
+	return e, nil
+}
+
+// initChunks validates the chunk format of a chunk-based inode and locates its
+// chunk map, which starts at the first entry-aligned offset at or after off.
+func (i *Inode) initChunks(off uint64, format uint16) error {
+	if !i.IsRegular() || format&^ChunkFormatSupported != 0 {
+		log.Warningf("Unsupported chunk format 0x%x at inode (nid=%v)", format, i.Nid())
+		return linuxerr.ENOTSUP
+	}
+	// Linux limits file sizes to MAX_LFS_FILESIZE, which also keeps extent
+	// arithmetic from overflowing.
+	if i.size > math.MaxInt64 {
+		log.Warningf("Invalid file size 0x%x at inode (nid=%v)", i.size, i.Nid())
+		return linuxerr.EUCLEAN
+	}
+	i.chunkFormat = format
+	unit := i.chunkEntrySize()
+	i.dataOff = (off + unit - 1) &^ (unit - 1)
+	return nil
+}
+
+// chunkBits returns log2 of the size of the inode's chunks in bytes.
+func (i *Inode) chunkBits() uint8 {
+	return i.image.sb.BlockSizeBits + uint8(i.chunkFormat&ChunkFormatBlkBits)
+}
+
+// chunkEntrySize returns the size of one entry of the inode's chunk map.
+func (i *Inode) chunkEntrySize() uint64 {
+	if i.chunkFormat&ChunkFormatIndexes != 0 {
+		return ChunkIndexSize
+	}
+	return BlockMapEntrySize
+}
+
+// chunkAddr returns the device ID and the block address in the chunk map entry
+// at offset off in the image. Without extra devices, the device ID mask is 0,
+// so the device ID is ignored.
+func (i *Inode) chunkAddr(off uint64) (uint16, uint32, error) {
+	if !i.image.checkRange(off, i.chunkEntrySize()) {
+		log.Warningf("Chunk map out of range at inode (nid=%v)", i.Nid())
+		return 0, 0, linuxerr.EUCLEAN
+	}
+	if i.chunkFormat&ChunkFormatIndexes != 0 {
+		idx := (*ChunkIndex)(i.image.pointerAt(off))
+		return idx.DeviceID & i.image.deviceIDMask, idx.StartBlkLo, nil
+	}
+	return 0, *(*uint32)(i.image.pointerAt(off)), nil
+}
+
+// mapChunks returns the extent containing offset off of a chunk-based inode.
+// Like Linux, it merges adjacent chunks that are contiguous on one device or
+// are all holes, scanning only the map entries within one block.
+//
+// Precondition: off < i.size.
+func (i *Inode) mapChunks(off uint64) (Extent, error) {
+	bits := i.chunkBits()
+	unit := i.chunkEntrySize()
+	blockMask := uint64(i.image.BlockSize()) - 1
+	first := off >> bits
+	pos := i.dataOff + first*unit
+	end := min((pos+blockMask+1)&^blockMask, i.dataOff+((i.size-1)>>bits+1)*unit)
+	dev, blk, err := i.chunkAddr(pos)
+	if err != nil {
+		return Extent{}, err
+	}
+	n := uint64(1)
+	for ; pos+n*unit < end; n++ {
+		nextDev, nextBlk, err := i.chunkAddr(pos + n*unit)
 		if err != nil {
-			return [2]FileRange{}, err
+			return Extent{}, err
 		}
-		ranges[j].Bytes = bytes
+		// Like Linux, a null block address is a hole whatever its device ID.
+		if blk == NullAddr {
+			if nextBlk != NullAddr {
+				break
+			}
+		} else if nextBlk == NullAddr || nextDev != dev || uint64(nextBlk) != uint64(blk)+n<<(i.chunkFormat&ChunkFormatBlkBits) {
+			break
+		}
 	}
-	return ranges, nil
+	e := Extent{Off: first << bits, Length: n << bits}
+	if rest := i.size - e.Off; rest < e.Length {
+		e.Length = (rest + blockMask) &^ blockMask
+	}
+	if blk != NullAddr {
+		blocks := e.Length >> i.image.sb.BlockSizeBits
+		imageBlk, ok := i.image.mapDev(dev, uint64(blk), blocks)
+		if !ok {
+			log.Warningf("Chunks at blocks [%d, %d) of device %d are past the end of the device or of the device table at inode (nid=%v)", blk, uint64(blk)+blocks, dev, i.Nid())
+			return Extent{}, linuxerr.EIO
+		}
+		e.ImageOff = imageBlk << i.image.sb.BlockSizeBits
+		e.Mapped = true
+	}
+	return e, nil
 }
 
 // blockData represents the information of the data in a block.
@@ -917,8 +1156,8 @@ func (i *Inode) Readlink() (string, error) {
 	} else {
 		// This matches Linux's behaviour in fs/namei.c:page_get_link() and
 		// include/linux/namei.h:nd_terminate_link().
-		if size > hostarch.PageSize-1 {
-			size = hostarch.PageSize - 1
+		if maxSize := uint64(hostarch.PageSize) - 1; size > maxSize {
+			size = maxSize
 		}
 	}
 	target, err := i.image.BytesAt(off, size)

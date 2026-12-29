@@ -30,28 +30,40 @@ const ()
 // Lock locks m.
 // +checklocksignore
 func (m *epollMutex) Lock() {
-	locking.AddGLock(epollprefixIndex, -1)
+	locking.AddGLock(epollprefixIndex, -1) // escapes: lockdep.
 	m.mu.Lock()
 }
 
 // NestedLock locks m knowing that another lock of the same type is held.
 // +checklocksignore
 func (m *epollMutex) NestedLock(i epolllockNameIndex) {
-	locking.AddGLock(epollprefixIndex, int(i))
+	locking.AddGLock(epollprefixIndex, int(i)) // escapes: lockdep.
 	m.mu.Lock()
 }
 
 // Unlock unlocks m.
 // +checklocksignore
 func (m *epollMutex) Unlock() {
-	locking.DelGLock(epollprefixIndex, -1)
+	locking.DelGLock(epollprefixIndex, -1) // escapes: lockdep.
 	m.mu.Unlock()
 }
 
 // NestedUnlock unlocks m knowing that another lock of the same type is held.
 // +checklocksignore
 func (m *epollMutex) NestedUnlock(i epolllockNameIndex) {
-	locking.DelGLock(epollprefixIndex, int(i))
+	locking.DelGLock(epollprefixIndex, int(i)) // escapes: lockdep.
+	m.mu.Unlock()
+}
+
+// LockBypass locks m without executing the validator.
+// +checklocksignore
+func (m *epollMutex) LockBypass() {
+	m.mu.Lock()
+}
+
+// UnlockBypass undoes a single LockBypass call.
+// +checklocksignore
+func (m *epollMutex) UnlockBypass() {
 	m.mu.Unlock()
 }
 

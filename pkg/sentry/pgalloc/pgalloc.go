@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -45,7 +46,10 @@ import (
 	"gvisor.dev/gvisor/pkg/sync"
 )
 
-const pagesPerHugePage = hostarch.HugePageSize / hostarch.PageSize
+// pagesPerHugePage returns the number of small pages in a huge page.
+func pagesPerHugePage() uint64 {
+	return uint64(hostarch.HugePageSize >> hostarch.PageShift)
+}
 
 // MemoryFile is a memmap.File whose pages may be allocated to arbitrary
 // users.
@@ -172,7 +176,7 @@ type MemoryFile struct {
 	knownCommittedBytes uint64
 	commitSeq           uint64
 	nextCommitScan      time.Time
-	ongoingCommitScan   atomic.Bool
+	ongoingCommitScan   atomicbitops.Bool
 	isSaving            bool
 
 	// evictable maps EvictableMemoryUsers to eviction state.
@@ -187,11 +191,12 @@ type MemoryFile struct {
 	opts MemoryFileOpts
 
 	// savable is true if this MemoryFile will be saved via SaveTo() during
-	// the kernel's SaveTo operation. savable is protected by mu.
-	savable bool
+	// the kernel's SaveTo operation.
+	savable atomicbitops.Bool
 
 	// destroyed is set by Destroy to instruct the releaser goroutine to
-	// release all MemoryFile resources and exit. destroyed is protected by mu.
+	// release all MemoryFile resources and exit, and to make later allocations
+	// fail. destroyed is protected by mu.
 	destroyed bool
 
 	// stopNotifyPressure stops memory cgroup pressure level
@@ -202,6 +207,12 @@ type MemoryFile struct {
 	// If asyncPageLoad is non-nil, it tracks the state of in-progress or
 	// failed async page loading.
 	asyncPageLoad atomic.Pointer[asyncMemoryFileLoad]
+
+	// asyncLoadTempRefs tracks ranges on which AsyncPagesFileLoad currently
+	// holds a temporary reference.
+	//
+	// asyncLoadTempRefs is protected by mu.
+	asyncLoadTempRefs tempRefSet
 
 	// file is the backing file. The file pointer is immutable.
 	file *os.File
@@ -227,7 +238,8 @@ const (
 //
 // +stateify savable
 type chunkInfo struct {
-	// mapping is the start address of a mapping of the chunk.
+	// mapping is the start address of a mapping of the chunk, or 0 if the
+	// chunk has no mapping.
 	//
 	// mapping is immutable.
 	mapping uintptr `state:"nosave"`
@@ -360,7 +372,7 @@ type MemoryFileOpts struct {
 	DecommitOnDestroy bool
 
 	// If DisableIMAWorkAround is true, NewMemoryFile will not call
-	// IMAWorkAroundForMemFile().
+	// hostmm.IMAWorkAroundForMemFile().
 	DisableIMAWorkAround bool
 
 	// DiskBackedFile indicates that the MemoryFile is backed by a file on disk.
@@ -388,6 +400,11 @@ type MemoryFileOpts struct {
 	// If DisableMemoryAccounting is true, memory usage observed by the
 	// MemoryFile will not be reported in usage.MemoryAccounting.
 	DisableMemoryAccounting bool
+
+	// If DisableSeekData is true, MemoryFile.SaveTo will not use
+	// lseek(SEEK_DATA/SEEK_HOLE) to skip host holes, and will instead scan all
+	// possibly-committed pages directly.
+	DisableSeekData bool
 }
 
 // DelayedEvictionType is the type of MemoryFileOpts.DelayedEviction.
@@ -464,7 +481,7 @@ func NewMemoryFile(file *os.File, opts MemoryFileOpts) (*MemoryFile, error) {
 	go f.releaserMain() // S/R-SAFE: f.mu
 
 	if !opts.DisableIMAWorkAround {
-		IMAWorkAroundForMemFile(file.Fd())
+		hostmm.IMAWorkAroundForMemFile(file.Fd())
 	}
 	return f, nil
 }
@@ -481,41 +498,6 @@ func (f *MemoryFile) initFields() {
 	f.evictable = make(map[EvictableMemoryUser]*evictableMemoryUserInfo)
 	chunks := []chunkInfo(nil)
 	f.chunks.Store(&chunks)
-}
-
-// IMAWorkAroundForMemFile works around IMA by immediately creating a temporary
-// PROT_EXEC mapping, while the backing file is still small. IMA will ignore
-// any future mappings.
-//
-// The Linux kernel contains an optional feature called "Integrity
-// Measurement Architecture" (IMA). If IMA is enabled, it will checksum
-// binaries the first time they are mapped PROT_EXEC. This is bad news for
-// executable pages mapped from our backing file, which can grow to
-// terabytes in (sparse) size. If IMA attempts to checksum a file that
-// large, it will allocate all of the sparse pages and quickly exhaust all
-// memory.
-func IMAWorkAroundForMemFile(fd uintptr) {
-	m, _, errno := unix.Syscall6(
-		unix.SYS_MMAP,
-		0,
-		hostarch.PageSize,
-		unix.PROT_EXEC,
-		unix.MAP_SHARED,
-		fd,
-		0)
-	if errno != 0 {
-		// This isn't fatal (IMA may not even be in use). Log the error, but
-		// don't return it.
-		log.Warningf("Failed to pre-map MemoryFile PROT_EXEC: %v", errno)
-	} else {
-		if _, _, errno := unix.Syscall(
-			unix.SYS_MUNMAP,
-			m,
-			hostarch.PageSize,
-			0); errno != 0 {
-			panic(fmt.Sprintf("failed to unmap PROT_EXEC MemoryFile mapping: %v", errno))
-		}
-	}
 }
 
 // Destroy releases all resources used by f.
@@ -548,14 +530,23 @@ func (f *MemoryFile) releaserDestroyLocked() {
 	// Ensure that any attempts to use f.file.Fd() fail instead of getting a fd
 	// that has possibly been reassigned.
 	f.file = nil
+	// Chunk slices are immutable, so publish a copy without mappings before
+	// unmapping the chunks.
 	chunks := f.chunksLoad()
+	unmapped := slices.Clone(chunks)
+	for i := range unmapped {
+		unmapped[i].mapping = 0
+	}
+	f.chunks.Store(&unmapped)
 	for i := range chunks {
 		chunk := &chunks[i]
+		if chunk.mapping == 0 {
+			continue
+		}
 		_, _, errno := unix.Syscall(unix.SYS_MUNMAP, chunk.mapping, chunkSize, 0)
 		if errno != 0 {
 			log.Warningf("Failed to unmap mapping %#x for MemoryFile chunk %d: %v", chunk.mapping, i, errno)
 		}
-		chunk.mapping = 0
 	}
 }
 
@@ -735,12 +726,19 @@ func (f *MemoryFile) Allocate(length uint64, opts AllocOpts) (memmap.FileRange, 
 			}
 			if alloc.recycled {
 				// The contents of recycled waste pages are initially unknown, so we
-				// need to zero them.
-				f.manuallyZero(fr)
+				// need to zero them. Zeroing also commits them unless it skips pages
+				// of a disk-backed file; commit those if the caller asked for
+				// AllocateAndCommit.
+				if !f.manuallyZero(fr) && opts.Mode == AllocateAndCommit {
+					if err := f.commitFile(fr); err != nil {
+						f.DecRef(fr)
+						return memmap.FileRange{}, err
+					}
+				}
 			} else if needHugeTouch {
 				// We only need to touch a single byte in each huge page.
 				f.forEachMappingSlice(fr, func(bs []byte) {
-					for i := 0; i < len(bs); i += hostarch.HugePageSize {
+					for i := 0; i < len(bs); i += int(hostarch.HugePageSize) {
 						bs[i] = 0
 					}
 				})
@@ -784,28 +782,17 @@ func (f *MemoryFile) findAllocatableAndMarkUsed(alloc *allocState) (fr memmap.Fi
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	if f.destroyed {
+		return memmap.FileRange{}, linuxerr.ENOMEM
+	}
+
 	if alloc.willCommit {
 		// Try to recycle waste pages, since this avoids the overhead of
 		// decommitting and then committing them again.
 		var uwgap unwasteGapIterator
-		if alloc.opts.Dir == BottomUp {
-			uwgap = unwaste.FirstLargeEnoughGap(alloc.length)
-		} else {
-			uwgap = unwaste.LastLargeEnoughGap(alloc.length)
-		}
+		uwgap, fr = findRecyclable(unwaste, alloc)
 		if uwgap.Ok() {
 			alloc.recycled = true
-			if alloc.opts.Dir == BottomUp {
-				fr = memmap.FileRange{
-					Start: uwgap.Start(),
-					End:   uwgap.Start() + alloc.length,
-				}
-			} else {
-				fr = memmap.FileRange{
-					Start: uwgap.End() - alloc.length,
-					End:   uwgap.End(),
-				}
-			}
 			unwaste.Insert(uwgap, fr, unwasteInfo{})
 			// Update reference count for these pages from 0 to 1.
 			unfree.MutateFullRange(fr, func(ufseg unfreeIterator) bool {
@@ -887,6 +874,65 @@ retryFree:
 		commitSeq:      f.commitSeq,
 	})
 	return
+}
+
+// findRecyclable returns a gap in unwaste that is large enough for alloc, and
+// the range within it that alloc should recycle. Huge allocations must be
+// hugepage-aligned to be backed by huge pages, but waste is only page-aligned,
+// so if the first large enough gap can't fit an aligned range, a gap large
+// enough to contain one is used instead.
+func findRecyclable(unwaste *unwasteSet, alloc *allocState) (unwasteGapIterator, memmap.FileRange) {
+	uwgap := largeEnoughGap(unwaste, alloc, alloc.length)
+	if !uwgap.Ok() {
+		return uwgap, memmap.FileRange{}
+	}
+	fr, ok := recycleRange(uwgap, alloc)
+	if !ok && alloc.huge {
+		// A gap this large always contains a hugepage-aligned range of
+		// alloc.length bytes.
+		minSize := alloc.length + uint64(hostarch.HugePageSize) - uint64(hostarch.PageSize)
+		if minSize < alloc.length { // overflow
+			return unwasteGapIterator{}, memmap.FileRange{}
+		}
+		if uwgap = largeEnoughGap(unwaste, alloc, minSize); !uwgap.Ok() {
+			return uwgap, memmap.FileRange{}
+		}
+		fr, ok = recycleRange(uwgap, alloc)
+	}
+	if !ok {
+		return unwasteGapIterator{}, memmap.FileRange{}
+	}
+	return uwgap, fr
+}
+
+func largeEnoughGap(unwaste *unwasteSet, alloc *allocState, minSize uint64) unwasteGapIterator {
+	if alloc.opts.Dir == BottomUp {
+		return unwaste.FirstLargeEnoughGap(minSize)
+	}
+	return unwaste.LastLargeEnoughGap(minSize)
+}
+
+// recycleRange returns the range in uwgap that alloc should recycle, and
+// whether uwgap can fit it.
+func recycleRange(uwgap unwasteGapIterator, alloc *allocState) (memmap.FileRange, bool) {
+	var fr memmap.FileRange
+	if alloc.opts.Dir == BottomUp {
+		fr.Start = uwgap.Start()
+		if alloc.huge {
+			var ok bool
+			if fr.Start, ok = hostarch.HugePageRoundUp(fr.Start); !ok {
+				return fr, false
+			}
+		}
+		fr.End = fr.Start + alloc.length
+	} else {
+		fr.End = uwgap.End()
+		if alloc.huge {
+			fr.End = hostarch.HugePageRoundDown(fr.End)
+		}
+		fr.Start = fr.End - alloc.length
+	}
+	return fr, uwgap.Range().IsSupersetOf(fr)
 }
 
 // Preconditions: f.mu must be locked.
@@ -972,7 +1018,7 @@ func (f *MemoryFile) madviseChunkMapping(addr, len uintptr, huge bool) {
 			_, _, errno := unix.Syscall(unix.SYS_MADVISE, addr, len, unix.MADV_HUGEPAGE)
 			if errno != 0 {
 				// Log this failure but continue.
-				log.Warningf("madvise(%#x, %d, MADV_HUGEPAGE) failed: %s", addr, len, errno)
+				log.Warningf("PERF: madvise(%#x, %d, MADV_HUGEPAGE) failed: %s", addr, len, errno)
 			}
 		}
 	} else {
@@ -1000,16 +1046,16 @@ func tryPopulateMadv(b safemem.Block) bool {
 	// Only call madvise(MADV_POPULATE_WRITE) if >=2 pages are being populated.
 	// 1 syscall overhead >= 1 page fault overhead. This is because syscalls are
 	// susceptible to additional overheads like seccomp-bpf filters and auditing.
-	if b.Len() <= hostarch.PageSize {
+	if b.Len() <= int(hostarch.PageSize) {
 		return true
 	}
 	_, _, errno := unix.Syscall(unix.SYS_MADVISE, b.Addr(), uintptr(b.Len()), unix.MADV_POPULATE_WRITE)
 	if errno != 0 {
 		if errno == unix.EINVAL {
 			// EINVAL is expected if MADV_POPULATE_WRITE is not supported (Linux <5.14).
-			log.Infof("Disabling pgalloc.MemoryFile.AllocateAndFill pre-population: madvise failed: %s", errno)
+			log.Infof("PERF: Disabling pgalloc.MemoryFile.AllocateAndFill pre-population by MADV_POPULATE_WRITE: madvise failed: %s", errno)
 		} else {
-			log.Warningf("Disabling pgalloc.MemoryFile.AllocateAndFill pre-population: madvise failed: %s", errno)
+			log.Warningf("PERF: Disabling pgalloc.MemoryFile.AllocateAndFill pre-population by MADV_POPULATE_WRITE: madvise failed: %s", errno)
 		}
 		madvPopulateWriteDisabled.Store(1)
 		return false
@@ -1041,9 +1087,9 @@ func tryPopulateMlock(b safemem.Block) bool {
 		if errno == unix.ENOMEM || errno == unix.EPERM {
 			// These errors are expected from hitting non-zero RLIMIT_MEMLOCK, or
 			// hitting zero RLIMIT_MEMLOCK without CAP_IPC_LOCK, respectively.
-			log.Infof("Disabling pgalloc.MemoryFile.AllocateAndFill pre-population: mlock failed: %s", errno)
+			log.Infof("PERF: Disabling pgalloc.MemoryFile.AllocateAndFill pre-population by mlock: mlock failed: %s", errno)
 		} else {
-			log.Warningf("Disabling pgalloc.MemoryFile.AllocateAndFill pre-population: mlock failed: %s", errno)
+			log.Warningf("PERF: Disabling pgalloc.MemoryFile.AllocateAndFill pre-population by mlock: mlock failed: %s", errno)
 		}
 		mlockDisabled.Store(1)
 		return false
@@ -1083,7 +1129,7 @@ func tryPopulate(b safemem.Block) bool {
 //   - fr.Length() > 0.
 //   - At least one reference must be held on all pages in fr.
 func (f *MemoryFile) Decommit(fr memmap.FileRange) {
-	if !fr.WellFormed() || fr.Length() == 0 || fr.Start%hostarch.PageSize != 0 || fr.End%hostarch.PageSize != 0 {
+	if !fr.WellFormed() || fr.Length() == 0 || !hostarch.IsPageAligned(fr.Start) || !hostarch.IsPageAligned(fr.End) {
 		panic(fmt.Sprintf("invalid range: %v", fr))
 	}
 
@@ -1129,15 +1175,55 @@ func (f *MemoryFile) decommitFile(fr memmap.FileRange) error {
 		int64(fr.Length()))
 }
 
-func (f *MemoryFile) manuallyZero(fr memmap.FileRange) {
-	f.forEachMappingSlice(fr, func(bs []byte) {
-		clear(bs)
+// manuallyZero zeroes the pages in fr through f's mappings. It returns false if
+// it skipped pages of a disk-backed file; see zeroDiskBacked.
+func (f *MemoryFile) manuallyZero(fr memmap.FileRange) bool {
+	wroteAll := true
+	f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
+		bs := chunk.sliceAt(chunkFR)
+		if f.opts.DiskBackedFile {
+			if !zeroDiskBacked(int(f.file.Fd()), chunkFR.Start, bs) {
+				wroteAll = false
+			}
+		} else {
+			clear(bs)
+		}
+		return true
 	})
+	return wroteAll
+}
+
+// zeroDiskBacked zeroes bs, which maps the pages of the disk-backed file fd
+// that start at offset off. Writing to a page raises SIGBUS if the host cannot
+// allocate disk space for it, for example because its filesystem is full.
+// Such pages are skipped if they already read as zero, as holes do. They are
+// read with pread(2) instead of through bs, since a read fault on a hole can
+// also allocate, for example on tmpfs. zeroDiskBacked returns false if it
+// skipped any pages, which then remain uncommitted.
+func zeroDiskBacked(fd int, off uint64, bs []byte) bool {
+	wroteAll := true
+	for len(bs) != 0 {
+		n, err := safemem.ZeroSeq(safemem.BlockSeqOf(safemem.BlockFromUnsafeSlice(bs)))
+		if err == nil {
+			return wroteAll
+		}
+		wroteAll = false
+		start := hostarch.PageRoundDown(n)
+		end := start + uint64(hostarch.PageSize)
+		buf := make([]byte, hostarch.PageSize)
+		rn, rerr := unix.Pread(fd, buf, int64(off+start))
+		if rerr != nil || rn != len(buf) || slices.ContainsFunc(buf, func(b byte) bool { return b != 0 }) {
+			panic(fmt.Sprintf("failed to zero page of disk-backed file: %v", err))
+		}
+		bs = bs[end:]
+		off += end
+	}
+	return wroteAll
 }
 
 func (f *MemoryFile) decommitOrManuallyZero(fr memmap.FileRange) {
 	if err := f.decommitFile(fr); err != nil {
-		log.Warningf("Failed to decommit %v: %v", fr, err)
+		log.Warningf("PERF: Failed to decommit %v: %v; zeroing manually", fr, err)
 		// Zero the pages manually. This won't reduce memory usage, but at
 		// least ensures that the pages will be zeroed when reallocated.
 		f.manuallyZero(fr)
@@ -1210,6 +1296,75 @@ func (f *MemoryFile) FirstSharedRange(fr memmap.FileRange) (memmap.FileRange, bo
 	return sr, sr.Length() != 0
 }
 
+// PSSShift is the number of fractional bits in the proportional size returned
+// by SharedBytes.
+const PSSShift = 12
+
+// SharedBytes returns the number of bytes in fr on which more than one
+// non-loader reference is held, and the sum over those pages of the page size
+// divided by the page's reference count, in units of 2^-PSSShift bytes.
+// Temporary references held by an in-progress AsyncPagesFileLoad are
+// discounted. As for HasUniqueRef, the result is racy unless the caller
+// prevents other goroutines from copying fr.
+//
+// Preconditions: At least one reference must be held on all pages in fr.
+func (f *MemoryFile) SharedBytes(fr memmap.FileRange) (shared, pss uint64) {
+	if fr.Length() == 0 {
+		return 0, 0
+	}
+	pageSize := uint64(hostarch.PageSize)
+	add := func(n, refs uint64) {
+		if refs > 1 {
+			shared += n
+			pss += n / pageSize * (pageSize << PSSShift / refs)
+		}
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
+		unfree := &f.unfreeSmall
+		if chunk.huge {
+			unfree = &f.unfreeHuge
+		}
+		unfree.VisitFullRange(chunkFR, func(ufseg unfreeIterator) bool {
+			if refs := ufseg.ValuePtr().refs; refs > 1 {
+				segFR := ufseg.Range().Intersect(chunkFR)
+				if f.asyncLoadTempRefs.IsEmpty() {
+					add(segFR.Length(), refs)
+				} else {
+					cur := segFR.Start
+					for tseg := f.asyncLoadTempRefs.LowerBoundSegment(cur); tseg.Ok() && tseg.Start() < segFR.End; tseg = tseg.NextSegment() {
+						if tseg.Start() > cur {
+							add(tseg.Start()-cur, refs)
+							cur = tseg.Start()
+						}
+						tEnd := min(tseg.End(), segFR.End)
+						add(tEnd-cur, refs-1)
+						cur = tEnd
+					}
+					if cur < segFR.End {
+						add(segFR.End-cur, refs)
+					}
+				}
+			}
+			return true
+		})
+		return true
+	})
+	return shared, pss
+}
+
+// Preconditions: f.mu must be locked.
+func (f *MemoryFile) incAsyncLoadTempRefLocked(fr memmap.FileRange) {
+	f.incRefLocked(fr)
+	f.asyncLoadTempRefs.InsertRange(fr, tempRefInfo{})
+}
+
+func (f *MemoryFile) decAsyncLoadTempRef(fr memmap.FileRange) {
+	f.decRef(fr, true /* asyncLoadTempRef */)
+}
+
 // IncRef implements memmap.File.IncRef.
 func (f *MemoryFile) IncRef(fr memmap.FileRange, memCgID uint32) {
 	if !fr.WellFormed() || fr.Length() == 0 || !hostarch.IsPageAligned(fr.Start) || !hostarch.IsPageAligned(fr.End) {
@@ -1242,12 +1397,19 @@ func (f *MemoryFile) incRefLocked(fr memmap.FileRange) {
 
 // DecRef implements memmap.File.DecRef.
 func (f *MemoryFile) DecRef(fr memmap.FileRange) {
+	f.decRef(fr, false /* asyncLoadTempRef */)
+}
+
+func (f *MemoryFile) decRef(fr memmap.FileRange, asyncLoadTempRef bool) {
 	if !fr.WellFormed() || fr.Length() == 0 || !hostarch.IsPageAligned(fr.Start) || !hostarch.IsPageAligned(fr.End) {
 		panic(fmt.Sprintf("invalid range: %v", fr))
 	}
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if asyncLoadTempRef {
+		f.asyncLoadTempRefs.RemoveFullRange(fr)
+	}
 
 	haveWaste := false
 	f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
@@ -1348,7 +1510,9 @@ MainLoop:
 	}
 }
 
-// Preconditions: f.mu must be locked; it may be unlocked and reacquired.
+// releaseLocked may temporarily release f.mu.
+//
+// +checklocks:f.mu
 func (f *MemoryFile) releaseLocked(fr memmap.FileRange, huge bool) {
 	defer func() {
 		maseg := f.memAcct.LowerBoundSegmentSplitBefore(fr.Start)
@@ -1383,14 +1547,14 @@ func (f *MemoryFile) releaseLocked(fr memmap.FileRange, huge bool) {
 
 	firstHugeStart := hostarch.HugePageRoundDown(fr.Start)
 	lastHugeStart := hostarch.HugePageRoundDown(fr.End - 1)
-	firstHugeEnd := firstHugeStart + hostarch.HugePageSize
-	lastHugeEnd := lastHugeStart + hostarch.HugePageSize
+	firstHugeEnd := firstHugeStart + uint64(hostarch.HugePageSize)
+	lastHugeEnd := lastHugeStart + uint64(hostarch.HugePageSize)
 	if firstHugeStart == lastHugeStart {
 		// All of fr falls within a single huge page.
 		oldSubrel := f.subreleased[firstHugeStart]
-		incSubrel := fr.Length() / hostarch.PageSize
+		incSubrel := fr.Length() >> hostarch.PageShift
 		newSubrel := oldSubrel + incSubrel
-		if newSubrel == pagesPerHugePage {
+		if newSubrel == pagesPerHugePage() {
 			// Free this huge page.
 			//
 			// When a small page within a hugepage-backed allocation is
@@ -1434,9 +1598,9 @@ func (f *MemoryFile) releaseLocked(fr memmap.FileRange, huge bool) {
 		freeFR.Start = firstHugeStart
 	} else {
 		oldSubrel := f.subreleased[firstHugeStart]
-		incSubrel := (firstHugeEnd - fr.Start) / hostarch.PageSize
+		incSubrel := (firstHugeEnd - fr.Start) >> hostarch.PageShift
 		newSubrel := oldSubrel + incSubrel
-		if newSubrel == pagesPerHugePage {
+		if newSubrel == pagesPerHugePage() {
 			if oldSubrel != 0 {
 				delete(f.subreleased, firstHugeStart)
 			}
@@ -1452,9 +1616,9 @@ func (f *MemoryFile) releaseLocked(fr memmap.FileRange, huge bool) {
 		freeFR.End = lastHugeEnd
 	} else {
 		oldSubrel := f.subreleased[lastHugeStart]
-		incSubrel := (fr.End - lastHugeStart) / hostarch.PageSize
+		incSubrel := (fr.End - lastHugeStart) >> hostarch.PageShift
 		newSubrel := oldSubrel + incSubrel
-		if newSubrel == pagesPerHugePage {
+		if newSubrel == pagesPerHugePage() {
 			if oldSubrel != 0 {
 				delete(f.subreleased, lastHugeStart)
 			}
@@ -1674,10 +1838,11 @@ func (f *MemoryFile) UpdateUsage(memCgIDs map[uint32]struct{}) error {
 // Precondition: f.mu must be held; it may be unlocked and reacquired.
 // +checklocks:f.mu
 func (f *MemoryFile) updateUsageLocked(memCgIDs map[uint32]struct{}) error {
-	// Track if anything changed to elide the merge.
+	// Track if anything changed to elide the merge. f.SaveTo() holds an
+	// iterator into f.memAcct across f.mu unlocks, so don't merge while saving.
 	changedAny := false
 	defer func() {
-		if changedAny {
+		if changedAny && !f.isSaving {
 			f.memAcct.MergeAll()
 		}
 	}()
@@ -1726,7 +1891,7 @@ func (f *MemoryFile) updateUsageLocked(memCgIDs map[uint32]struct{}) error {
 
 			// Ensure that we have sufficient buffer for the call (one byte per
 			// page). The length of s must be page-aligned.
-			bufLen := len(s) / hostarch.PageSize
+			bufLen := len(s) >> hostarch.PageShift
 			if len(buf) < bufLen {
 				buf = make([]byte, bufLen)
 			}
@@ -1767,8 +1932,8 @@ func (f *MemoryFile) updateUsageLocked(memCgIDs map[uint32]struct{}) error {
 					}
 				}
 				commitFR := memmap.FileRange{
-					Start: chunkFR.Start + uint64(i*hostarch.PageSize),
-					End:   chunkFR.Start + uint64(j*hostarch.PageSize),
+					Start: chunkFR.Start + uint64(i)<<hostarch.PageShift,
+					End:   chunkFR.Start + uint64(j)<<hostarch.PageShift,
 				}
 				// Advance maseg to commitFR.Start.
 				for maseg.Ok() && maseg.End() <= commitFR.Start {
@@ -1830,6 +1995,24 @@ func (f *MemoryFile) TotalUsage() (uint64, error) {
 		return 0, err
 	}
 	return uint64(stat.Blocks * 512), nil
+}
+
+// UnaccountedUsage returns the number of bytes used by the backing file that
+// are not known to be committed, and so are not counted in
+// usage.MemoryAccounting: pages committed since the last scan for committed
+// pages, and waste pages that were committed before any scan saw them.
+func (f *MemoryFile) UnaccountedUsage() (uint64, error) {
+	total, err := f.TotalUsage()
+	if err != nil {
+		return 0, err
+	}
+	f.mu.Lock()
+	known := f.knownCommittedBytes
+	f.mu.Unlock()
+	if total < known {
+		return 0, nil
+	}
+	return total - known, nil
 }
 
 // TotalSize returns the current size of the backing file in bytes, which is an
@@ -2047,4 +2230,28 @@ func (evictableRangeSetFunctions) Merge(_ EvictableRange, _ evictableRangeSetVal
 
 func (evictableRangeSetFunctions) Split(_ EvictableRange, _ evictableRangeSetValue, _ uint64) (evictableRangeSetValue, evictableRangeSetValue) {
 	return evictableRangeSetValue{}, evictableRangeSetValue{}
+}
+
+// tempRefInfo is the value type of MemoryFile.asyncLoadTempRefs.
+type tempRefInfo struct{}
+
+type tempRefSetFunctions struct{}
+
+func (tempRefSetFunctions) MinKey() uint64 {
+	return 0
+}
+
+func (tempRefSetFunctions) MaxKey() uint64 {
+	return math.MaxUint64
+}
+
+func (tempRefSetFunctions) ClearValue(val *tempRefInfo) {
+}
+
+func (tempRefSetFunctions) Merge(_ memmap.FileRange, _ tempRefInfo, _ memmap.FileRange, _ tempRefInfo) (tempRefInfo, bool) {
+	return tempRefInfo{}, true
+}
+
+func (tempRefSetFunctions) Split(_ memmap.FileRange, _ tempRefInfo, _ uint64) (tempRefInfo, tempRefInfo) {
+	return tempRefInfo{}, tempRefInfo{}
 }

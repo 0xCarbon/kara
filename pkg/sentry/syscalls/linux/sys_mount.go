@@ -43,12 +43,13 @@ func Mount(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 		flags = flags &^ linux.MS_MGC_MSK
 	}
 
-	const unsupported = linux.MS_UNBINDABLE | linux.MS_NODIRATIME
+	const unsupported = linux.MS_NODIRATIME
 
 	// Linux just allows passing any flags to mount(2) - it won't fail when
 	// unknown or unsupported flags are passed. Since we don't implement
-	// everything, we fail explicitly on flags that are unimplemented.
-	if flags&(unsupported) != 0 {
+	// everything, we fail explicitly on flags that are unimplemented. A task
+	// with a Landlock domain gets EPERM below instead, whatever its flags.
+	if flags&(unsupported) != 0 && t.LandlockDomain() == nil {
 		return 0, nil, linuxerr.EINVAL
 	}
 
@@ -85,12 +86,17 @@ func Mount(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 		// character placement, and the address is passed to each file system.
 		// Most file systems always treat this data as a string, though, and so
 		// do all of the ones we implement.
-		data, err = t.CopyInString(dataAddr, hostarch.PageSize)
+		data, err = t.CopyInString(dataAddr, int(hostarch.PageSize))
 		if err != nil {
 			return 0, nil, err
 		}
 	}
 	opts.GetFilesystemOptions.Data = data
+	// A task with a Landlock domain gets EPERM once the target resolves,
+	// before the source and the filesystem type are read.
+	if err := t.Kernel().VFS().CheckLandlockMountChangeAt(t, creds, &target.pop); err != nil {
+		return 0, nil, err
+	}
 	switch {
 	case flags&linux.MS_REMOUNT != 0:
 		// When MS_REMOUNT is specified, the flags and data should match the values used in the original mount() call,
@@ -129,12 +135,12 @@ func Mount(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 	// Only copy in source, fstype, and data if we are doing a normal mount.
 	var source string
 	if sourceAddr != 0 {
-		source, err = t.CopyInString(sourceAddr, hostarch.PageSize)
+		source, err = t.CopyInString(sourceAddr, int(hostarch.PageSize))
 		if err != nil {
 			return 0, nil, err
 		}
 	}
-	fsType, err := t.CopyInString(typeAddr, hostarch.PageSize)
+	fsType, err := t.CopyInString(typeAddr, int(hostarch.PageSize))
 	if err != nil {
 		return 0, nil, err
 	}

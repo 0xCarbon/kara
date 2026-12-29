@@ -30,8 +30,6 @@
 package tmpfs
 
 import (
-	"archive/tar"
-	"bytes"
 	"fmt"
 	"io"
 	"math"
@@ -66,6 +64,7 @@ const (
 	optUID      = "uid"
 	optGID      = "gid"
 	optNoSwap   = "noswap"
+	optHuge     = "huge"
 )
 
 // FilesystemType implements vfs.FilesystemType.
@@ -96,6 +95,10 @@ type filesystem struct {
 	// usage is the memory accounting category under which pages backing
 	// files in this filesystem are accounted.
 	usage usage.MemoryKind
+
+	// huge is true if regular files in this filesystem may be hugepage-backed,
+	// as the files backing shared anonymous mappings are. Immutable.
+	huge bool
 
 	// mu serializes changes to the Dentry tree.
 	mu filesystemRWMutex `state:"nosave"`
@@ -128,6 +131,10 @@ type filesystem struct {
 	// allowXattrPrefix is a set of xattr namespace prefixes that this
 	// tmpfs mount will allow. It is immutable.
 	allowXattrPrefix map[string]struct{}
+
+	// tarNanosecondTimestamps is FilesystemOpts.TarNanosecondTimestamps. It is
+	// immutable.
+	tarNanosecondTimestamps bool
 
 	// ovlWhiteout is the shared overlay whiteout device. It is protected by mu.
 	ovlWhiteout *deviceFile
@@ -177,6 +184,10 @@ type FilesystemOpts struct {
 	// tmpfs mount will allow.
 	AllowXattrPrefix []string
 
+	// TarNanosecondTimestamps makes tar archives of this filesystem keep
+	// nanosecond modification times. Otherwise they are rounded to seconds.
+	TarNanosecondTimestamps bool
+
 	// SourceTar is the source tar file to be untarred into the tmpfs.
 	// Ownership is transferred to GetFilesystem, whether or not it returns an
 	// error. If SourceTarFSCheckpoint is true, SourceTar was produced by a
@@ -187,21 +198,15 @@ type FilesystemOpts struct {
 	SourceTarFSCheckpoint bool
 }
 
-// Amount of total physical RAM, in bytes. It is immutable after initialization.
-var totalHostMem uint64
-
-// SetTotalHostMem tells the tmpfs implementation how much physical RAM is available,
-// which is used to calculate size limits for tmpfs mounts. For tmpfs mounts that do
-// not specify a size= mount option, the default is 50% of the available memory.
-// Userspace can also specify a percentage in terms of this value.
-func SetTotalHostMem(hostMem uint64) {
-	totalHostMem = hostMem
-}
-
+// getDefaultSizeLimit returns the size limit, in bytes, of a tmpfs mount that
+// does not specify a size= mount option: 50% of usage.MaximumTotalMemoryBytes,
+// the upper bound of the total memory that the Sentry reports in sysinfo(2)
+// and /proc/meminfo. runsc sets both this bound and
+// usage.MinimumTotalMemoryBytes to the sandbox's total memory, so the two
+// values are equal. If there is no bound, the default size is effectively
+// unlimited.
 func getDefaultSizeLimit(disable bool) uint64 {
-	// As per tmpfs(5), the default size limit is 50% of total physical RAM.
-	// See mm/shmem.c:shmem_default_max_blocks().
-	defaultSizeLimit := totalHostMem / 2
+	defaultSizeLimit := usage.MaximumTotalMemoryBytes / 2
 
 	if disable || defaultSizeLimit == 0 {
 		// The size limit is used to populate statfs(2) results. If Linux tmpfs is
@@ -219,7 +224,7 @@ func getDefaultInodeLimit(disable bool) uint64 {
 		return 0
 	}
 
-	return totalHostMem / hostarch.PageSize / 2
+	return (usage.MaximumTotalMemoryBytes >> hostarch.PageShift) / 2
 }
 
 // GetFilesystem implements vfs.FilesystemType.GetFilesystem.
@@ -269,10 +274,11 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		rootMode = 01777
 	}
 
-	maxSizeInPages := getDefaultSizeLimit(disableDefaultSizeLimit) / hostarch.PageSize
+	maxSizeInPages := getDefaultSizeLimit(disableDefaultSizeLimit) >> hostarch.PageShift
 	maxInodes := getDefaultInodeLimit(disableDefaultSizeLimit)
-	rootKUID := creds.EffectiveKUID
-	rootKGID := creds.EffectiveKGID
+	rootKUID := creds.FilesystemKUID
+	rootKGID := creds.FilesystemKGID
+	huge := false
 
 	printedOptsMap := make(map[string]string)
 
@@ -295,7 +301,7 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 					ctx.Warningf("tmpfs.FilesystemType.GetFilesystem: Pages RoundUp Overflow error")
 					return nil, nil, linuxerr.EINVAL
 				}
-				printedSize = (maxSizeInPages*hostarch.PageSize + 1023) / 1024
+				printedSize = (maxSizeInPages*uint64(hostarch.PageSize) + 1023) / 1024
 			} else {
 				maxSizeInPages = math.MaxInt64
 				printedSize = 0
@@ -313,7 +319,7 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 				return nil, nil, linuxerr.EINVAL
 			}
 			maxSizeInPages = maxBlocks
-			printedSize := (maxSizeInPages*hostarch.PageSize + 1023) / 1024
+			printedSize := (maxSizeInPages*uint64(hostarch.PageSize) + 1023) / 1024
 			printedOptsMap[optSize] = fmt.Sprintf("size=%vk", printedSize)
 
 		case optNrInodes:
@@ -370,6 +376,24 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		case optNoSwap:
 			// Accept, but ignore, noswap.
 
+		case optHuge:
+			switch value {
+			case "always", "within_size":
+				// Fills allocate huge pages only for hugepage-aligned ranges
+				// within a file's size, so these behave the same.
+				huge = true
+			case "never", "advise":
+				// Hugepage advice on mappings isn't tracked, so advise can't
+				// enable huge pages.
+				huge = false
+			default:
+				ctx.Warningf("tmpfs.FilesystemType.GetFilesystem: invalid huge: %q", value)
+				return nil, nil, linuxerr.EINVAL
+			}
+			if value != "never" {
+				printedOptsMap[optHuge] = fmt.Sprintf("huge=%s", value)
+			}
+
 		default:
 			ctx.Warningf("tmpfs.FilesystemType.GetFilesystem: unknown option: %s", key)
 			return nil, nil, linuxerr.EINVAL
@@ -377,7 +401,7 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	}
 
 	var printedOpts []string
-	for _, key := range []string{optSize, optNrInodes, optMode, optUID, optGID} {
+	for _, key := range []string{optSize, optNrInodes, optMode, optUID, optGID, optHuge} {
 		if val, ok := printedOptsMap[key]; ok {
 			printedOpts = append(printedOpts, val)
 		}
@@ -398,11 +422,13 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		devMinor:         devMinor,
 		mopts:            strings.Join(printedOpts, ","),
 		usage:            memUsage,
+		huge:             huge,
 		maxFilenameLen:   linux.NAME_MAX,
 		maxSizeInPages:   maxSizeInPages,
 		maxInodes:        maxInodes,
 		allowXattrPrefix: allowXattrPrefix,
 	}
+	fs.tarNanosecondTimestamps = tmpfsOpts.TarNanosecondTimestamps
 	fs.vfsfs.Init(vfsObj, newFSType, &fs)
 	if tmpfsOptsOk && tmpfsOpts.MaxFilenameLen > 0 {
 		fs.maxFilenameLen = tmpfsOpts.MaxFilenameLen
@@ -437,14 +463,9 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	if tmpfsOptsOk && tmpfsOpts.SourceTar != nil {
 		var cb tarReaderCallbacks
 		if tmpfsOpts.SourceTarFSCheckpoint {
-			cb = &fsckptTarReaderCallbacks{
-				fs:           &fs,
-				regularFiles: make(map[*tar.Header]*fsckptRegularFile),
-			}
+			cb = &fsckptTarReaderCallbacks{fs: &fs}
 		} else {
-			cb = &tarDefaultReaderCallbacks{
-				headerToContent: make(map[*tar.Header]*bytes.Buffer),
-			}
+			cb = &tarDefaultReaderCallbacks{}
 		}
 		timeUntarStart := time.Now()
 		if err := fs.tarRead(ctx, tmpfsOpts.SourceTar, cb); err != nil {
@@ -504,8 +525,8 @@ func (d *dentry) releaseChildrenLocked(ctx context.Context) {
 func (fs *filesystem) statFS() linux.Statfs {
 	st := linux.Statfs{
 		Type:         linux.TMPFS_MAGIC,
-		BlockSize:    hostarch.PageSize,
-		FragmentSize: hostarch.PageSize,
+		BlockSize:    int64(hostarch.PageSize),
+		FragmentSize: int64(hostarch.PageSize),
 		NameLength:   linux.NAME_MAX,
 	}
 
@@ -558,6 +579,11 @@ type dentry struct {
 	inode *inode
 }
 
+// WriteCount implements vfs.WriteCounter.WriteCount.
+func (d *dentry) WriteCount() *vfs.WriteCount {
+	return &d.inode.writeCount
+}
+
 func (fs *filesystem) newDentry(inode *inode) *dentry {
 	d := &dentry{
 		inode: inode,
@@ -606,6 +632,11 @@ func (d *dentry) Watches() *vfs.Watches {
 	return &d.inode.watches
 }
 
+// LandlockSlot implements vfs.DentryImpl.LandlockSlot.
+func (d *dentry) LandlockSlot() vfs.LandlockSlot {
+	return &d.inode.landlock
+}
+
 // OnZeroWatches implements vfs.Dentry.OnZeroWatches.
 func (d *dentry) OnZeroWatches(context.Context) {}
 
@@ -649,8 +680,16 @@ type inode struct {
 
 	locks vfs.FileLocks
 
+	// writeCount tracks write access to this inode's contents, and is used to
+	// prevent a file from being written while it is being executed. See
+	// vfs.WriteCount.
+	writeCount vfs.WriteCount
+
 	// Inotify watches for this inode.
 	watches vfs.Watches
+
+	// landlock holds the Landlock object of this inode.
+	landlock vfs.LandlockFileSlot
 
 	impl any // immutable
 }
@@ -807,7 +846,7 @@ func (i *inode) statTo(stat *linux.Statx) {
 		linux.STATX_UID | linux.STATX_GID | linux.STATX_INO | linux.STATX_SIZE |
 		linux.STATX_BLOCKS | linux.STATX_ATIME | linux.STATX_BTIME |
 		linux.STATX_CTIME | linux.STATX_MTIME
-	stat.Blksize = hostarch.PageSize
+	stat.Blksize = uint32(hostarch.PageSize)
 	stat.Nlink = i.nlink.Load()
 	stat.UID = i.uid.Load()
 	stat.GID = i.gid.Load()
@@ -822,9 +861,7 @@ func (i *inode) statTo(stat *linux.Statx) {
 	switch impl := i.impl.(type) {
 	case *regularFile:
 		stat.Size = uint64(impl.size.Load())
-		// TODO(jamieliu): This should be impl.data.Span() / 512, but this is
-		// too expensive to compute here. Cache it in regularFile.
-		stat.Blocks = allocatedBlocksForSize(stat.Size)
+		stat.Blocks = impl.pages.Load() * (uint64(hostarch.PageSize) / 512)
 	case *directory:
 		stat.Size = direntSize * (2 + uint64(impl.numChildren.Load()))
 		// stat.Blocks is 0.
@@ -842,7 +879,7 @@ func (i *inode) statTo(stat *linux.Statx) {
 	}
 }
 
-func (i *inode) setStat(ctx context.Context, creds *auth.Credentials, opts *vfs.SetStatOptions) error {
+func (i *inode) setStat(ctx context.Context, creds *auth.Credentials, opts *vfs.SetStatOptions, rp *vfs.ResolvingPath, dentry *vfs.Dentry) error {
 	stat := &opts.Stat
 	if stat.Mask == 0 {
 		return nil
@@ -851,8 +888,55 @@ func (i *inode) setStat(ctx context.Context, creds *auth.Credentials, opts *vfs.
 		return linuxerr.EPERM
 	}
 	mode := linux.FileMode(i.mode.Load())
-	if err := vfs.CheckSetStat(ctx, creds, opts, mode, i.accessACL.Load(), auth.KUID(i.uid.Load()), auth.KGID(i.gid.Load())); err != nil {
+	if stat.Mask&linux.STATX_SIZE != 0 {
+		switch mode.FileType() {
+		case linux.ModeRegular:
+		case linux.ModeDirectory:
+			return linuxerr.EISDIR
+		default:
+			return linuxerr.EINVAL
+		}
+	}
+	if err := vfs.CheckSetStatPermissions(creds, opts, mode, i.accessACL.Load(), auth.KUID(i.uid.Load()), auth.KGID(i.gid.Load())); err != nil {
 		return err
+	}
+	var mnt *vfs.Mount
+	if rp != nil && stat.Mask&linux.STATX_SIZE != 0 {
+		// Truncating a file writes to the mount, so a read-only mount fails it
+		// after file-type and DAC checks and before ETXTBSY and Landlock.
+		mnt = rp.Mount()
+		if err := mnt.CheckBeginWrite(); err != nil {
+			return err
+		}
+	}
+	err := i.setStatAfterWriteBegin(ctx, opts, rp, dentry, mode)
+	if mnt != nil {
+		mnt.EndWrite()
+	}
+	return err
+}
+
+// setStatAfterWriteBegin is the part of setStat that runs after the file-type
+// and DAC checks, and, for a truncation through rp, after rp.Mount() grants
+// write access.
+func (i *inode) setStatAfterWriteBegin(ctx context.Context, opts *vfs.SetStatOptions, rp *vfs.ResolvingPath, dentry *vfs.Dentry, mode linux.FileMode) error {
+	stat := &opts.Stat
+	if opts.NeedWritePerm {
+		// truncate(2), unlike ftruncate(2), acquires write access to the file
+		// and so fails with ETXTBSY if it is being executed.
+		if err := i.writeCount.CheckWrite(); err != nil {
+			return err
+		}
+	}
+	if stat.Mask&linux.STATX_SIZE != 0 {
+		if rp != nil {
+			if err := rp.CheckLandlockSetStat(ctx, dentry, mode, opts); err != nil {
+				return err
+			}
+		}
+		if err := vfs.CheckSetStatSizeLimit(ctx, opts); err != nil {
+			return err
+		}
 	}
 
 	i.mu.Lock()
@@ -863,18 +947,12 @@ func (i *inode) setStat(ctx context.Context, creds *auth.Credentials, opts *vfs.
 	)
 	mask := stat.Mask
 	if mask&linux.STATX_SIZE != 0 {
-		switch impl := i.impl.(type) {
-		case *regularFile:
-			if err := impl.truncateNoTimeUpdateLocked(stat.Size); err != nil {
-				return err
-			}
-			needsMtimeBump = true
-			needsCtimeBump = true
-		case *directory:
-			return linuxerr.EISDIR
-		default:
-			return linuxerr.EINVAL
+		// setStat refuses to change the size of a file that is not regular.
+		if err := i.impl.(*regularFile).truncateNoTimeUpdateLocked(stat.Size); err != nil {
+			return err
 		}
+		needsMtimeBump = true
+		needsCtimeBump = true
 	}
 	if mask&linux.STATX_UID != 0 {
 		i.uid.Store(stat.UID)
@@ -970,15 +1048,6 @@ func (i *inode) setStat(ctx context.Context, creds *auth.Credentials, opts *vfs.
 	}
 
 	return nil
-}
-
-// allocatedBlocksForSize returns the number of 512B blocks needed to
-// accommodate the given size in bytes, as appropriate for struct
-// stat::st_blocks and struct statx::stx_blocks. (Note that this 512B block
-// size is independent of the "preferred block size for I/O", struct
-// stat::st_blksize and struct statx::stx_blksize.)
-func allocatedBlocksForSize(size uint64) uint64 {
-	return (size + 511) / 512
 }
 
 func (i *inode) direntType() uint8 {
@@ -1078,22 +1147,27 @@ func (i *inode) listXattr(creds *auth.Credentials, size uint64) ([]string, error
 }
 
 func (i *inode) getXattr(creds *auth.Credentials, opts *vfs.GetXattrOptions) (string, error) {
-	if err := i.checkXattrPrefix(opts.Name); err != nil {
-		return "", err
-	}
 	mode := linux.FileMode(i.mode.Load())
 	kuid := auth.KUID(i.uid.Load())
 	kgid := auth.KGID(i.gid.Load())
+
+	// Linux requires read permission for xattr reads outside the security.*,
+	// system.*, and trusted.* namespaces, and applies the check before any
+	// handler-specific rejection; see fs/xattr.c:xattr_permission().
+	if vfs.XattrReadNeedsFilePermission(opts.Name) {
+		acl := i.accessACL.Load()
+		if err := vfs.GenericCheckPermissions(creds, vfs.MayRead, mode, acl, kuid, kgid); err != nil {
+			return "", err
+		}
+	}
+	if err := i.checkXattrPrefix(opts.Name); err != nil {
+		return "", err
+	}
 
 	if strings.HasPrefix(opts.Name, linux.XATTR_SYSTEM_PREFIX) {
 		// Handle POSIX ACL xattrs
 		xattr, err := vfs.ACLGetXattr(creds, opts, mode, i.accessACL.Load(), i.defaultACL.Load())
 		return xattr, err
-	}
-
-	acl := i.accessACL.Load()
-	if err := vfs.GenericCheckPermissions(creds, vfs.MayRead, mode, acl, kuid, kgid); err != nil {
-		return "", err
 	}
 
 	return i.xattrs.GetXattr(creds, mode, kuid, opts)
@@ -1238,7 +1312,7 @@ func (fd *fileDescription) Stat(ctx context.Context, opts vfs.StatOptions) (linu
 
 // SetStat implements vfs.FileDescriptionImpl.SetStat.
 func (fd *fileDescription) SetStat(ctx context.Context, opts vfs.SetStatOptions) error {
-	return fd.dentry().inode.setStat(ctx, auth.CredentialsFromContext(ctx), &opts)
+	return fd.dentry().inode.setStat(ctx, auth.CredentialsFromContext(ctx), &opts, nil /* rp */, nil /* dentry */)
 }
 
 // StatFS implements vfs.FileDescriptionImpl.StatFS.
@@ -1322,10 +1396,10 @@ func parseSize(s string) (uint64, bool, error) {
 		count = count << 10
 		s = s[:len(s)-1]
 	case '%':
-		if totalHostMem == 0 {
+		if usage.MaximumTotalMemoryBytes == 0 {
 			return 0, false, fmt.Errorf("could not determine size limit as total system memory is unknown")
 		}
-		count *= totalHostMem / 100
+		count *= usage.MaximumTotalMemoryBytes / 100
 		s = s[:len(s)-1]
 		percentageUsed = true
 	}

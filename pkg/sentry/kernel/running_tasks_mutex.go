@@ -30,28 +30,40 @@ const ()
 // Lock locks m.
 // +checklocksignore
 func (m *runningTasksMutex) Lock() {
-	locking.AddGLock(runningTasksprefixIndex, -1)
+	locking.AddGLock(runningTasksprefixIndex, -1) // escapes: lockdep.
 	m.mu.Lock()
 }
 
 // NestedLock locks m knowing that another lock of the same type is held.
 // +checklocksignore
 func (m *runningTasksMutex) NestedLock(i runningTaskslockNameIndex) {
-	locking.AddGLock(runningTasksprefixIndex, int(i))
+	locking.AddGLock(runningTasksprefixIndex, int(i)) // escapes: lockdep.
 	m.mu.Lock()
 }
 
 // Unlock unlocks m.
 // +checklocksignore
 func (m *runningTasksMutex) Unlock() {
-	locking.DelGLock(runningTasksprefixIndex, -1)
+	locking.DelGLock(runningTasksprefixIndex, -1) // escapes: lockdep.
 	m.mu.Unlock()
 }
 
 // NestedUnlock unlocks m knowing that another lock of the same type is held.
 // +checklocksignore
 func (m *runningTasksMutex) NestedUnlock(i runningTaskslockNameIndex) {
-	locking.DelGLock(runningTasksprefixIndex, int(i))
+	locking.DelGLock(runningTasksprefixIndex, int(i)) // escapes: lockdep.
+	m.mu.Unlock()
+}
+
+// LockBypass locks m without executing the validator.
+// +checklocksignore
+func (m *runningTasksMutex) LockBypass() {
+	m.mu.Lock()
+}
+
+// UnlockBypass undoes a single LockBypass call.
+// +checklocksignore
+func (m *runningTasksMutex) UnlockBypass() {
 	m.mu.Unlock()
 }
 

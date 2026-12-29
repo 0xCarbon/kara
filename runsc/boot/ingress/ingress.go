@@ -22,7 +22,7 @@
 // CLOSE_WRITE ends only the sender's data direction. CLOSE cancels the whole
 // connection, including any pending dial or queued data. A final CLOSE from the
 // relay acknowledges teardown; only then may the host reuse that connection ID.
-// This wire format is compatible with github.com/0xCarbon/oca/network/ingress.go.
+// This wire format is the frozen v1 host-ingress relay framing.
 //
 // Queues and the number of carried connections are bounded. A full queue
 // applies backpressure to the whole transport. Malformed frames fail the relay

@@ -23,6 +23,7 @@ import (
 
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/nlmsg"
+	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/syserr"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
@@ -32,15 +33,19 @@ var _ Stack = (*TestStack)(nil)
 
 // TestStack is a dummy implementation of Stack for tests.
 type TestStack struct {
-	InterfacesMap     map[int32]Interface
-	InterfaceAddrsMap map[int32][]InterfaceAddr
-	RouteList         []Route
-	SupportsIPv6Flag  bool
-	TCPRecvBufSize    TCPBufferSize
-	TCPSendBufSize    TCPBufferSize
-	TCPSACKFlag       bool
-	Recovery          TCPLossRecovery
-	IPForwarding      bool
+	InterfacesMap                map[int32]Interface
+	InterfaceAddrsMap            map[int32][]InterfaceAddr
+	RouteList                    []Route
+	SupportsIPv6Flag             bool
+	TCPRecvBufSize               TCPBufferSize
+	TCPSendBufSize               TCPBufferSize
+	TCPSACKFlag                  bool
+	Recovery                     TCPLossRecovery
+	AllowExternalLoopbackTraffic bool
+	IPv6KeepAddrOnDownFlag       bool
+
+	// forwarding contains the protocols for which forwarding is enabled.
+	forwarding sync.Map
 }
 
 // NewTestStack returns a TestStack with no network interfaces. The value of
@@ -86,13 +91,13 @@ func (s *TestStack) InterfaceIDs() []int32 {
 }
 
 // AddInterfaceAddr implements Stack.
-func (s *TestStack) AddInterfaceAddr(idx int32, addr InterfaceAddr) error {
+func (s *TestStack) AddInterfaceAddr(ctx context.Context, idx int32, addr InterfaceAddr) error {
 	s.InterfaceAddrsMap[idx] = append(s.InterfaceAddrsMap[idx], addr)
 	return nil
 }
 
 // RemoveInterfaceAddr implements Stack.
-func (s *TestStack) RemoveInterfaceAddr(idx int32, addr InterfaceAddr) error {
+func (s *TestStack) RemoveInterfaceAddr(ctx context.Context, idx int32, addr InterfaceAddr) error {
 	interfaceAddrs, ok := s.InterfaceAddrsMap[idx]
 	if !ok {
 		return fmt.Errorf("unknown idx: %d", idx)
@@ -112,6 +117,17 @@ func (s *TestStack) RemoveInterfaceAddr(idx int32, addr InterfaceAddr) error {
 // SupportsIPv6 implements Stack.
 func (s *TestStack) SupportsIPv6() bool {
 	return s.SupportsIPv6Flag
+}
+
+// IPv6KeepAddrOnDown implements Stack.
+func (s *TestStack) IPv6KeepAddrOnDown() bool {
+	return s.IPv6KeepAddrOnDownFlag
+}
+
+// SetIPv6KeepAddrOnDown implements Stack.
+func (s *TestStack) SetIPv6KeepAddrOnDown(enabled bool) error {
+	s.IPv6KeepAddrOnDownFlag = enabled
+	return nil
 }
 
 // TCPReceiveBufferSize implements Stack.
@@ -168,6 +184,11 @@ func (s *TestStack) RouteTable() []Route {
 	return s.RouteList
 }
 
+// MulticastGroups implements Stack.
+func (s *TestStack) MulticastGroups(family int) map[int32][]MulticastGroup {
+	return nil
+}
+
 // RemoveRoute implements Stack.
 func (s *TestStack) RemoveRoute(ctx context.Context, msg *nlmsg.Message) *syserr.Error {
 	return nil
@@ -207,9 +228,30 @@ func (s *TestStack) CleanupEndpoints() []stack.TransportEndpoint {
 // RestoreCleanupEndpoints implements Stack.
 func (s *TestStack) RestoreCleanupEndpoints([]stack.TransportEndpoint) {}
 
+// Forwarding implements Stack.
+func (s *TestStack) Forwarding(protocol tcpip.NetworkProtocolNumber) bool {
+	_, enabled := s.forwarding.Load(protocol)
+	return enabled
+}
+
 // SetForwarding implements Stack.
 func (s *TestStack) SetForwarding(protocol tcpip.NetworkProtocolNumber, enable bool) error {
-	s.IPForwarding = enable
+	if enable {
+		s.forwarding.Store(protocol, struct{}{})
+	} else {
+		s.forwarding.Delete(protocol)
+	}
+	return nil
+}
+
+// GetAllowExternalLoopbackTraffic implements Stack.
+func (s *TestStack) GetAllowExternalLoopbackTraffic(protocol tcpip.NetworkProtocolNumber) (bool, error) {
+	return s.AllowExternalLoopbackTraffic, nil
+}
+
+// SetAllowExternalLoopbackTraffic implements Stack.
+func (s *TestStack) SetAllowExternalLoopbackTraffic(protocol tcpip.NetworkProtocolNumber, enable bool) error {
+	s.AllowExternalLoopbackTraffic = enable
 	return nil
 }
 

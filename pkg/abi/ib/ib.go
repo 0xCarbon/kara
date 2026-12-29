@@ -71,6 +71,11 @@ type UverbsAttr struct {
 	Data     uint64
 }
 
+// UVERBS_ATTR_F_MANDATORY is the UverbsAttr.Flags bit (enum
+// uverbs_attrs_flags) that makes the kernel reject a request whose attribute
+// it does not support instead of ignoring the attribute.
+const UVERBS_ATTR_F_MANDATORY = 1 << 0
+
 // UVERBS ioctl object, method, and attribute IDs from
 // include/uapi/rdma/ib_user_ioctl_cmds.h. Only the entries the rdma proxy
 // models are listed; the enums are cherry-picked, so values are explicit.
@@ -81,6 +86,7 @@ const (
 	UVERBS_OBJECT_PD          = 1
 	UVERBS_OBJECT_CQ          = 3
 	UVERBS_OBJECT_QP          = 4
+	UVERBS_OBJECT_SRQ         = 5
 	UVERBS_OBJECT_AH          = 6
 	UVERBS_OBJECT_MR          = 7
 	UVERBS_OBJECT_ASYNC_EVENT = 16
@@ -98,6 +104,10 @@ const (
 
 	// enum uverbs_methods_pd.
 	UVERBS_METHOD_PD_DESTROY = 0
+
+	// enum uverbs_methods_srq.
+	UVERBS_METHOD_SRQ_CREATE  = 0
+	UVERBS_METHOD_SRQ_DESTROY = 1
 
 	// enum uverbs_methods_cq.
 	UVERBS_METHOD_CQ_CREATE  = 0
@@ -223,6 +233,30 @@ const (
 	UVERBS_ATTR_DESTROY_CQ_RESP   = 1
 )
 
+// enum uverbs_attrs_create_srq_cmd_attr_ids.
+const (
+	UVERBS_ATTR_CREATE_SRQ_HANDLE       = 0
+	UVERBS_ATTR_CREATE_SRQ_PD_HANDLE    = 1
+	UVERBS_ATTR_CREATE_SRQ_XRCD_HANDLE  = 2
+	UVERBS_ATTR_CREATE_SRQ_CQ_HANDLE    = 3
+	UVERBS_ATTR_CREATE_SRQ_USER_HANDLE  = 4
+	UVERBS_ATTR_CREATE_SRQ_MAX_WR       = 5
+	UVERBS_ATTR_CREATE_SRQ_MAX_SGE      = 6
+	UVERBS_ATTR_CREATE_SRQ_LIMIT        = 7
+	UVERBS_ATTR_CREATE_SRQ_MAX_NUM_TAGS = 8
+	UVERBS_ATTR_CREATE_SRQ_TYPE         = 9
+	UVERBS_ATTR_CREATE_SRQ_EVENT_FD     = 10
+	UVERBS_ATTR_CREATE_SRQ_RESP_MAX_WR  = 11
+	UVERBS_ATTR_CREATE_SRQ_RESP_MAX_SGE = 12
+	UVERBS_ATTR_CREATE_SRQ_RESP_SRQ_NUM = 13
+)
+
+// enum uverbs_attrs_destroy_srq_cmd_attr_ids.
+const (
+	UVERBS_ATTR_DESTROY_SRQ_HANDLE = 0
+	UVERBS_ATTR_DESTROY_SRQ_RESP   = 1
+)
+
 // enum uverbs_attrs_create_qp_cmd_attr_ids.
 const (
 	UVERBS_ATTR_CREATE_QP_HANDLE           = 0
@@ -245,6 +279,10 @@ const (
 	UVERBS_ATTR_CREATE_QP_SQ_BUF_UMEM      = 17
 )
 
+// IB_UVERBS_QPT_RAW_PACKET is the raw-packet queue pair type from enum
+// ib_uverbs_qp_type in include/uapi/rdma/ib_user_ioctl_verbs.h.
+const IB_UVERBS_QPT_RAW_PACKET = 8
+
 // enum uverbs_attrs_destroy_qp_cmd_attr_ids.
 const (
 	UVERBS_ATTR_DESTROY_QP_HANDLE = 0
@@ -264,9 +302,26 @@ const (
 
 // mlx5 driver-namespace object/method/attr IDs from
 // include/uapi/rdma/mlx5_user_ioctl_cmds.h. The UAR (User Access Region) is
-// the CQ/QP doorbell page.
+// the CQ/QP doorbell page. DEVX carries device firmware commands.
 const (
-	MLX5_IB_OBJECT_UAR = 0x1008
+	MLX5_IB_OBJECT_DEVX = 0x1000
+	MLX5_IB_OBJECT_UAR  = 0x1008
+
+	// enum mlx5_ib_devx_methods.
+	MLX5_IB_METHOD_DEVX_OTHER = 0x1000
+
+	// enum mlx5_ib_devx_other_attrs.
+	MLX5_IB_ATTR_DEVX_OTHER_CMD_IN  = 0x1000
+	MLX5_IB_ATTR_DEVX_OTHER_CMD_OUT = 0x1001
+
+	// enum mlx5_ib_device_methods.
+	MLX5_IB_METHOD_GET_DATA_DIRECT_SYSFS_PATH = 0x1001
+
+	// enum mlx5_ib_get_data_direct_sysfs_path_attrs.
+	MLX5_IB_ATTR_GET_DATA_DIRECT_SYSFS_PATH = 0x1000
+
+	// enum mlx5_ib_reg_dmabuf_mr_attrs.
+	MLX5_IB_ATTR_REG_DMABUF_MR_ACCESS_FLAGS = 0x1000
 
 	// enum mlx5_ib_uar_obj_methods.
 	MLX5_IB_METHOD_UAR_OBJ_ALLOC   = 0x1000
@@ -282,6 +337,10 @@ const (
 	// enum mlx5_ib_uar_obj_destroy_attrs.
 	MLX5_IB_ATTR_UAR_OBJ_DESTROY_HANDLE = 0x1000
 )
+
+// MLX5_CMD_OP_QUERY_HCA_CAP is the mlx5 firmware command opcode that reads a
+// device capability page (include/linux/mlx5/mlx5_ifc.h).
+const MLX5_CMD_OP_QUERY_HCA_CAP = 0x100
 
 // EFA driver-namespace method/attr IDs from include/uapi/rdma/efa-abi.h. EFA
 // extends the standard UVERBS_OBJECT_MR with a query method returning the
@@ -302,9 +361,31 @@ const (
 // include/uapi/rdma/ib_user_verbs.h), as carried by the INVOKE_WRITE
 // WRITE_CMD attribute.
 const (
-	IB_USER_VERBS_CMD_REG_MR   = 9
-	IB_USER_VERBS_CMD_DEREG_MR = 13
+	IB_USER_VERBS_CMD_QUERY_DEVICE        = 1
+	IB_USER_VERBS_CMD_QUERY_PORT          = 2
+	IB_USER_VERBS_CMD_ALLOC_PD            = 3
+	IB_USER_VERBS_CMD_DEALLOC_PD          = 4
+	IB_USER_VERBS_CMD_CREATE_AH           = 5
+	IB_USER_VERBS_CMD_DESTROY_AH          = 8
+	IB_USER_VERBS_CMD_REG_MR              = 9
+	IB_USER_VERBS_CMD_DEREG_MR            = 13
+	IB_USER_VERBS_CMD_ALLOC_MW            = 14
+	IB_USER_VERBS_CMD_DEALLOC_MW          = 16
+	IB_USER_VERBS_CMD_CREATE_COMP_CHANNEL = 17
+	IB_USER_VERBS_CMD_REQ_NOTIFY_CQ       = 23
+	IB_USER_VERBS_CMD_QUERY_QP            = 25
+	IB_USER_VERBS_CMD_MODIFY_QP           = 26
+	IB_USER_VERBS_CMD_ATTACH_MCAST        = 30
+	IB_USER_VERBS_CMD_DETACH_MCAST        = 31
+	IB_USER_VERBS_CMD_MODIFY_SRQ          = 33
+	IB_USER_VERBS_CMD_QUERY_SRQ           = 34
+	IB_USER_VERBS_CMD_CLOSE_XRCD          = 38
+	IB_USER_VERBS_CMD_OPEN_QP             = 40
 )
+
+// IB_USER_VERBS_CMD_FLAG_EXTENDED is OR'd into the WRITE_CMD value to select the
+// extended (_EX) form of a command (include/uapi/rdma/ib_user_verbs.h).
+const IB_USER_VERBS_CMD_FLAG_EXTENDED = 0x80000000
 
 // UverbsRegMR is struct ib_uverbs_reg_mr, the legacy write-path REG_MR
 // command (include/uapi/rdma/ib_user_verbs.h). Variable-length driver data
@@ -332,6 +413,15 @@ type UverbsRegMRResp struct {
 	RKey     uint32
 }
 
+// UverbsCreateCompChannelResp is struct ib_uverbs_create_comp_channel_resp,
+// CREATE_COMP_CHANNEL's response (include/uapi/rdma/ib_user_verbs.h).
+//
+// +marshal
+type UverbsCreateCompChannelResp struct {
+	_  structs.HostLayout
+	FD uint32
+}
+
 // Mlx5CreatePrefix is the common prefix of struct mlx5_ib_create_cq and
 // struct mlx5_ib_create_qp (include/uapi/rdma/mlx5-abi.h): the work-queue
 // buffer and doorbell guest addresses.
@@ -341,4 +431,18 @@ type Mlx5CreatePrefix struct {
 	_       structs.HostLayout
 	BufAddr uint64
 	DBAddr  uint64
+}
+
+// Mlx5CreateCQMinSize is offsetofend(struct mlx5_ib_create_cq,
+// cqe_comp_res_format), the shortest UHW_IN accepted by mlx5.
+const Mlx5CreateCQMinSize = 22
+
+// Mlx5CreateQPQueueSizes follows Mlx5CreatePrefix in struct mlx5_ib_create_qp.
+//
+// +marshal
+type Mlx5CreateQPQueueSizes struct {
+	_          structs.HostLayout
+	SQWQECount uint32
+	RQWQECount uint32
+	RQWQEShift uint32
 }

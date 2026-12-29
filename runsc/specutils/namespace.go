@@ -21,12 +21,12 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 
 	"github.com/moby/sys/capability"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
-
 	"gvisor.dev/gvisor/pkg/log"
 )
 
@@ -53,11 +53,13 @@ func nsCloneFlag(nst specs.LinuxNamespaceType) uintptr {
 	}
 }
 
-// nsPath returns the path of the namespace for the current process and the
-// given namespace.
+// nsPath returns the path to the calling thread's namespace of the given type.
+// /proc/self/ns refers to the thread group leader, which can be in a different
+// namespace. See proc_thread-self(5).
 func nsPath(nst specs.LinuxNamespaceType) string {
+	const base = "/proc/thread-self/ns"
+
 	// LINT.IfChange
-	base := "/proc/self/ns"
 	switch nst {
 	case specs.CgroupNamespace:
 		return filepath.Join(base, "cgroup")
@@ -230,6 +232,17 @@ func HasCapabilities(cs ...capability.Cap) bool {
 		}
 	}
 	return true
+}
+
+// SetgroupsAllowed returns true if the user is allowed to set supplementary
+// groups.
+func SetgroupsAllowed() bool {
+	policy, err := os.ReadFile("/proc/self/setgroups")
+	if err != nil {
+		log.Warningf("Failed to read the user namespace setgroups policy; err: %v", err)
+		return false
+	}
+	return strings.TrimSpace(string(policy)) == "allow"
 }
 
 // MaybeRunAsRoot ensures the process runs with capabilities needed to create a

@@ -75,10 +75,9 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/loader"
 	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/seccheck"
+	pb "gvisor.dev/gvisor/pkg/sentry/seccheck/points/points_go_proto"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/syserr"
-
-	pb "gvisor.dev/gvisor/pkg/sentry/seccheck/points/points_go_proto"
 )
 
 // Execve implements the execve(2) syscall by first doing these two potentially stop-requiring tasks:
@@ -251,7 +250,9 @@ func (r *runExecveAfterExecveCredsLock) execveWithImage(t *Task, newImage *TaskI
 		// if they exited via _exit(2) with exit code 0." - ptrace(2)
 		for sibling := t.tg.tasks.Front(); sibling != nil; sibling = sibling.Next() {
 			if t != sibling {
-				sibling.killLocked()
+				// The list contains tasks in t.tg; checklocks cannot infer
+				// that sibling uses the signal mutex held above.
+				sibling.killLocked() // +checklocksignore
 			}
 		}
 		// The last sibling to exit will wake t.
@@ -290,22 +291,10 @@ func (r *runExecveAfterSiblingExitStop) execute(t *Task) taskRunState {
 		oldTID = tracer.tg.pidns.tids[t]
 	}
 	t.promoteLocked()
-	// "POSIX timers are not preserved (timer_create(2))." - execve(2). Handle
-	// this first since POSIX timers are protected by the signal mutex, which
-	// we're about to change. Note that we have to stop and destroy timers
-	// without holding any mutexes to avoid circular lock ordering.
-	var its []*IntervalTimer
-	oldSignalHandlers := t.tg.signalHandlers
-	oldSignalHandlers.mu.Lock()
-	for _, it := range t.tg.timers {
-		its = append(its, it)
-	}
-	clear(t.tg.timers)
-	oldSignalHandlers.mu.Unlock()
+	// "POSIX timers are not preserved (timer_create(2))." - execve(2).
+	// ThreadGroup.timerMu precedes the TaskSet mutex in the lock order.
 	t.tg.pidns.owner.mu.Unlock()
-	for _, it := range its {
-		it.DestroyTimer()
-	}
+	t.tg.destroyIntervalTimers()
 	t.tg.pidns.owner.mu.Lock()
 	// "During an execve(2), the dispositions of handled signals are reset to
 	// the default; the dispositions of ignored signals are left unchanged. ...
@@ -322,6 +311,7 @@ func (r *runExecveAfterSiblingExitStop) execute(t *Task) taskRunState {
 	//	- "Disposition" only means sigaction::sa_handler/sa_sigaction; flags,
 	//		restorer (if present), and mask are always reset. (See Linux's
 	//		fs/exec.c:setup_new_exec => kernel/signal.c:flush_signal_handlers.)
+	oldSignalHandlers := t.tg.signalHandlers
 	oldSignalHandlers.mu.Lock() // to ensure ThreadGroup.signalLock()'s correctness
 	t.tg.setSignalHandlersLocked(oldSignalHandlers.copyForExecLocked())
 	t.endStopCond.L = &t.tg.signalHandlers.mu
@@ -345,9 +335,7 @@ func (r *runExecveAfterSiblingExitStop) execute(t *Task) taskRunState {
 	t.tg.oldRSeqCritical.Store(&OldRSeqCriticalRegion{})
 	t.tg.pidns.owner.mu.Unlock()
 
-	oldFDTable := t.fdTable
-	t.fdTable = t.fdTable.Fork(t, int32(t.fdTable.CurrentMaxFDs()))
-	oldFDTable.DecRef(t)
+	t.UnshareFdTable(int32(t.fdTable.CurrentMaxFDs()))
 
 	// Remove FDs with the CloseOnExec flag set.
 	t.fdTable.RemoveIf(t, func(_ *vfs.FileDescription, flags FDFlags) bool {
@@ -359,13 +347,13 @@ func (r *runExecveAfterSiblingExitStop) execute(t *Task) taskRunState {
 
 	// Parent should not signal the now privileged task, undocumented Linux behavior.
 	if r.secureExec {
-		t.parentDeathSignal = 0
+		t.SetParentDeathSignal(0)
 	}
 
 	// Update dumpability using just the old creds, see fs/exec.c:begin_new_exec().
-	// FIXME: Account for executables that may not be read when setting dumpability below.
 	oldCreds := t.creds.Load()
-	if oldCreds.EffectiveKUID != oldCreds.RealKUID ||
+	if r.image.NotDumpable ||
+		oldCreds.EffectiveKUID != oldCreds.RealKUID ||
 		oldCreds.EffectiveKGID != oldCreds.RealKGID {
 		r.image.MemoryManager.SetDumpability(mm.NotDumpable) // suid_dumpable is not implemented
 	} else {
@@ -375,9 +363,11 @@ func (r *runExecveAfterSiblingExitStop) execute(t *Task) taskRunState {
 	// Lower dumpability based on cred delta, see kernel/cred.c:commit_creds().
 	if r.newCreds.EffectiveKUID != oldCreds.EffectiveKUID ||
 		r.newCreds.EffectiveKGID != oldCreds.EffectiveKGID ||
+		r.newCreds.FilesystemKUID != oldCreds.FilesystemKUID ||
+		r.newCreds.FilesystemKGID != oldCreds.FilesystemKGID ||
 		!r.newCreds.PermittedCaps.IsSubsetOf(oldCreds.PermittedCaps) {
 		r.image.MemoryManager.SetDumpability(mm.NotDumpable) // suid_dumpable is not implemented
-		t.parentDeathSignal = 0
+		t.SetParentDeathSignal(0)
 	}
 
 	// Switch to the new process.
@@ -405,10 +395,10 @@ func (r *runExecveAfterSiblingExitStop) execute(t *Task) taskRunState {
 // promoteLocked makes t the leader of its thread group. If t is already the
 // thread group leader, promoteLocked is a no-op.
 //
-// Preconditions:
-//   - All other tasks in t's thread group, including the existing leader (if it
-//     is not t), have reached TaskExitZombie.
-//   - The TaskSet mutex must be locked for writing.
+// Preconditions: All other tasks in t's thread group, including the existing
+// leader (if it is not t), have reached TaskExitZombie.
+//
+// +checklocks:t.tg.pidns.owner.mu
 func (t *Task) promoteLocked() {
 	oldLeader := t.tg.leader
 	if t == oldLeader {
@@ -571,30 +561,30 @@ func execveSeccheckInfo(t *Task, argv, env []string, executable *vfs.FileDescrip
 						break
 					}
 
-					fdt := child.FDTable()
-					if fdt == nil {
-						continue
-					}
-
-					// Check if the sibling writes to t's stdin pipe via stdout (fd 1).
-					if pipeIn != nil && info.PipeInputProc == nil {
-						if childOut, _ := fdt.Get(1); childOut != nil {
-							pfd, ok := childOut.Impl().(*pipe.VFSPipeFD)
-							if ok && pfd.Pipe() == pipeIn {
-								info.PipeInputProc = pipeProcInfo(child, fields.Context)
+					var childIn, childOut *vfs.FileDescription
+					child.WithMuLocked(func(child *Task) {
+						if fdt := child.FDTable(); fdt != nil {
+							if pipeIn != nil && info.PipeInputProc == nil {
+								childOut, _ = fdt.Get(1)
 							}
-							childOut.DecRef(t)
+							if pipeOut != nil && info.PipeOutputProc == nil {
+								childIn, _ = fdt.Get(0)
+							}
 						}
+					})
+					// Check if the sibling writes to t's stdin pipe via stdout (fd 1).
+					if childOut != nil {
+						if pfd, ok := childOut.Impl().(*pipe.VFSPipeFD); ok && pfd.Pipe() == pipeIn {
+							info.PipeInputProc = pipeProcInfo(child, fields.Context)
+						}
+						childOut.DecRef(t)
 					}
 					// Check if the sibling reads from t's stdout pipe via stdin (fd 0).
-					if pipeOut != nil && info.PipeOutputProc == nil {
-						if childIn, _ := fdt.Get(0); childIn != nil {
-							pfd, ok := childIn.Impl().(*pipe.VFSPipeFD)
-							if ok && pfd.Pipe() == pipeOut {
-								info.PipeOutputProc = pipeProcInfo(child, fields.Context)
-							}
-							childIn.DecRef(t)
+					if childIn != nil {
+						if pfd, ok := childIn.Impl().(*pipe.VFSPipeFD); ok && pfd.Pipe() == pipeOut {
+							info.PipeOutputProc = pipeProcInfo(child, fields.Context)
 						}
+						childIn.DecRef(t)
 					}
 				}
 			}

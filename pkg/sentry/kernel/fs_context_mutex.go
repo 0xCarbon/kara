@@ -7,12 +7,10 @@ import (
 	"gvisor.dev/gvisor/pkg/sync/locking"
 )
 
-// Mutex is sync.Mutex with the correctness validator.
-type fsContextMutex struct {
-	mu sync.Mutex
+// RWMutex is sync.RWMutex with the correctness validator.
+type fsContextRWMutex struct {
+	mu sync.RWMutex
 }
-
-var fsContextprefixIndex *locking.MutexClass
 
 // lockNames is a list of user-friendly lock names.
 // Populated in init.
@@ -29,36 +27,84 @@ const ()
 
 // Lock locks m.
 // +checklocksignore
-func (m *fsContextMutex) Lock() {
-	locking.AddGLock(fsContextprefixIndex, -1)
+func (m *fsContextRWMutex) Lock() {
+	locking.AddGLock(fsContextprefixIndex, -1) // escapes: lockdep.
 	m.mu.Lock()
 }
 
 // NestedLock locks m knowing that another lock of the same type is held.
 // +checklocksignore
-func (m *fsContextMutex) NestedLock(i fsContextlockNameIndex) {
-	locking.AddGLock(fsContextprefixIndex, int(i))
+func (m *fsContextRWMutex) NestedLock(i fsContextlockNameIndex) {
+	locking.AddGLock(fsContextprefixIndex, int(i)) // escapes: lockdep.
 	m.mu.Lock()
 }
 
 // Unlock unlocks m.
 // +checklocksignore
-func (m *fsContextMutex) Unlock() {
-	locking.DelGLock(fsContextprefixIndex, -1)
+func (m *fsContextRWMutex) Unlock() {
 	m.mu.Unlock()
+	locking.DelGLock(fsContextprefixIndex, -1) // escapes: lockdep.
 }
 
 // NestedUnlock unlocks m knowing that another lock of the same type is held.
 // +checklocksignore
-func (m *fsContextMutex) NestedUnlock(i fsContextlockNameIndex) {
-	locking.DelGLock(fsContextprefixIndex, int(i))
+func (m *fsContextRWMutex) NestedUnlock(i fsContextlockNameIndex) {
 	m.mu.Unlock()
+	locking.DelGLock(fsContextprefixIndex, int(i)) // escapes: lockdep.
 }
+
+// RLock locks m for reading.
+// +checklocksignore
+func (m *fsContextRWMutex) RLock() {
+	locking.AddGLock(fsContextprefixIndex, -1) // escapes: lockdep.
+	m.mu.RLock()
+}
+
+// NestedRLock locks m for reading knowing that another lock of the same type is held.
+// +checklocksignore
+func (m *fsContextRWMutex) NestedRLock(i fsContextlockNameIndex) {
+	locking.AddGLock(fsContextprefixIndex, int(i)) // escapes: lockdep.
+	m.mu.RLock()
+}
+
+// RUnlock undoes a single RLock call.
+// +checklocksignore
+func (m *fsContextRWMutex) RUnlock() {
+	m.mu.RUnlock()
+	locking.DelGLock(fsContextprefixIndex, -1) // escapes: lockdep.
+}
+
+// NestedRUnlock undoes a single NestedRLock call.
+// +checklocksignore
+func (m *fsContextRWMutex) NestedRUnlock(i fsContextlockNameIndex) {
+	m.mu.RUnlock()
+	locking.DelGLock(fsContextprefixIndex, int(i)) // escapes: lockdep.
+}
+
+// RLockBypass locks m for reading without executing the validator.
+// +checklocksignore
+func (m *fsContextRWMutex) RLockBypass() {
+	m.mu.RLock()
+}
+
+// RUnlockBypass undoes a single RLockBypass call.
+// +checklocksignore
+func (m *fsContextRWMutex) RUnlockBypass() {
+	m.mu.RUnlock()
+}
+
+// DowngradeLock atomically unlocks rw for writing and locks it for reading.
+// +checklocksignore
+func (m *fsContextRWMutex) DowngradeLock() {
+	m.mu.DowngradeLock()
+}
+
+var fsContextprefixIndex *locking.MutexClass
 
 // DO NOT REMOVE: The following function is automatically replaced.
 func fsContextinitLockNames() {}
 
 func init() {
 	fsContextinitLockNames()
-	fsContextprefixIndex = locking.NewMutexClass(reflect.TypeFor[fsContextMutex](), fsContextlockNames)
+	fsContextprefixIndex = locking.NewMutexClass(reflect.TypeFor[fsContextRWMutex](), fsContextlockNames)
 }

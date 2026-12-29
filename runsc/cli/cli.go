@@ -33,6 +33,7 @@ import (
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/refs"
 	"gvisor.dev/gvisor/pkg/sync"
+	"gvisor.dev/gvisor/runsc/autoplatform"
 	"gvisor.dev/gvisor/runsc/cmd/util"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/flag"
@@ -178,6 +179,12 @@ func Run(sidecar *gvisorbinaries.Binary, commands map[util.SubCommand]string, he
 		}
 	}
 
+	// Replace --platform=auto with a concrete platform. Child processes
+	// receive the concrete platform through their flags.
+	if err := autoplatform.Resolve(conf, spec); err != nil {
+		util.Fatalf("%v", err)
+	}
+
 	// Construct LogFileOpts for the subcommand.
 	lfOpts := &specutils.LogFileOpts{
 		SandboxID: "<unknown>",
@@ -229,7 +236,7 @@ func Run(sidecar *gvisorbinaries.Binary, commands map[util.SubCommand]string, he
 	} else {
 		// Stderr is reserved for the application, just discard the logs if no debug
 		// log is specified.
-		emitters = append(emitters, newEmitter("text", io.Discard))
+		emitters = append(emitters, discardEmitter{})
 	}
 
 	if *panicLogFD > -1 || *debugLogFD > -1 {
@@ -285,8 +292,10 @@ func Run(sidecar *gvisorbinaries.Binary, commands map[util.SubCommand]string, he
 		}
 	}
 	log.Infof(delimString)
+	if sidecar == nil && os.Getenv("GOMAXPROCS") == "" && runtime.GOMAXPROCS(0) > 2 {
+		log.Warningf("PERF: `GOMAXPROCS` is not set, so the Go runtime of this `runsc` process sizes itself for %d CPUs. Always invoke `runsc` with the `GOMAXPROCS=2` environment variable.", runtime.GOMAXPROCS(0))
+	}
 	gvisorbinaries.ReleaseEnforcementPolicy = conf.SidecarReleaseEnforcementPolicy
-	gvisorbinaries.UsagePolicy = conf.SidecarUsagePolicy
 	gvisorbinaries.VerifyMatchingRelease(sidecar)
 
 	if *coverageFD >= 0 {
@@ -327,6 +336,12 @@ func Run(sidecar *gvisorbinaries.Binary, commands map[util.SubCommand]string, he
 	os.Exit(128)
 }
 
+// discardEmitter drops logs without formatting them.
+type discardEmitter struct{}
+
+// Emit implements log.Emitter.Emit.
+func (discardEmitter) Emit(int, log.Level, time.Time, string, ...any) {}
+
 func newEmitter(format string, logFile io.Writer) log.Emitter {
 	switch format {
 	case "text":
@@ -347,7 +362,7 @@ func userLogEmitter(conf *config.Config, subcommand string) (log.Emitter, bool) 
 	}
 	// We need to manually scan for `--user-log-fd` since it is a flag of the
 	// `boot` subcommand. We know it is in `--user-log-fd=FD` format because
-	// we control how arguments to `runsc boot` are formatted.
+	// we control how arguments to the `boot` subcommand are formatted.
 	const userLogFDFlagPrefix = "--user-log-fd="
 	var userLog *os.File
 	for _, arg := range os.Args[1:] {

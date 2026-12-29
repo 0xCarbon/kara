@@ -626,6 +626,10 @@ func goString(cstring []byte) string {
 	return string(cstring)
 }
 
+// SizeOfXTCommentInfo is sizeof(struct xt_comment_info) in
+// include/uapi/linux/netfilter/xt_comment.h.
+const SizeOfXTCommentInfo = 256
+
 // XTTCP holds data for matching TCP packets. It corresponds to struct xt_tcp
 // in include/uapi/linux/netfilter/xt_tcpudp.h.
 //
@@ -786,6 +790,11 @@ const (
 	// Match if the socket exists for the packet. Forwarded
 	// packets do not have an associated socket.
 	XT_OWNER_SOCKET = 1 << 2
+	// Match the GID against supplementary groups too.
+	XT_OWNER_SUPPL_GROUPS = 1 << 3
+
+	// XT_OWNER_MASK holds every flag above.
+	XT_OWNER_MASK = XT_OWNER_UID | XT_OWNER_GID | XT_OWNER_SOCKET | XT_OWNER_SUPPL_GROUPS
 )
 
 // XT_MULTI_PORTS is the maximum number of ports that the
@@ -983,6 +992,20 @@ type XTMarkMtinfo1 struct {
 // SizeOfXTMarkMtinfo1 is the size of XTMarkMtinfo1.
 const SizeOfXTMarkMtinfo1 = 12
 
+// XTMarkTarget is the MARK target: an XTEntryTarget followed by struct
+// xt_mark_tginfo2 from include/uapi/linux/netfilter/xt_mark.h.
+//
+// +marshal
+type XTMarkTarget struct {
+	_      structs.HostLayout
+	Target XTEntryTarget
+	Mark   uint32
+	Mask   uint32
+}
+
+// SizeOfXTMarkTarget is the size of an XTMarkTarget.
+const SizeOfXTMarkTarget = 40
+
 // Ref: include/uapi/linux/netfilter_ipv4/ipt_REJECT.h:enum ipt_reject_with
 const (
 	IPT_ICMP_NET_UNREACHABLE = iota
@@ -1067,6 +1090,9 @@ type XTAddrtypeInfoV1 struct {
 	Dest   uint16
 	Flags  uint32
 }
+
+// SizeOfXTAddrtypeInfoV1 is the size of struct xt_addrtype_info_v1.
+const SizeOfXTAddrtypeInfoV1 = 8
 
 // XTAddrtypeInfo corresponds to struct xt_addrtype_info in
 // include/uapi/linux/netfilter/xt_addrtype.h.

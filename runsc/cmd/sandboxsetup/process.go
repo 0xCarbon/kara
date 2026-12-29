@@ -23,10 +23,10 @@ import (
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
-
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/runsc/cmd/util"
 	"gvisor.dev/gvisor/runsc/flag"
+	"gvisor.dev/gvisor/runsc/gvisorbinaries"
 	"gvisor.dev/gvisor/runsc/specutils"
 	"gvisor.dev/gvisor/runsc/starttime"
 )
@@ -45,7 +45,9 @@ func SetCapsAndCallSelf(args []string, caps *specs.LinuxCapabilities) error {
 	binPath := specutils.ExePath
 
 	log.Infof("Execve %q again, bye!", binPath)
-	err := unix.Exec(binPath, args, starttime.AppendEnviron(os.Environ()))
+	// Carry the start time over to the re-exec'd process, and record when the
+	// re-exec happened.
+	err := unix.Exec(binPath, args, starttime.ReexecEnviron(os.Environ()))
 	return fmt.Errorf("error executing %s: %v", binPath, err)
 }
 
@@ -72,7 +74,9 @@ func CallSelfAsNobody(args []string) error {
 	binPath := specutils.ExePath
 
 	log.Infof("Execve %q again, bye!", binPath)
-	err := unix.Exec(binPath, args, starttime.AppendEnviron(os.Environ()))
+	// Carry the start time over to the re-exec'd process, and record when the
+	// re-exec happened.
+	err := unix.Exec(binPath, args, starttime.ReexecEnviron(os.Environ()))
 	return fmt.Errorf("error executing %s: %v", binPath, err)
 }
 
@@ -133,18 +137,23 @@ func SyncUsernsForRootless(fd int, uid uint32, gid uint32) {
 	}
 }
 
-// ExecProcUmounter executes a child process that umounts /proc when the
-// returned pipe is closed.
-func ExecProcUmounter() (*exec.Cmd, *os.File) {
+// ExecProcUmounter executes the gvisor-proc-umounter binary `umounter` as a
+// child process that umounts /proc when the returned pipe is written to.
+// `umounter` may be an O_PATH file, so that it can be executed after the host
+// filesystem is no longer reachable.
+func ExecProcUmounter(umounter *os.File) (*exec.Cmd, *os.File) {
 	r, w, err := os.Pipe()
 	if err != nil {
 		util.Fatalf("error creating a pipe: %v", err)
 	}
 	defer r.Close()
 
-	cmd := exec.Command(specutils.ExePath)
-	cmd.Args = append(cmd.Args, "umount", "--sync-fd=3", "/proc")
-	cmd.ExtraFiles = append(cmd.ExtraFiles, r)
+	// The sync pipe gets FD 3 and `umounter` gets FD 4 in the child.
+	// LINT.IfChange
+	cmd := exec.Command("/proc/self/fd/4", "/proc")
+	cmd.ExtraFiles = []*os.File{r, umounter}
+	// LINT.ThenChange(../../procumounter/procumounter.c)
+	cmd.Args[0] = gvisorbinaries.ProcUmounter.Name
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -157,29 +166,39 @@ func ExecProcUmounter() (*exec.Cmd, *os.File) {
 // UmountProc writes to syncFD signalling the process started by
 // ExecProcUmounter() to umount /proc.
 func UmountProc(syncFD int) {
-	UmountProcFile(os.NewFile(uintptr(syncFD), "procfs umount sync FD"))
+	UmountProcFile(os.NewFile(uintptr(syncFD), "procfs umount sync FD"), waitForProcUmounter)
 }
 
-// UmountProcFile is like `UmountProc`, but takes the pipe's write end as an
-// `os.File`. This must be used when the caller already holds a `os.File`
-// (e.g. when the boot process continues without re-exec'ing).
-func UmountProcFile(syncFile *os.File) {
+// UmountProcFile signals the helper and waits for it to finish before
+// verifying that /proc is gone.
+//
+// Callers that already own the pipe as an *os.File must pass that file here.
+// Wrapping the same descriptor twice lets either owner close it.
+func UmountProcFile(syncFile *os.File, wait func() error) {
 	buf := make([]byte, 1)
 	if w, err := syncFile.Write(buf); err != nil || w != 1 {
 		util.Fatalf("unable to write into the proc umounter descriptor: %v", err)
 	}
 	syncFile.Close()
 
-	var waitStatus unix.WaitStatus
-	if _, err := unix.Wait4(0, &waitStatus, 0, nil); err != nil {
-		util.Fatalf("error waiting for the proc umounter process: %v", err)
-	}
-	if !waitStatus.Exited() || waitStatus.ExitStatus() != 0 {
-		util.Fatalf("the proc umounter process failed: %v", waitStatus)
+	if err := wait(); err != nil {
+		util.Fatalf("waiting for the proc umounter: %v", err)
 	}
 	if err := unix.Access("/proc/self", unix.F_OK); err != unix.ENOENT {
 		util.Fatalf("/proc is still accessible")
 	}
+}
+
+// After an exec the synchronization FD is inherited but the exec.Cmd is gone.
+func waitForProcUmounter() error {
+	var status unix.WaitStatus
+	if _, err := unix.Wait4(0, &status, 0, nil); err != nil {
+		return err
+	}
+	if !status.Exited() || status.ExitStatus() != 0 {
+		return fmt.Errorf("proc umounter exited with %v", status)
+	}
+	return nil
 }
 
 // UmountProcInProcess umounts /proc directly from the calling process.

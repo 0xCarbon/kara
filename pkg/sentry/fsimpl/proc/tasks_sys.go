@@ -17,7 +17,6 @@ package proc
 import (
 	"bytes"
 	"fmt"
-	"io"
 	"math"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -34,7 +33,9 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/version"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
+	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
 
@@ -46,10 +47,161 @@ const (
 	tcpWMem
 )
 
-// newSysDir returns the dentry corresponding to /proc/sys directory.
+// lazySysDir is a /proc/sys directory whose children are created on first
+// use.
+//
+// Each procfs instance can have many /proc/sys inodes, and most workloads only
+// access a few of them. Creating them lazily keeps unused ones out of memory
+// and out of checkpoints: directories that were never populated are saved
+// empty, and are populated after restore if needed.
+//
+// It is only used for directories that have children, so that
+// HasChildren doesn't need to populate it.
+//
+// +stateify savable
+type lazySysDir struct {
+	kernfs.StaticDirectory
+
+	fs    *filesystem
+	k     *kernel.Kernel
+	creds *auth.Credentials
+
+	// path is the path of the directory relative to /proc/sys.
+	// It identifies the children to create.
+	// See filesystem.sysDirChildren. Immutable.
+	path string
+
+	// populateMu serializes populate calls.
+	populateMu sync.Mutex `state:"nosave"`
+
+	// populated is true once the children of the directory have been
+	// created.
+	populated atomicbitops.Bool
+}
+
+var _ kernfs.Inode = (*lazySysDir)(nil)
+
+func (fs *filesystem) newLazySysDir(ctx context.Context, creds *auth.Credentials, k *kernel.Kernel, path string) kernfs.Inode {
+	d := &lazySysDir{
+		fs:    fs,
+		k:     k,
+		creds: creds,
+		path:  path,
+	}
+	d.StaticDirectory.Init(ctx, creds, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), 0555, kernfs.GenericDirectoryFDOptions{
+		SeekEnd: kernfs.SeekEndZero,
+	})
+	d.InitRefs()
+	d.OrderedChildren.Init(kernfs.OrderedChildrenOptions{})
+	// Set the link count of the populated directory now, so that Stat does
+	// not need to populate d.
+	d.IncLinks(uint32(len(sysSubdirs(path))))
+	return d
+}
+
+// populate creates the children of d if it is not already populated.
+func (d *lazySysDir) populate(ctx context.Context) {
+	if d.populated.Load() {
+		return
+	}
+	d.populateMu.Lock()
+	defer d.populateMu.Unlock()
+	if d.populated.Load() {
+		return
+	}
+	// sysDirChildren creates subdirectories only from sysSubdirs, so the
+	// link count set by newLazySysDir is correct unless sysDirFiles returns
+	// a directory.
+	if links, want := d.OrderedChildren.Populate(d.fs.sysDirChildren(ctx, d.creds, d.k, d.path)), uint32(len(sysSubdirs(d.path))); links != want {
+		panic(fmt.Sprintf("/proc/sys/%s populated %d subdirectories, want %d", d.path, links, want))
+	}
+	d.populated.Store(true)
+}
+
+// Lookup implements kernfs.Inode.Lookup.
+func (d *lazySysDir) Lookup(ctx context.Context, name string) (kernfs.Inode, error) {
+	d.populate(ctx)
+	return d.StaticDirectory.Lookup(ctx, name)
+}
+
+// Open implements kernfs.Inode.Open.
+func (d *lazySysDir) Open(ctx context.Context, rp *vfs.ResolvingPath, kd *kernfs.Dentry, opts vfs.OpenOptions) (*vfs.FileDescription, error) {
+	// Populate before GenericDirectoryFD reads d.OrderedChildren.
+	d.populate(ctx)
+	return d.StaticDirectory.Open(ctx, rp, kd, opts)
+}
+
+// HasChildren implements kernfs.Inode.HasChildren.
+func (d *lazySysDir) HasChildren() bool {
+	// Every lazySysDir has children once populated.
+	return !d.populated.Load() || d.StaticDirectory.HasChildren()
+}
+
+// newSysDir returns the inode for the /proc/sys directory.
 func (fs *filesystem) newSysDir(ctx context.Context, root *auth.Credentials, k *kernel.Kernel) kernfs.Inode {
-	return fs.newStaticDir(ctx, root, map[string]kernfs.Inode{
-		"kernel": fs.newStaticDir(ctx, root, map[string]kernfs.Inode{
+	return fs.newLazySysDir(ctx, root, k, "")
+}
+
+// sysSubdirs returns the names of the subdirectories of the /proc/sys
+// directory at path, which is relative to /proc/sys. All of these
+// subdirectories are lazySysDirs.
+//
+// The returned slice must not be modified.
+func sysSubdirs(path string) []string {
+	switch path {
+	case "":
+		return []string{"kernel", "fs", "vm", "user", "net"}
+	case "kernel":
+		return []string{"random", "yama", "keys"}
+	case "net":
+		return []string{"ipv4", "core", "ipv6"}
+	case "net/ipv4", "net/ipv6":
+		return []string{"conf"}
+	case "net/ipv4/conf", "net/ipv6/conf":
+		return []string{"all", "default"}
+	default:
+		return nil
+	}
+}
+
+// sysDirChildren returns the children of the /proc/sys directory at path,
+// which is relative to /proc/sys.
+func (fs *filesystem) sysDirChildren(ctx context.Context, root *auth.Credentials, k *kernel.Kernel, path string) map[string]kernfs.Inode {
+	// The stack of the root network namespace is set when the kernel is
+	// initialized, before tasks run. It is saved and restored with
+	// inet.Namespace, and it does not change after that. So it is safe to
+	// retrieve it here instead of when procfs is mounted.
+	stack := k.RootNetworkNamespace().Stack()
+
+	children := fs.sysDirFiles(ctx, root, k, path)
+	subdirs := sysSubdirs(path)
+	if children == nil {
+		children = make(map[string]kernfs.Inode, len(subdirs))
+	}
+	for _, name := range subdirs {
+		if path == "" && name == "net" && stack == nil {
+			// Without a network stack, /proc/sys/net is empty.
+			children[name] = fs.newStaticDir(ctx, root, nil)
+			continue
+		}
+		subdir := name
+		if path != "" {
+			subdir = path + "/" + name
+		}
+		children[name] = fs.newLazySysDir(ctx, root, k, subdir)
+	}
+	return children
+}
+
+// sysDirFiles returns the non-directory children of the /proc/sys directory at
+// path, which is relative to /proc/sys.
+func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k *kernel.Kernel, path string) map[string]kernfs.Inode {
+	switch path {
+	case "", "net", "net/ipv4/conf", "net/ipv6/conf":
+		// These directories only contain subdirectories.
+		return nil
+	case "kernel":
+		return map[string]kernfs.Inode{
 			"cap_last_cap":       fs.newInode(ctx, root, 0444, newStaticFile(fmt.Sprintf("%d\n", linux.CAP_LAST_CAP))),
 			"hostname":           fs.newInode(ctx, root, 0444, &hostnameData{}),
 			"domainname":         fs.newInode(ctx, root, 0444, &domainnameData{}),
@@ -57,118 +209,139 @@ func (fs *filesystem) newSysDir(ctx context.Context, root *auth.Credentials, k *
 			"overflowuid":        fs.newInode(ctx, root, 0444, newStaticFile(fmt.Sprintf("%d\n", auth.OverflowUID))),
 			"pid_max":            fs.newInode(ctx, root, 0644, newStaticFile(fmt.Sprintf("%d\n", kernel.TasksLimit))),
 			"randomize_va_space": fs.newInode(ctx, root, 0644, newStaticFile("2\n")),
-			"random": fs.newStaticDir(ctx, root, map[string]kernfs.Inode{
-				"boot_id": fs.newInode(ctx, root, 0444, newStaticFile(randUUID())),
-				"uuid":    fs.newInode(ctx, root, 0444, &uuidData{}),
-			}),
-			"sem":    fs.newInode(ctx, root, 0444, newStaticFile(fmt.Sprintf("%d\t%d\t%d\t%d\n", linux.SEMMSL, linux.SEMMNS, linux.SEMOPM, linux.SEMMNI))),
-			"shmall": fs.newInode(ctx, root, 0444, ipcData(linux.SHMALL)),
-			"shmmax": fs.newInode(ctx, root, 0444, ipcData(linux.SHMMAX)),
-			"shmmni": fs.newInode(ctx, root, 0444, ipcData(linux.SHMMNI)),
-			"msgmni": fs.newInode(ctx, root, 0444, ipcData(linux.MSGMNI)),
-			"msgmax": fs.newInode(ctx, root, 0444, ipcData(linux.MSGMAX)),
-			"msgmnb": fs.newInode(ctx, root, 0444, ipcData(linux.MSGMNB)),
-			"yama": fs.newStaticDir(ctx, root, map[string]kernfs.Inode{
-				"ptrace_scope": fs.newYAMAPtraceScopeFile(ctx, k, root),
-			}),
-			"keys": fs.newStaticDir(ctx, root, map[string]kernfs.Inode{
-				"maxkeys": fs.newMaxKeySizeFile(ctx, k, root),
-			}),
-			"osrelease": fs.newInode(ctx, root, 0444, newStaticFile(version.LinuxRelease())),
-			"ostype":    fs.newInode(ctx, root, 0444, newStaticFile(version.LinuxSysname)),
-			"version":   fs.newInode(ctx, root, 0444, newStaticFile(version.LinuxVersion)),
-		}),
-		"fs": fs.newStaticDir(ctx, root, map[string]kernfs.Inode{
+			"sem":                fs.newInode(ctx, root, 0444, newStaticFile(fmt.Sprintf("%d\t%d\t%d\t%d\n", linux.SEMMSL, linux.SEMMNS, linux.SEMOPM, linux.SEMMNI))),
+			"shmall":             fs.newInode(ctx, root, 0444, ipcData(linux.SHMALL)),
+			"shmmax":             fs.newInode(ctx, root, 0444, ipcData(linux.SHMMAX)),
+			"shmmni":             fs.newInode(ctx, root, 0444, ipcData(linux.SHMMNI)),
+			"msgmni":             fs.newInode(ctx, root, 0444, ipcData(linux.MSGMNI)),
+			"msgmax":             fs.newInode(ctx, root, 0444, ipcData(linux.MSGMAX)),
+			"msgmnb":             fs.newInode(ctx, root, 0444, ipcData(linux.MSGMNB)),
+			"osrelease":          fs.newInode(ctx, root, 0444, newStaticFile(version.LinuxRelease())),
+			"ostype":             fs.newInode(ctx, root, 0444, newStaticFile(version.LinuxSysname)),
+			"version":            fs.newInode(ctx, root, 0444, newStaticFile(version.LinuxVersion)),
+		}
+	case "kernel/random":
+		return map[string]kernfs.Inode{
+			"boot_id": fs.newInode(ctx, root, 0444, newStaticFile(k.BootID()+"\n")),
+			"uuid":    fs.newInode(ctx, root, 0444, &uuidData{}),
+		}
+	case "kernel/yama":
+		return map[string]kernfs.Inode{
+			"ptrace_scope": fs.newYAMAPtraceScopeFile(ctx, k, root),
+		}
+	case "kernel/keys":
+		return map[string]kernfs.Inode{
+			"maxkeys": fs.newMaxKeySizeFile(ctx, k, root),
+		}
+	case "fs":
+		return map[string]kernfs.Inode{
+			// AIO contexts are not limited or counted system-wide, so report
+			// Linux's default limit and no contexts in use.
+			"aio-max-nr":    fs.newInode(ctx, root, 0444, newStaticFile("65536\n")),
+			"aio-nr":        fs.newInode(ctx, root, 0444, newStaticFile("0\n")),
+			"file-max":      fs.newInode(ctx, root, 0444, newStaticFile(fmt.Sprintf("%d\n", int64(math.MaxInt64)))),
+			"file-nr":       fs.newInode(ctx, root, 0444, &fileNrData{vfs: k.VFS()}),
 			"mount-max":     fs.newInode(ctx, root, 0644, &atomicInt32File{val: &k.VFS().MountMax, min: 1, max: math.MaxInt32}),
 			"nr_open":       fs.newInode(ctx, root, 0644, &atomicInt32File{val: &k.MaxFDLimit, min: 8, max: kernel.MaxFdLimit}),
 			"pipe-max-size": fs.newInode(ctx, root, 0644, newStaticFile(fmt.Sprintf("%d\n", pipe.MaximumPipeSize))),
-		}),
-		"vm": fs.newStaticDir(ctx, root, map[string]kernfs.Inode{
+		}
+	case "vm":
+		return map[string]kernfs.Inode{
 			"max_map_count":     fs.newInode(ctx, root, 0444, newStaticFile("2147483647\n")),
 			"mmap_min_addr":     fs.newInode(ctx, root, 0444, &mmapMinAddrData{k: k}),
 			"overcommit_memory": fs.newInode(ctx, root, 0444, newStaticFile("0\n")),
-		}),
-		"net": fs.newSysNetDir(ctx, root, k),
-	})
-}
+		}
+	case "user":
+		return map[string]kernfs.Inode{
+			"max_user_namespaces": fs.newInode(ctx, root, 0644, &maxUserNamespacesData{}),
+		}
+	case "net/ipv4":
+		return map[string]kernfs.Inode{
+			"ip_forward":          fs.newInode(ctx, root, 0644, &netnsSysctlFile{sysctl: ipv4ForwardingSysctl}),
+			"ip_local_port_range": fs.newInode(ctx, root, 0644, &netnsSysctlFile{sysctl: portRangeSysctl}),
+			"tcp_recovery":        fs.newInode(ctx, root, 0644, &netnsSysctlFile{sysctl: tcpRecoverySysctl}),
+			"tcp_rmem":            fs.newInode(ctx, root, 0644, &netnsSysctlFile{sysctl: tcpRMemSysctl}),
+			"tcp_sack":            fs.newInode(ctx, root, 0644, &netnsSysctlFile{sysctl: tcpSackSysctl}),
+			"tcp_wmem":            fs.newInode(ctx, root, 0644, &netnsSysctlFile{sysctl: tcpWMemSysctl}),
 
-// newSysNetDir returns the dentry corresponding to /proc/sys/net directory.
-func (fs *filesystem) newSysNetDir(ctx context.Context, root *auth.Credentials, k *kernel.Kernel) kernfs.Inode {
-	var contents map[string]kernfs.Inode
+			// The following files are simple stubs until they are implemented in
+			// netstack, most of these files are configuration related. We use the
+			// value closest to the actual netstack behavior or any empty file, all
+			// of these files will have mode 0444 (read-only for all users).
+			"ip_local_reserved_ports": fs.newInode(ctx, root, 0444, newStaticFile("")),
+			"ipfrag_time":             fs.newInode(ctx, root, 0444, newStaticFile("30")),
+			"ip_nonlocal_bind":        fs.newInode(ctx, root, 0444, newStaticFile("0")),
+			"ip_no_pmtu_disc":         fs.newInode(ctx, root, 0444, newStaticFile("1")),
 
-	// TODO(gvisor.dev/issue/1833): Support for using the network stack in the
-	// network namespace of the calling process.
-	if stack := k.RootNetworkNamespace().Stack(); stack != nil {
-		contents = map[string]kernfs.Inode{
-			"ipv4": fs.newStaticDir(ctx, root, map[string]kernfs.Inode{
-				"ip_forward":          fs.newInode(ctx, root, 0444, &ipForwarding{stack: stack}),
-				"ip_local_port_range": fs.newInode(ctx, root, 0644, &portRange{stack: stack}),
-				"tcp_recovery":        fs.newInode(ctx, root, 0644, &tcpRecoveryData{stack: stack}),
-				"tcp_rmem":            fs.newInode(ctx, root, 0644, &tcpMemData{stack: stack, dir: tcpRMem}),
-				"tcp_sack":            fs.newInode(ctx, root, 0644, &tcpSackData{stack: stack}),
-				"tcp_wmem":            fs.newInode(ctx, root, 0644, &tcpMemData{stack: stack, dir: tcpWMem}),
+			// tcp_allowed_congestion_control tell the user what they are able to
+			// do as an unprivledged process so we leave it empty.
+			"tcp_allowed_congestion_control":   fs.newInode(ctx, root, 0444, newStaticFile("")),
+			"tcp_available_congestion_control": fs.newInode(ctx, root, 0444, newStaticFile("reno")),
+			"tcp_congestion_control":           fs.newInode(ctx, root, 0444, newStaticFile("reno")),
 
-				// The following files are simple stubs until they are implemented in
-				// netstack, most of these files are configuration related. We use the
-				// value closest to the actual netstack behavior or any empty file, all
-				// of these files will have mode 0444 (read-only for all users).
-				"ip_local_reserved_ports": fs.newInode(ctx, root, 0444, newStaticFile("")),
-				"ipfrag_time":             fs.newInode(ctx, root, 0444, newStaticFile("30")),
-				"ip_nonlocal_bind":        fs.newInode(ctx, root, 0444, newStaticFile("0")),
-				"ip_no_pmtu_disc":         fs.newInode(ctx, root, 0444, newStaticFile("1")),
-
-				// tcp_allowed_congestion_control tell the user what they are able to
-				// do as an unprivledged process so we leave it empty.
-				"tcp_allowed_congestion_control":   fs.newInode(ctx, root, 0444, newStaticFile("")),
-				"tcp_available_congestion_control": fs.newInode(ctx, root, 0444, newStaticFile("reno")),
-				"tcp_congestion_control":           fs.newInode(ctx, root, 0444, newStaticFile("reno")),
-
-				// Many of the following stub files are features netstack doesn't
-				// support. The unsupported features return "0" to indicate they are
-				// disabled.
-				"tcp_base_mss":              fs.newInode(ctx, root, 0444, newStaticFile("1280")),
-				"tcp_dsack":                 fs.newInode(ctx, root, 0444, newStaticFile("0")),
-				"tcp_early_retrans":         fs.newInode(ctx, root, 0444, newStaticFile("0")),
-				"tcp_fack":                  fs.newInode(ctx, root, 0444, newStaticFile("0")),
-				"tcp_fastopen":              fs.newInode(ctx, root, 0444, newStaticFile("0")),
-				"tcp_fastopen_key":          fs.newInode(ctx, root, 0444, newStaticFile("")),
-				"tcp_invalid_ratelimit":     fs.newInode(ctx, root, 0444, newStaticFile("0")),
-				"tcp_keepalive_intvl":       fs.newInode(ctx, root, 0444, newStaticFile("0")),
-				"tcp_keepalive_probes":      fs.newInode(ctx, root, 0444, newStaticFile("0")),
-				"tcp_keepalive_time":        fs.newInode(ctx, root, 0444, newStaticFile("7200")),
-				"tcp_mtu_probing":           fs.newInode(ctx, root, 0444, newStaticFile("0")),
-				"tcp_no_metrics_save":       fs.newInode(ctx, root, 0444, newStaticFile("1")),
-				"tcp_probe_interval":        fs.newInode(ctx, root, 0444, newStaticFile("0")),
-				"tcp_probe_threshold":       fs.newInode(ctx, root, 0444, newStaticFile("0")),
-				"tcp_retries1":              fs.newInode(ctx, root, 0444, newStaticFile("3")),
-				"tcp_retries2":              fs.newInode(ctx, root, 0444, newStaticFile("15")),
-				"tcp_rfc1337":               fs.newInode(ctx, root, 0444, newStaticFile("1")),
-				"tcp_slow_start_after_idle": fs.newInode(ctx, root, 0444, newStaticFile("1")),
-				"tcp_synack_retries":        fs.newInode(ctx, root, 0444, newStaticFile("5")),
-				"tcp_syn_retries":           fs.newInode(ctx, root, 0444, newStaticFile("3")),
-				"tcp_timestamps":            fs.newInode(ctx, root, 0444, newStaticFile("1")),
-			}),
-			"core": fs.newStaticDir(ctx, root, map[string]kernfs.Inode{
-				"default_qdisc": fs.newInode(ctx, root, 0444, newStaticFile("pfifo_fast")),
-				"message_burst": fs.newInode(ctx, root, 0444, newStaticFile("10")),
-				"message_cost":  fs.newInode(ctx, root, 0444, newStaticFile("5")),
-				"optmem_max":    fs.newInode(ctx, root, 0444, newStaticFile("0")),
-				"rmem_default":  fs.newInode(ctx, root, 0444, newStaticFile("212992")),
-				"rmem_max":      fs.newInode(ctx, root, 0444, newStaticFile("212992")),
-				"somaxconn":     fs.newInode(ctx, root, 0444, newStaticFile("1024")),
-				"wmem_default":  fs.newInode(ctx, root, 0444, newStaticFile("212992")),
-				"wmem_max":      fs.newInode(ctx, root, 0444, newStaticFile("212992")),
-			}),
-			"ipv6": fs.newStaticDir(ctx, root, map[string]kernfs.Inode{
-				"bindv6only":       fs.newInode(ctx, root, 0444, newStaticFile("0")),
-				"ip6frag_time":     fs.newInode(ctx, root, 0444, newStaticFile("60")),
-				"ip_nonlocal_bind": fs.newInode(ctx, root, 0444, newStaticFile("0")),
-				"auto_flowlabels":  fs.newInode(ctx, root, 0444, newStaticFile("1")),
-			}),
+			// Many of the following stub files are features netstack doesn't
+			// support. The unsupported features return "0" to indicate they are
+			// disabled.
+			"tcp_base_mss":              fs.newInode(ctx, root, 0444, newStaticFile("1280")),
+			"tcp_dsack":                 fs.newInode(ctx, root, 0444, newStaticFile("0")),
+			"tcp_early_retrans":         fs.newInode(ctx, root, 0444, newStaticFile("0")),
+			"tcp_fack":                  fs.newInode(ctx, root, 0444, newStaticFile("0")),
+			"tcp_fastopen":              fs.newInode(ctx, root, 0444, newStaticFile("0")),
+			"tcp_fastopen_key":          fs.newInode(ctx, root, 0444, newStaticFile("")),
+			"tcp_invalid_ratelimit":     fs.newInode(ctx, root, 0444, newStaticFile("0")),
+			"tcp_keepalive_intvl":       fs.newInode(ctx, root, 0444, newStaticFile("0")),
+			"tcp_keepalive_probes":      fs.newInode(ctx, root, 0444, newStaticFile("0")),
+			"tcp_keepalive_time":        fs.newInode(ctx, root, 0444, newStaticFile("7200")),
+			"tcp_mtu_probing":           fs.newInode(ctx, root, 0444, newStaticFile("0")),
+			"tcp_no_metrics_save":       fs.newInode(ctx, root, 0444, newStaticFile("1")),
+			"tcp_probe_interval":        fs.newInode(ctx, root, 0444, newStaticFile("0")),
+			"tcp_probe_threshold":       fs.newInode(ctx, root, 0444, newStaticFile("0")),
+			"tcp_retries1":              fs.newInode(ctx, root, 0444, newStaticFile("3")),
+			"tcp_retries2":              fs.newInode(ctx, root, 0444, newStaticFile("15")),
+			"tcp_rfc1337":               fs.newInode(ctx, root, 0444, newStaticFile("1")),
+			"tcp_slow_start_after_idle": fs.newInode(ctx, root, 0444, newStaticFile("1")),
+			"tcp_synack_retries":        fs.newInode(ctx, root, 0444, newStaticFile("5")),
+			"tcp_syn_retries":           fs.newInode(ctx, root, 0444, newStaticFile("3")),
+			"tcp_timestamps":            fs.newInode(ctx, root, 0444, newStaticFile("1")),
+		}
+	case "net/ipv4/conf/all", "net/ipv4/conf/default":
+		// route_localnet toggles acceptance of martian loopback packets on
+		// non-loopback NICs (kube-proxy enables this). It is backed by the
+		// IPv4 protocol's AllowExternalLoopbackTraffic option.
+		return map[string]kernfs.Inode{
+			"route_localnet": fs.newInode(ctx, root, 0644, &netnsSysctlFile{sysctl: routeLocalnetSysctl}),
+		}
+	case "net/core":
+		return map[string]kernfs.Inode{
+			"default_qdisc": fs.newInode(ctx, root, 0444, newStaticFile("pfifo_fast")),
+			"message_burst": fs.newInode(ctx, root, 0444, newStaticFile("10")),
+			"message_cost":  fs.newInode(ctx, root, 0444, newStaticFile("5")),
+			"optmem_max":    fs.newInode(ctx, root, 0444, newStaticFile("0")),
+			"rmem_default":  fs.newInode(ctx, root, 0444, newStaticFile("212992")),
+			"rmem_max":      fs.newInode(ctx, root, 0444, newStaticFile("212992")),
+			"somaxconn":     fs.newInode(ctx, root, 0444, newStaticFile("1024")),
+			"wmem_default":  fs.newInode(ctx, root, 0444, newStaticFile("212992")),
+			"wmem_max":      fs.newInode(ctx, root, 0444, newStaticFile("212992")),
+		}
+	case "net/ipv6":
+		return map[string]kernfs.Inode{
+			"bindv6only":       fs.newInode(ctx, root, 0444, newStaticFile("0")),
+			"ip6frag_time":     fs.newInode(ctx, root, 0444, newStaticFile("60")),
+			"ip_nonlocal_bind": fs.newInode(ctx, root, 0444, newStaticFile("0")),
+			"auto_flowlabels":  fs.newInode(ctx, root, 0444, newStaticFile("1")),
+		}
+	case "net/ipv6/conf/all":
+		return map[string]kernfs.Inode{
+			"forwarding":        fs.newInode(ctx, root, 0644, &netnsSysctlFile{sysctl: ipv6ForwardingSysctl}),
+			"keep_addr_on_down": fs.newInode(ctx, root, 0644, &netnsSysctlFile{sysctl: ipv6KeepAddrOnDownSysctl}),
+		}
+	case "net/ipv6/conf/default":
+		// Stub for conf/default/forwarding.
+		return map[string]kernfs.Inode{
+			"forwarding": fs.newInode(ctx, root, 0644, &atomicInt32File{val: new(atomicbitops.Int32), min: 0, max: 1}),
 		}
 	}
-
-	return fs.newStaticDir(ctx, root, contents)
+	panic(fmt.Sprintf("unknown /proc/sys directory %q", path))
 }
 
 // mmapMinAddrData implements vfs.DynamicBytesSource for
@@ -241,7 +414,8 @@ var _ dynamicInode = (*uuidData)(nil)
 
 // Generate implements vfs.DynamicBytesSource.Generate.
 func (*uuidData) Generate(ctx context.Context, buf *bytes.Buffer) error {
-	buf.WriteString(randUUID())
+	buf.WriteString(rand.UUID())
+	buf.WriteByte('\n')
 	return nil
 }
 
@@ -250,14 +424,264 @@ func (*domainnameData) GetDynamicBytesPoller(ctx context.Context) *vfs.DynamicBy
 	return &kernel.KernelFromContext(ctx).DomainNamePoller
 }
 
-// tcpSackData implements vfs.WritableDynamicBytesSource for
-// /proc/sys/net/ipv4/tcp_sack.
+// maxUserNamespacesData implements vfs.WritableDynamicBytesSource for
+// /proc/sys/user/max_user_namespaces.
 //
 // +stateify savable
-type tcpSackData struct {
+type maxUserNamespacesData struct {
+	kernfs.DynamicBytesFile
+}
+
+var _ vfs.WritableDynamicBytesSource = (*maxUserNamespacesData)(nil)
+
+// CheckPermissions implements kernfs.Inode.CheckPermissions.
+//
+// In Linux, this file's access can be granted via CAP_SYS_RESOURCE
+// in the caller's user namespace, and read-only access otherwise.
+func (*maxUserNamespacesData) CheckPermissions(ctx context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error {
+	if (ats.MayWrite() && !creds.HasSelfCapability(linux.CAP_SYS_RESOURCE)) || ats.MayExec() {
+		return linuxerr.EACCES
+	}
+	return nil
+}
+
+// Generate implements vfs.DynamicBytesSource.Generate.
+func (*maxUserNamespacesData) Generate(ctx context.Context, buf *bytes.Buffer) error {
+	userns := auth.CredentialsFromContext(ctx).UserNamespace
+	_, err := fmt.Fprintf(buf, "%d\n", userns.MaxUserNamespaces())
+	return err
+}
+
+// Write implements vfs.WritableDynamicBytesSource.Write.
+func (*maxUserNamespacesData) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
+	if offset != 0 {
+		// Ignore partial writes.
+		return 0, linuxerr.EINVAL
+	}
+	var buf [1]int32
+	n, err := ParseInt32Vec(ctx, src, buf[:])
+	if err != nil || n == 0 {
+		return 0, err
+	}
+	// The limit is a non-negative count.
+	if buf[0] < 0 {
+		return 0, linuxerr.EINVAL
+	}
+	auth.CredentialsFromContext(ctx).UserNamespace.SetMaxUserNamespaces(buf[0])
+	return n, nil
+}
+
+// netnsSysctl identifies the value of a netnsSysctlFile.
+type netnsSysctl int
+
+const (
+	ipv4ForwardingSysctl netnsSysctl = iota
+	ipv6ForwardingSysctl
+	ipv6KeepAddrOnDownSysctl
+	portRangeSysctl
+	routeLocalnetSysctl
+	tcpRecoverySysctl
+	tcpRMemSysctl
+	tcpSackSysctl
+	tcpWMemSysctl
+)
+
+// netnsSysctlFile is a /proc/sys/net file whose value belongs to the network
+// namespace of the task that opens the file. A file description keeps
+// referring to that network namespace, and holds a reference on it.
+//
+// +stateify savable
+type netnsSysctlFile struct {
 	kernfs.DynamicBytesFile
 
-	stack inet.Stack `state:"wait"`
+	sysctl netnsSysctl
+
+	// mu serializes reads and read-modify-write updates of tcp_rmem and
+	// tcp_wmem through this file.
+	mu sync.Mutex `state:"nosave"`
+}
+
+var _ dynamicInode = (*netnsSysctlFile)(nil)
+
+// openerNetworkNamespace returns the network namespace of the task in ctx, or
+// the root network namespace if ctx has no task.
+func openerNetworkNamespace(ctx context.Context) *inet.Namespace {
+	if t := kernel.TaskFromContext(ctx); t != nil {
+		return t.NetworkNamespace()
+	}
+	return kernel.KernelFromContext(ctx).RootNetworkNamespace()
+}
+
+// CheckPermissions implements kernfs.Inode.CheckPermissions.
+func (f *netnsSysctlFile) CheckPermissions(ctx context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error {
+	return f.checkPermissions(ctx, creds, openerNetworkNamespace(ctx), ats)
+}
+
+// checkPermissions checks whether creds may access the sysctl of f in netns.
+//
+// A caller with CAP_NET_ADMIN in the user namespace that owns netns gets the
+// access of the owner of the file. Other callers are checked against the owner
+// and mode of the file.
+func (f *netnsSysctlFile) checkPermissions(ctx context.Context, creds *auth.Credentials, netns *inet.Namespace, ats vfs.AccessTypes) error {
+	if creds.HasCapabilityIn(linux.CAP_NET_ADMIN, netns.UserNamespace()) {
+		owner := vfs.AccessTypes(f.Mode().Permissions()>>6) & (vfs.MayRead | vfs.MayWrite | vfs.MayExec)
+		if ats&owner != ats {
+			return linuxerr.EACCES
+		}
+		return nil
+	}
+	return f.DynamicBytesFile.CheckPermissions(ctx, creds, ats)
+}
+
+// Open implements kernfs.Inode.Open.
+func (f *netnsSysctlFile) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernfs.Dentry, opts vfs.OpenOptions) (*vfs.FileDescription, error) {
+	netns := openerNetworkNamespace(ctx)
+	if netns.Stack() == nil {
+		return nil, linuxerr.ENOENT
+	}
+	// The task, or the kernel for the root network namespace, holds a
+	// reference on netns.
+	netns.IncRef()
+	fd := &netnsSysctlFD{netns: netns}
+	data := &netnsSysctlData{netns: netns, file: f}
+	if err := fd.InitWithImpl(fd, rp.Mount(), d, data, f.Locks(), opts.Flags, rp.Credentials()); err != nil {
+		netns.DecRef(ctx)
+		return nil, err
+	}
+	return fd.VFSFileDescription(), nil
+}
+
+// Generate implements vfs.DynamicBytesSource.Generate.
+//
+// netnsSysctlFile.Open gives each file description its own data source, so
+// the data source of the inode is not used.
+func (*netnsSysctlFile) Generate(context.Context, *bytes.Buffer) error {
+	return linuxerr.EIO
+}
+
+// netnsSysctlFD is a file description of a netnsSysctlFile.
+//
+// +stateify savable
+type netnsSysctlFD struct {
+	kernfs.DynamicBytesFD
+
+	// netns is the network namespace that the file description reads and
+	// writes. The file description holds a reference on it.
+	netns *inet.Namespace
+}
+
+// Release implements vfs.FileDescriptionImpl.Release.
+func (fd *netnsSysctlFD) Release(ctx context.Context) {
+	fd.DynamicBytesFD.Release(ctx)
+	fd.netns.DecRef(ctx)
+}
+
+// netnsSysctlData implements vfs.WritableDynamicBytesSource for a
+// netnsSysctlFile in one network namespace. It holds the network namespace
+// rather than its stack because a restore gives network namespaces other than
+// the root one new stacks.
+//
+// +stateify savable
+type netnsSysctlData struct {
+	netns *inet.Namespace
+	file  *netnsSysctlFile
+}
+
+var _ vfs.WritableDynamicBytesSource = (*netnsSysctlData)(nil)
+
+// value returns the sysctl of d.file in the stack of d.netns, or ENOENT if
+// d.netns has no stack.
+func (d *netnsSysctlData) value() (vfs.WritableDynamicBytesSource, error) {
+	stack := d.netns.Stack()
+	if stack == nil {
+		return nil, linuxerr.ENOENT
+	}
+	switch d.file.sysctl {
+	case ipv4ForwardingSysctl:
+		return &ipForwarding{stack: stack, protocol: ipv4.ProtocolNumber}, nil
+	case ipv6ForwardingSysctl:
+		return &ipForwarding{stack: stack, protocol: ipv6.ProtocolNumber}, nil
+	case ipv6KeepAddrOnDownSysctl:
+		return &ipv6KeepAddrOnDown{stack: stack}, nil
+	case portRangeSysctl:
+		return &portRange{stack: stack}, nil
+	case routeLocalnetSysctl:
+		return &routeLocalnetData{stack: stack}, nil
+	case tcpRecoverySysctl:
+		return &tcpRecoveryData{stack: stack}, nil
+	case tcpRMemSysctl:
+		return &tcpMemData{stack: stack, dir: tcpRMem, file: d.file}, nil
+	case tcpSackSysctl:
+		return &tcpSackData{stack: stack}, nil
+	case tcpWMemSysctl:
+		return &tcpMemData{stack: stack, dir: tcpWMem, file: d.file}, nil
+	default:
+		panic(fmt.Sprintf("unknown sysctl: %v", d.file.sysctl))
+	}
+}
+
+// Generate implements vfs.DynamicBytesSource.Generate.
+func (d *netnsSysctlData) Generate(ctx context.Context, buf *bytes.Buffer) error {
+	v, err := d.value()
+	if err != nil {
+		return err
+	}
+	return v.Generate(ctx, buf)
+}
+
+// Write implements vfs.WritableDynamicBytesSource.Write.
+func (d *netnsSysctlData) Write(ctx context.Context, fd *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
+	v, err := d.value()
+	if err != nil {
+		return 0, err
+	}
+	// As in Linux, the current credentials of the writer must allow the
+	// write, even though the file was opened for writing.
+	if err := d.file.checkPermissions(ctx, auth.CredentialsFromContext(ctx), d.netns, vfs.MayWrite); err != nil {
+		return 0, linuxerr.EPERM
+	}
+	return v.Write(ctx, fd, src, offset)
+}
+
+// ipv6KeepAddrOnDown implements vfs.WritableDynamicBytesSource for
+// /proc/sys/net/ipv6/conf/all/keep_addr_on_down.
+type ipv6KeepAddrOnDown struct {
+	stack inet.Stack
+}
+
+var _ vfs.WritableDynamicBytesSource = (*ipv6KeepAddrOnDown)(nil)
+
+// Generate implements vfs.DynamicBytesSource.Generate.
+func (d *ipv6KeepAddrOnDown) Generate(ctx context.Context, buf *bytes.Buffer) error {
+	val := "0\n"
+	if d.stack.IPv6KeepAddrOnDown() {
+		val = "1\n"
+	}
+	_, err := buf.WriteString(val)
+	return err
+}
+
+// Write implements vfs.WritableDynamicBytesSource.Write.
+func (d *ipv6KeepAddrOnDown) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
+	if offset != 0 {
+		// No need to handle partial writes thus far.
+		return 0, linuxerr.EINVAL
+	}
+	buf := make([]int32, 1)
+	n, err := ParseInt32Vec(ctx, src, buf)
+	if err != nil || n == 0 {
+		return 0, err
+	}
+	if err := d.stack.SetIPv6KeepAddrOnDown(buf[0] > 0); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// tcpSackData implements vfs.WritableDynamicBytesSource for
+// /proc/sys/net/ipv4/tcp_sack.
+type tcpSackData struct {
+	stack inet.Stack
 }
 
 var _ vfs.WritableDynamicBytesSource = (*tcpSackData)(nil)
@@ -296,12 +720,8 @@ func (d *tcpSackData) Write(ctx context.Context, _ *vfs.FileDescription, src use
 
 // tcpRecoveryData implements vfs.WritableDynamicBytesSource for
 // /proc/sys/net/ipv4/tcp_recovery.
-//
-// +stateify savable
 type tcpRecoveryData struct {
-	kernfs.DynamicBytesFile
-
-	stack inet.Stack `state:"wait"`
+	stack inet.Stack
 }
 
 var _ vfs.WritableDynamicBytesSource = (*tcpRecoveryData)(nil)
@@ -336,26 +756,22 @@ func (d *tcpRecoveryData) Write(ctx context.Context, _ *vfs.FileDescription, src
 
 // tcpMemData implements vfs.WritableDynamicBytesSource for
 // /proc/sys/net/ipv4/tcp_rmem and /proc/sys/net/ipv4/tcp_wmem.
-//
-// +stateify savable
 type tcpMemData struct {
-	kernfs.DynamicBytesFile
-
+	stack inet.Stack
 	dir   tcpMemDir
-	stack inet.Stack `state:"wait"`
 
-	// mu serializes reads and read-modify-write updates through this byte source.
-	mu sync.Mutex `state:"nosave"`
+	// file is the file that the value is read and written through.
+	file *netnsSysctlFile
 }
 
 var _ vfs.WritableDynamicBytesSource = (*tcpMemData)(nil)
 
 // Generate implements vfs.DynamicBytesSource.Generate.
 //
-// +checklocksexclude:d.mu
+// +checklocksexclude:d.file.mu
 func (d *tcpMemData) Generate(ctx context.Context, buf *bytes.Buffer) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.file.mu.Lock()
+	defer d.file.mu.Unlock()
 
 	size, err := d.readSizeLocked()
 	if err != nil {
@@ -367,20 +783,26 @@ func (d *tcpMemData) Generate(ctx context.Context, buf *bytes.Buffer) error {
 
 // Write implements vfs.WritableDynamicBytesSource.Write.
 //
-// +checklocksexclude:d.mu
+// +checklocksexclude:d.file.mu
 func (d *tcpMemData) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
 	if offset != 0 {
 		// No need to handle partial writes thus far.
 		return 0, linuxerr.EINVAL
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	// Copy the input before d.file.mu is locked, so that a copy that does not
+	// complete does not block other users of the file.
+	in := make([]byte, min(src.NumBytes(), int64(maxSysctlWrite())))
+	if _, err := src.CopyIn(ctx, in); err != nil {
+		return 0, err
+	}
+	d.file.mu.Lock()
+	defer d.file.mu.Unlock()
 	size, err := d.readSizeLocked()
 	if err != nil {
 		return 0, err
 	}
 	buf := []int32{int32(size.Min), int32(size.Default), int32(size.Max)}
-	n, err := ParseInt32Vec(ctx, src, buf)
+	n, err := ParseInt32Vec(ctx, usermem.BytesIOSequence(in), buf)
 	if err != nil || n == 0 {
 		return 0, err
 	}
@@ -397,7 +819,7 @@ func (d *tcpMemData) Write(ctx context.Context, _ *vfs.FileDescription, src user
 
 // readSizeLocked returns the stack's configured TCP buffer sizes.
 //
-// +checklocks:d.mu
+// +checklocks:d.file.mu
 func (d *tcpMemData) readSizeLocked() (inet.TCPBufferSize, error) {
 	switch d.dir {
 	case tcpRMem:
@@ -411,7 +833,7 @@ func (d *tcpMemData) readSizeLocked() (inet.TCPBufferSize, error) {
 
 // writeSizeLocked updates the stack's configured TCP buffer sizes.
 //
-// +checklocks:d.mu
+// +checklocks:d.file.mu
 func (d *tcpMemData) writeSizeLocked(size inet.TCPBufferSize) error {
 	switch d.dir {
 	case tcpRMem:
@@ -424,34 +846,18 @@ func (d *tcpMemData) writeSizeLocked(size inet.TCPBufferSize) error {
 }
 
 // ipForwarding implements vfs.WritableDynamicBytesSource for
-// /proc/sys/net/ipv4/ip_forward.
-//
-// +stateify savable
+// /proc/sys/net/ipv4/ip_forward and /proc/sys/net/ipv6/conf/all/forwarding.
 type ipForwarding struct {
-	kernfs.DynamicBytesFile
-
-	stack inet.Stack `state:"wait"`
-	mu    sync.Mutex `state:"nosave"`
-
-	// enabled is the last value successfully written here, which may differ
-	// from the forwarding state of individual interfaces.
-	//
-	// +checklocks:mu
-	enabled bool
+	stack    inet.Stack
+	protocol tcpip.NetworkProtocolNumber
 }
 
 var _ vfs.WritableDynamicBytesSource = (*ipForwarding)(nil)
 
 // Generate implements vfs.DynamicBytesSource.Generate.
-//
-// +checklocksexclude:ipf.mu
 func (ipf *ipForwarding) Generate(ctx context.Context, buf *bytes.Buffer) error {
-	ipf.mu.Lock()
-	enabled := ipf.enabled
-	ipf.mu.Unlock()
-
 	val := "0\n"
-	if enabled {
+	if ipf.stack.Forwarding(ipf.protocol) {
 		// Linux preserves the written integer; this file reports a boolean,
 		// so a nonzero value such as "2" is read back as "1".
 		val = "1\n"
@@ -461,8 +867,6 @@ func (ipf *ipForwarding) Generate(ctx context.Context, buf *bytes.Buffer) error 
 }
 
 // Write implements vfs.WritableDynamicBytesSource.Write.
-//
-// +checklocksexclude:ipf.mu
 func (ipf *ipForwarding) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
 	if offset != 0 {
 		// No need to handle partial writes thus far.
@@ -473,24 +877,57 @@ func (ipf *ipForwarding) Write(ctx context.Context, _ *vfs.FileDescription, src 
 	if err != nil || n == 0 {
 		return 0, err
 	}
-	enabled := buf[0] != 0
-	ipf.mu.Lock()
-	defer ipf.mu.Unlock()
-	if err := ipf.stack.SetForwarding(ipv4.ProtocolNumber, enabled); err != nil {
+	if err := ipf.stack.SetForwarding(ipf.protocol, buf[0] != 0); err != nil {
 		return 0, err
 	}
-	ipf.enabled = enabled
+	return n, nil
+}
+
+// routeLocalnetData implements vfs.WritableDynamicBytesSource for
+// /proc/sys/net/ipv4/conf/{all,default}/route_localnet. Enabling it accepts
+// martian loopback packets (IPv4 AllowExternalLoopbackTraffic), matching
+// Linux's net.ipv4.conf.*.route_localnet.
+type routeLocalnetData struct {
+	stack inet.Stack
+}
+
+var _ vfs.WritableDynamicBytesSource = (*routeLocalnetData)(nil)
+
+// Generate implements vfs.DynamicBytesSource.Generate.
+func (rl *routeLocalnetData) Generate(ctx context.Context, buf *bytes.Buffer) error {
+	enabled, err := rl.stack.GetAllowExternalLoopbackTraffic(ipv4.ProtocolNumber)
+	if err != nil {
+		return err
+	}
+	val := "0\n"
+	if enabled {
+		val = "1\n"
+	}
+	buf.WriteString(val)
+	return nil
+}
+
+// Write implements vfs.WritableDynamicBytesSource.Write.
+func (rl *routeLocalnetData) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
+	if offset != 0 {
+		// No need to handle partial writes thus far.
+		return 0, linuxerr.EINVAL
+	}
+	buf := make([]int32, 1)
+	n, err := ParseInt32Vec(ctx, src, buf)
+	if err != nil || n == 0 {
+		return 0, err
+	}
+	if err := rl.stack.SetAllowExternalLoopbackTraffic(ipv4.ProtocolNumber, buf[0] != 0); err != nil {
+		return 0, err
+	}
 	return n, nil
 }
 
 // portRange implements vfs.WritableDynamicBytesSource for
 // /proc/sys/net/ipv4/ip_local_port_range.
-//
-// +stateify savable
 type portRange struct {
-	kernfs.DynamicBytesFile
-
-	stack inet.Stack `state:"wait"`
+	stack inet.Stack
 }
 
 var _ vfs.WritableDynamicBytesSource = (*portRange)(nil)
@@ -565,16 +1002,29 @@ func (f *atomicInt32File) Write(ctx context.Context, _ *vfs.FileDescription, src
 	return n, nil
 }
 
-// randUUID returns a string containing a randomly-generated UUID followed by a
-// newline.
-func randUUID() string {
-	var uuid [16]byte
-	if _, err := io.ReadFull(rand.Reader, uuid[:]); err != nil {
-		panic(fmt.Sprintf("failed to read random bytes for UUID: %v", err))
-	}
-	uuid[8] = (uuid[8] & 0x3f) | 0x80 // RFC 4122 UUID
-	uuid[6] = (uuid[6] & 0x0f) | 0x40 // Version 4 (random)
-	return fmt.Sprintf("%x-%x-%x-%x-%x\n", uuid[:4], uuid[4:6], uuid[6:8], uuid[8:10], uuid[10:])
+// fileNrData implements /proc/sys/fs/file-nr.
+//
+// +stateify savable
+type fileNrData struct {
+	kernfs.DynamicBytesFile
+
+	vfs *vfs.VirtualFilesystem
+}
+
+var _ dynamicInode = (*fileNrData)(nil)
+
+// Generate implements vfs.DynamicBytesSource.Generate. Like Linux's
+// proc_nr_files, the fields are the allocated file count, the unused file
+// count (always 0), and the maximum number of files.
+func (f *fileNrData) Generate(ctx context.Context, buf *bytes.Buffer) error {
+	_, err := fmt.Fprintf(buf, "%d\t0\t%d\n", f.vfs.NumFiles(), int64(math.MaxInt64))
+	return err
+}
+
+// maxSysctlWrite returns the number of bytes of a write that ParseInt32Vec
+// reads.
+func maxSysctlWrite() int {
+	return int(hostarch.PageSize) - 1
 }
 
 // ParseInt32Vec interprets src as string encoding slice of int32, and
@@ -586,7 +1036,7 @@ func ParseInt32Vec(ctx context.Context, src usermem.IOSequence, buf []int32) (in
 		return 0, nil
 	}
 	// Limit input size so as not to impact performance if input size is large.
-	src = src.TakeFirst(hostarch.PageSize - 1)
+	src = src.TakeFirst(maxSysctlWrite())
 
 	return usermem.CopyInt32StringsInVec(ctx, src.IO, src.Addrs, buf, src.Opts)
 }

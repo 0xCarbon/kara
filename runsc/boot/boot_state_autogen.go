@@ -17,6 +17,7 @@ func (c *sandboxNetstackCreator) StateFields() []string {
 		"clock",
 		"allowPacketEndpointWrite",
 		"allowLiveTCPMigration",
+		"tcpDelayedACK",
 		"uid",
 		"egressFD",
 		"egressGated",
@@ -29,24 +30,31 @@ func (c *sandboxNetstackCreator) beforeSave() {}
 func (c *sandboxNetstackCreator) StateSave(stateSinkObject state.Sink) {
 	c.beforeSave()
 	stateSinkObject.Save(0, &c.clock)
-	stateSinkObject.Save(1, &c.allowPacketEndpointWrite)
-	stateSinkObject.Save(2, &c.allowLiveTCPMigration)
-	stateSinkObject.Save(3, &c.uid)
-	stateSinkObject.Save(4, &c.egressFD)
-	stateSinkObject.Save(5, &c.egressGated)
+	stateSinkObject.SaveBool(1, &c.allowPacketEndpointWrite)
+	stateSinkObject.SaveBool(2, &c.allowLiveTCPMigration)
+	stateSinkObject.Save(3, &c.tcpDelayedACK)
+	stateSinkObject.Save(4, &c.uid)
+	stateSinkObject.Save(5, &c.egressFD)
+	stateSinkObject.SaveBool(6, &c.egressGated)
 }
 
 // +checklocksignore
 func (c *sandboxNetstackCreator) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &c.clock)
-	stateSourceObject.Load(1, &c.allowPacketEndpointWrite)
-	stateSourceObject.Load(2, &c.allowLiveTCPMigration)
-	stateSourceObject.Load(3, &c.uid)
-	stateSourceObject.Load(4, &c.egressFD)
-	stateSourceObject.Load(5, &c.egressGated)
-	stateSourceObject.AfterLoad(func() { c.afterLoad(ctx) })
+	stateSourceObject.LoadBool(1, &c.allowPacketEndpointWrite)
+	stateSourceObject.LoadBool(2, &c.allowLiveTCPMigration)
+	stateSourceObject.Load(3, &c.tcpDelayedACK)
+	stateSourceObject.Load(4, &c.uid)
+	stateSourceObject.Load(5, &c.egressFD)
+	stateSourceObject.LoadBool(6, &c.egressGated)
+	stateSourceObject.AfterLoadTo(c)
+}
+
+// +checklocksignore
+func (c *sandboxNetstackCreator) StateAfterLoad(ctx context.Context) {
+	c.afterLoad(ctx)
 }
 
 func init() {
-	state.Register((*sandboxNetstackCreator)(nil))
+	state.RegisterStruct((*sandboxNetstackCreator)(nil))
 }

@@ -30,28 +30,40 @@ const ()
 // Lock locks m.
 // +checklocksignore
 func (m *apfsMutex) Lock() {
-	locking.AddGLock(apfsprefixIndex, -1)
+	locking.AddGLock(apfsprefixIndex, -1) // escapes: lockdep.
 	m.mu.Lock()
 }
 
 // NestedLock locks m knowing that another lock of the same type is held.
 // +checklocksignore
 func (m *apfsMutex) NestedLock(i apfslockNameIndex) {
-	locking.AddGLock(apfsprefixIndex, int(i))
+	locking.AddGLock(apfsprefixIndex, int(i)) // escapes: lockdep.
 	m.mu.Lock()
 }
 
 // Unlock unlocks m.
 // +checklocksignore
 func (m *apfsMutex) Unlock() {
-	locking.DelGLock(apfsprefixIndex, -1)
+	locking.DelGLock(apfsprefixIndex, -1) // escapes: lockdep.
 	m.mu.Unlock()
 }
 
 // NestedUnlock unlocks m knowing that another lock of the same type is held.
 // +checklocksignore
 func (m *apfsMutex) NestedUnlock(i apfslockNameIndex) {
-	locking.DelGLock(apfsprefixIndex, int(i))
+	locking.DelGLock(apfsprefixIndex, int(i)) // escapes: lockdep.
+	m.mu.Unlock()
+}
+
+// LockBypass locks m without executing the validator.
+// +checklocksignore
+func (m *apfsMutex) LockBypass() {
+	m.mu.Lock()
+}
+
+// UnlockBypass undoes a single LockBypass call.
+// +checklocksignore
+func (m *apfsMutex) UnlockBypass() {
 	m.mu.Unlock()
 }
 

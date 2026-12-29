@@ -86,7 +86,7 @@
 //	EgressFile:  AF_UNIX connection to the egress flow gate re-donated
 //	  into the sandbox's netstack.
 //	IngressFile: AF_UNIX connection to the host-ingress relay re-donated
-//	  into the sandbox's netstack (Oca #541).
+//	  into the sandbox's netstack (--ingress-fd).
 //	PassFiles:   host files bound to guest descriptor numbers (stdio and
 //	  friends); across checkpoint/restore these are re-donated: a restored
 //	  container re-binds saved guest descriptors to whatever the restore

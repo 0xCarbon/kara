@@ -64,19 +64,20 @@ const (
 	// forwarded buffer, which reaches the guest via copy-out.
 	AttrIdr
 	// AttrFdIn is an input file descriptor (len==0, data=fd) referencing an
-	// object the proxy previously wrapped (an async-event FD). The guest fd
-	// number is translated to the host fd before the call and restored after.
+	// object the proxy previously wrapped (an async-event FD or completion
+	// channel). The guest fd number is translated to the host fd before the
+	// call and restored after.
 	AttrFdIn
 	// AttrFdNew is an output file descriptor (len==0). The kernel installs a
 	// host fd in the sentry process and writes its number into the data
 	// field; the proxy wraps it in a sentry FD and rewrites the field.
 	AttrFdNew
-	// AttrRawFd is a raw file descriptor (len==0, data_s64=fd), translated
-	// like AttrFdIn when non-negative.
+	// AttrRawFd is a raw dma-buf file descriptor (len==0, data_s64=fd),
+	// translated to its host fd when non-negative.
 	AttrRawFd
 	// AttrUnsupported is a modeled-but-rejected attribute (e.g. UMEM or a
 	// buffer-FD path the proxy does not implement). Its presence in a request
-	// fails the ioctl with EINVAL rather than being silently forwarded.
+	// fails the ioctl like an attribute missing from the schema.
 	AttrUnsupported
 )
 
@@ -94,13 +95,16 @@ const (
 	DmaMRRegDMABuf
 	// DmaMRDestroy releases the pages mirrored for the MR being destroyed.
 	DmaMRDestroy
-	// DmaCQCreate / DmaQPCreate mirror the vendor DMA buffers via the driver
-	// plug-in and track the CQ/QP handle.
+	// DmaCQCreate / DmaQPCreate / DmaSRQCreate mirror the vendor DMA buffers
+	// via the driver plug-in and track the CQ/QP/SRQ handle.
 	DmaCQCreate
 	DmaQPCreate
-	// DmaCQDestroy / DmaQPDestroy release the mirrors tracked at create.
+	DmaSRQCreate
+	// DmaCQDestroy / DmaQPDestroy / DmaSRQDestroy release the mirrors tracked
+	// at create.
 	DmaCQDestroy
 	DmaQPDestroy
+	DmaSRQDestroy
 	// DmaAsyncAlloc wraps the newly allocated async-event host fd.
 	DmaAsyncAlloc
 	// DmaInvokeWrite handles the legacy write ABI wrapped in INVOKE_WRITE: it
@@ -116,13 +120,24 @@ type MethodSchema struct {
 	// create/destroy resource tracking. Only meaningful when Dma tracks a
 	// handle.
 	HandleAttr uint16
+	// WriteFallback marks the methods that rdma-core retries through the
+	// legacy write interface after EPROTONOSUPPORT, and keeps using it for the
+	// rest of the context's lifetime. Since the proxy does not forward every
+	// legacy write, unsupported attributes on these fail with EINVAL instead,
+	// so that one rejected request does not break later calls of the method.
+	WriteFallback bool
 	// Attrs maps attribute id -> type. Any attribute not present here causes
 	// the request to be rejected.
 	Attrs map[uint16]AttrType
+	// Validate, if set, vets the staged buffers, keyed by attribute id,
+	// before the request is forwarded. They are sentry-side copies, so the
+	// app cannot change them after the check.
+	Validate func(staged map[uint16][]byte) error
 }
 
 // schemas is the allowlist of supported (object, method) pairs, keyed by
-// (object<<16 | method). Requests outside this set are rejected with EINVAL.
+// (object<<16 | method). Requests outside this set are rejected with
+// EPROTONOSUPPORT.
 // Built on first use so that a runsc without RDMA never allocates it.
 var (
 	schemasOnce sync.Once
@@ -141,11 +156,11 @@ func lookupSchema(object, method uint16) *MethodSchema {
 func buildSchemas() map[uint32]*MethodSchema {
 	m := map[uint32]*MethodSchema{
 		SchemaKey(ib.UVERBS_OBJECT_DEVICE, ib.UVERBS_METHOD_INVOKE_WRITE): {
-			// The compatibility wrapper for the legacy write ABI. CORE_IN /
-			// CORE_OUT are opaque command/response blobs (the kernel validates
-			// their contents); the DMA-relevant write commands are handled by
-			// DmaInvokeWrite. This one entry covers alloc_pd, dealloc_pd,
-			// modify_qp, query_qp, query_device, create_ah, etc.
+			// Wrapper for the legacy write ABI. The generic loop validates attr
+			// IDs but not the WRITE_CMD value, so DmaInvokeWrite gates on the
+			// command: REG_MR/DEREG_MR translate and track their buffers, an
+			// allowlist of commands needing no address translation or fd
+			// wrapping is forwarded as-is, and any other command is rejected.
 			Dma: DmaInvokeWrite,
 			Attrs: map[uint16]AttrType{
 				ib.UVERBS_ATTR_CORE_IN:   AttrPtrIn,
@@ -156,6 +171,7 @@ func buildSchemas() map[uint32]*MethodSchema {
 			},
 		},
 		SchemaKey(ib.UVERBS_OBJECT_DEVICE, ib.UVERBS_METHOD_GET_CONTEXT): {
+			WriteFallback: true,
 			Attrs: map[uint16]AttrType{
 				ib.UVERBS_ATTR_GET_CONTEXT_NUM_COMP_VECTORS: AttrPtrOut,
 				ib.UVERBS_ATTR_GET_CONTEXT_CORE_SUPPORT:     AttrPtrOut,
@@ -174,12 +190,14 @@ func buildSchemas() map[uint32]*MethodSchema {
 			},
 		},
 		SchemaKey(ib.UVERBS_OBJECT_DEVICE, ib.UVERBS_METHOD_QUERY_PORT): {
+			WriteFallback: true,
 			Attrs: map[uint16]AttrType{
 				ib.UVERBS_ATTR_QUERY_PORT_PORT_NUM: AttrPtrIn,
 				ib.UVERBS_ATTR_QUERY_PORT_RESP:     AttrPtrOut,
 			},
 		},
 		SchemaKey(ib.UVERBS_OBJECT_DEVICE, ib.UVERBS_METHOD_QUERY_GID_TABLE): {
+			WriteFallback: true,
 			Attrs: map[uint16]AttrType{
 				ib.UVERBS_ATTR_QUERY_GID_TABLE_ENTRY_SIZE:       AttrPtrIn,
 				ib.UVERBS_ATTR_QUERY_GID_TABLE_FLAGS:            AttrPtrIn,
@@ -188,6 +206,7 @@ func buildSchemas() map[uint32]*MethodSchema {
 			},
 		},
 		SchemaKey(ib.UVERBS_OBJECT_DEVICE, ib.UVERBS_METHOD_QUERY_GID_ENTRY): {
+			WriteFallback: true,
 			Attrs: map[uint16]AttrType{
 				ib.UVERBS_ATTR_QUERY_GID_ENTRY_PORT:       AttrPtrIn,
 				ib.UVERBS_ATTR_QUERY_GID_ENTRY_GID_INDEX:  AttrPtrIn,
@@ -196,6 +215,7 @@ func buildSchemas() map[uint32]*MethodSchema {
 			},
 		},
 		SchemaKey(ib.UVERBS_OBJECT_PD, ib.UVERBS_METHOD_PD_DESTROY): {
+			WriteFallback: true,
 			Attrs: map[uint16]AttrType{
 				ib.UVERBS_ATTR_DESTROY_PD_HANDLE: AttrIdr,
 			},
@@ -203,12 +223,14 @@ func buildSchemas() map[uint32]*MethodSchema {
 		// AH creation rides the legacy write path (DmaInvokeWrite); only
 		// destroy has a modern object method.
 		SchemaKey(ib.UVERBS_OBJECT_AH, ib.UVERBS_METHOD_AH_DESTROY): {
+			WriteFallback: true,
 			Attrs: map[uint16]AttrType{
 				ib.UVERBS_ATTR_DESTROY_AH_HANDLE: AttrIdr,
 			},
 		},
 		SchemaKey(ib.UVERBS_OBJECT_MR, ib.UVERBS_METHOD_REG_MR): {
 			Dma: DmaMRReg, HandleAttr: ib.UVERBS_ATTR_REG_MR_HANDLE,
+			WriteFallback: true,
 			Attrs: map[uint16]AttrType{
 				ib.UVERBS_ATTR_REG_MR_HANDLE:       AttrIdr,
 				ib.UVERBS_ATTR_REG_MR_PD_HANDLE:    AttrIdr,
@@ -233,20 +255,57 @@ func buildSchemas() map[uint32]*MethodSchema {
 				ib.UVERBS_ATTR_REG_DMABUF_MR_IOVA:      AttrPtrIn,
 				// The DMABUF fd is translated from an app fd to a host fd in
 				// the DMABUF-specific pre-processing step.
-				ib.UVERBS_ATTR_REG_DMABUF_MR_FD:           AttrInline,
-				ib.UVERBS_ATTR_REG_DMABUF_MR_ACCESS_FLAGS: AttrPtrIn,
-				ib.UVERBS_ATTR_REG_DMABUF_MR_RESP_LKEY:    AttrPtrOut,
-				ib.UVERBS_ATTR_REG_DMABUF_MR_RESP_RKEY:    AttrPtrOut,
+				ib.UVERBS_ATTR_REG_DMABUF_MR_FD:            AttrInline,
+				ib.UVERBS_ATTR_REG_DMABUF_MR_ACCESS_FLAGS:  AttrPtrIn,
+				ib.UVERBS_ATTR_REG_DMABUF_MR_RESP_LKEY:     AttrPtrOut,
+				ib.UVERBS_ATTR_REG_DMABUF_MR_RESP_RKEY:     AttrPtrOut,
+				ib.MLX5_IB_ATTR_REG_DMABUF_MR_ACCESS_FLAGS: AttrInline,
 			},
 		},
 		SchemaKey(ib.UVERBS_OBJECT_MR, ib.UVERBS_METHOD_MR_DESTROY): {
 			Dma: DmaMRDestroy, HandleAttr: ib.UVERBS_ATTR_DESTROY_MR_HANDLE,
+			WriteFallback: true,
 			Attrs: map[uint16]AttrType{
 				ib.UVERBS_ATTR_DESTROY_MR_HANDLE: AttrIdr,
 			},
 		},
+		SchemaKey(ib.UVERBS_OBJECT_SRQ, ib.UVERBS_METHOD_SRQ_CREATE): {
+			// drivers/infiniband/core/uverbs_std_types_srq.c. The mlx5 UHW
+			// payload (struct mlx5_ib_create_srq) opens with the same
+			// buf_addr/db_addr prefix as CQ/QP create, so the CQ/QP DMA
+			// mirroring applies unchanged.
+			Dma: DmaSRQCreate, HandleAttr: ib.UVERBS_ATTR_CREATE_SRQ_HANDLE,
+			WriteFallback: true,
+			Attrs: map[uint16]AttrType{
+				ib.UVERBS_ATTR_CREATE_SRQ_HANDLE:       AttrIdr,
+				ib.UVERBS_ATTR_CREATE_SRQ_PD_HANDLE:    AttrIdr,
+				ib.UVERBS_ATTR_CREATE_SRQ_XRCD_HANDLE:  AttrIdr,
+				ib.UVERBS_ATTR_CREATE_SRQ_CQ_HANDLE:    AttrIdr,
+				ib.UVERBS_ATTR_CREATE_SRQ_USER_HANDLE:  AttrPtrIn,
+				ib.UVERBS_ATTR_CREATE_SRQ_MAX_WR:       AttrPtrIn,
+				ib.UVERBS_ATTR_CREATE_SRQ_MAX_SGE:      AttrPtrIn,
+				ib.UVERBS_ATTR_CREATE_SRQ_LIMIT:        AttrPtrIn,
+				ib.UVERBS_ATTR_CREATE_SRQ_MAX_NUM_TAGS: AttrPtrIn,
+				ib.UVERBS_ATTR_CREATE_SRQ_TYPE:         AttrPtrIn,
+				ib.UVERBS_ATTR_CREATE_SRQ_EVENT_FD:     AttrFdIn,
+				ib.UVERBS_ATTR_CREATE_SRQ_RESP_MAX_WR:  AttrPtrOut,
+				ib.UVERBS_ATTR_CREATE_SRQ_RESP_MAX_SGE: AttrPtrOut,
+				ib.UVERBS_ATTR_CREATE_SRQ_RESP_SRQ_NUM: AttrPtrOut,
+				ib.UVERBS_ATTR_UHW_IN:                  AttrPtrIn,
+				ib.UVERBS_ATTR_UHW_OUT:                 AttrPtrOut,
+			},
+		},
+		SchemaKey(ib.UVERBS_OBJECT_SRQ, ib.UVERBS_METHOD_SRQ_DESTROY): {
+			Dma: DmaSRQDestroy, HandleAttr: ib.UVERBS_ATTR_DESTROY_SRQ_HANDLE,
+			WriteFallback: true,
+			Attrs: map[uint16]AttrType{
+				ib.UVERBS_ATTR_DESTROY_SRQ_HANDLE: AttrIdr,
+				ib.UVERBS_ATTR_DESTROY_SRQ_RESP:   AttrPtrOut,
+			},
+		},
 		SchemaKey(ib.UVERBS_OBJECT_CQ, ib.UVERBS_METHOD_CQ_CREATE): {
 			Dma: DmaCQCreate, HandleAttr: ib.UVERBS_ATTR_CREATE_CQ_HANDLE,
+			WriteFallback: true,
 			Attrs: map[uint16]AttrType{
 				ib.UVERBS_ATTR_CREATE_CQ_HANDLE:       AttrIdr,
 				ib.UVERBS_ATTR_CREATE_CQ_CQE:          AttrPtrIn,
@@ -270,6 +329,7 @@ func buildSchemas() map[uint32]*MethodSchema {
 		},
 		SchemaKey(ib.UVERBS_OBJECT_CQ, ib.UVERBS_METHOD_CQ_DESTROY): {
 			Dma: DmaCQDestroy, HandleAttr: ib.UVERBS_ATTR_DESTROY_CQ_HANDLE,
+			WriteFallback: true,
 			Attrs: map[uint16]AttrType{
 				ib.UVERBS_ATTR_DESTROY_CQ_HANDLE: AttrIdr,
 				ib.UVERBS_ATTR_DESTROY_CQ_RESP:   AttrPtrOut,
@@ -277,6 +337,7 @@ func buildSchemas() map[uint32]*MethodSchema {
 		},
 		SchemaKey(ib.UVERBS_OBJECT_QP, ib.UVERBS_METHOD_QP_CREATE): {
 			Dma: DmaQPCreate, HandleAttr: ib.UVERBS_ATTR_CREATE_QP_HANDLE,
+			WriteFallback: true,
 			Attrs: map[uint16]AttrType{
 				ib.UVERBS_ATTR_CREATE_QP_HANDLE:           AttrIdr,
 				ib.UVERBS_ATTR_CREATE_QP_XRCD_HANDLE:      AttrIdr,
@@ -302,6 +363,7 @@ func buildSchemas() map[uint32]*MethodSchema {
 		},
 		SchemaKey(ib.UVERBS_OBJECT_QP, ib.UVERBS_METHOD_QP_DESTROY): {
 			Dma: DmaQPDestroy, HandleAttr: ib.UVERBS_ATTR_DESTROY_QP_HANDLE,
+			WriteFallback: true,
 			Attrs: map[uint16]AttrType{
 				ib.UVERBS_ATTR_DESTROY_QP_HANDLE: AttrIdr,
 				ib.UVERBS_ATTR_DESTROY_QP_RESP:   AttrPtrOut,
@@ -322,4 +384,72 @@ func buildSchemas() map[uint32]*MethodSchema {
 		}
 	})
 	return m
+}
+
+// invokeWriteAllowlist holds the legacy write-ABI commands (enum
+// ib_uverbs_write_cmds, carried inline in the INVOKE_WRITE WRITE_CMD attribute)
+// that DmaInvokeWrite forwards as-is: control commands whose CORE_IN and driver
+// UHW_IN need no address translation or fd wrapping. REG_MR and DEREG_MR are
+// handled separately, and any command in neither set is rejected. rdma-core
+// issues the buffer-bearing objects (MR/CQ/QP/SRQ create) through the modern
+// object methods the proxy already handles, so their legacy write forms are
+// unused here.
+//
+// Keys are the full u32 WRITE_CMD, including the IB_USER_VERBS_CMD_FLAG_EXTENDED
+// bit for the _EX forms.
+var invokeWriteAllowlist = map[uint32]struct{}{
+	ib.IB_USER_VERBS_CMD_QUERY_DEVICE:  {},
+	ib.IB_USER_VERBS_CMD_QUERY_PORT:    {},
+	ib.IB_USER_VERBS_CMD_ALLOC_PD:      {},
+	ib.IB_USER_VERBS_CMD_DEALLOC_PD:    {},
+	ib.IB_USER_VERBS_CMD_CREATE_AH:     {},
+	ib.IB_USER_VERBS_CMD_DESTROY_AH:    {},
+	ib.IB_USER_VERBS_CMD_ALLOC_MW:      {},
+	ib.IB_USER_VERBS_CMD_DEALLOC_MW:    {},
+	ib.IB_USER_VERBS_CMD_REQ_NOTIFY_CQ: {},
+	ib.IB_USER_VERBS_CMD_QUERY_QP:      {},
+	ib.IB_USER_VERBS_CMD_MODIFY_QP:     {},
+	ib.IB_USER_VERBS_CMD_ATTACH_MCAST:  {},
+	ib.IB_USER_VERBS_CMD_DETACH_MCAST:  {},
+	ib.IB_USER_VERBS_CMD_MODIFY_SRQ:    {},
+	ib.IB_USER_VERBS_CMD_QUERY_SRQ:     {},
+	ib.IB_USER_VERBS_CMD_CLOSE_XRCD:    {},
+	ib.IB_USER_VERBS_CMD_OPEN_QP:       {},
+
+	ib.IB_USER_VERBS_CMD_FLAG_EXTENDED | ib.IB_USER_VERBS_CMD_QUERY_DEVICE: {},
+	ib.IB_USER_VERBS_CMD_FLAG_EXTENDED | ib.IB_USER_VERBS_CMD_MODIFY_QP:    {},
+}
+
+// invokeWriteForwardable reports whether an allowlisted INVOKE_WRITE command
+// (i.e. not REG_MR or DEREG_MR) may be forwarded as-is.
+func invokeWriteForwardable(cmd uint32) bool {
+	_, ok := invokeWriteAllowlist[cmd]
+	return ok
+}
+
+// invokeWriteDisposition selects how DmaInvokeWrite handles a WRITE_CMD.
+type invokeWriteDisposition int
+
+const (
+	invokeWriteRejected    invokeWriteDisposition = iota // not forwarded
+	invokeWriteRegMR                                     // translate + track MR pages
+	invokeWriteDeregMR                                   // release tracked mirror post-call
+	invokeWriteCompChannel                               // wrap response fd post-call
+	invokeWriteOpaque                                    // forward as-is
+)
+
+// classifyInvokeWrite maps a legacy WRITE_CMD to its DmaInvokeWrite handling.
+func classifyInvokeWrite(cmd uint32) invokeWriteDisposition {
+	switch {
+	case cmd == ib.IB_USER_VERBS_CMD_REG_MR:
+		return invokeWriteRegMR
+	case cmd == ib.IB_USER_VERBS_CMD_DEREG_MR:
+		return invokeWriteDeregMR
+	case cmd == ib.IB_USER_VERBS_CMD_CREATE_COMP_CHANNEL:
+		return invokeWriteCompChannel
+	case invokeWriteForwardable(cmd):
+		return invokeWriteOpaque
+	default:
+		return invokeWriteRejected
+	}
 }

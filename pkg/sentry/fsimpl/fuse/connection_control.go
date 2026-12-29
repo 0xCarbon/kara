@@ -42,7 +42,13 @@ const (
 
 	// The FUSE_INIT_IN flags sent to the daemon.
 	// TODO(gvisor.dev/issue/3199): complete the flags.
-	fuseDefaultInitFlags = linux.FUSE_MAX_PAGES
+	fuseDefaultInitFlags = linux.FUSE_MAX_PAGES | linux.FUSE_ATOMIC_O_TRUNC | linux.FUSE_BIG_WRITES
+
+	// fuseDatagramUnsafeInitFlags are flags that cannot be offered over a
+	// transport that carries each request in a single datagram: a
+	// max_write-sized FUSE_WRITE exceeds the default datagram size limit and
+	// cannot be fragmented.
+	fuseDatagramUnsafeInitFlags = linux.FUSE_BIG_WRITES
 
 	// An INIT response needs to be at least this long.
 	minInitSize = 24
@@ -72,9 +78,7 @@ func (conn *connection) InitSend(creds *auth.Credentials, pid uint32) error {
 	return conn.CallAsync(context.Background(), req)
 }
 
-// InitRecv receives a FUSE_INIT reply and process it.
-//
-// Preconditions: conn.asyncMu must not be held if minor version is newer than 13.
+// InitRecv processes a FUSE_INIT reply.
 //
 // +checklocks:conn.mu
 func (conn *connection) InitRecv(res *Response, hasSysAdminCap bool) error {
@@ -93,8 +97,7 @@ func (conn *connection) InitRecv(res *Response, hasSysAdminCap bool) error {
 	return conn.initProcessReply(&initRes.initOut, hasSysAdminCap)
 }
 
-// Process the FUSE_INIT reply from the FUSE server.
-// It tries to acquire the conn.asyncMu lock if minor version is newer than 13.
+// initProcessReply applies the limits and flags negotiated with the FUSE server.
 //
 // +checklocks:conn.mu
 func (conn *connection) initProcessReply(out *linux.FUSEInitOut, hasSysAdminCap bool) error {
@@ -147,8 +150,6 @@ func (conn *connection) initProcessReply(out *linux.FUSEInitOut, hasSysAdminCap 
 
 	// No support for limits before minor version 13.
 	if out.Minor >= 13 {
-		conn.asyncMu.Lock()
-
 		if out.MaxBackground > 0 {
 			conn.asyncNumMax = out.MaxBackground
 
@@ -166,67 +167,43 @@ func (conn *connection) initProcessReply(out *linux.FUSEInitOut, hasSysAdminCap 
 				conn.asyncCongestionThreshold = MaxUserCongestionThreshold
 			}
 		}
-
-		conn.asyncMu.Unlock()
 	}
 
 	return nil
 }
 
-// Abort this FUSE connection.
-// It tries to acquire conn.fd.mu, conn.lock, conn.bgLock in order.
-// All possible requests waiting or blocking will be aborted.
+// Abort disconnects the FUSE connection and wakes blocked requests.
 func (conn *connection) Abort(ctx context.Context) {
 	conn.mu.Lock()
-	conn.asyncMu.Lock()
+	defer conn.mu.Unlock()
 
 	if !conn.connected {
-		conn.asyncMu.Unlock()
-		conn.mu.Unlock()
 		return
 	}
 
 	conn.connected = false
 
-	// Empty the `conn.queue` that holds the requests
-	// not yet read by the FUSE daemon yet.
-	// These are a subset of the requests in `fuse.completion` map.
+	// Requests still queued for the daemon also have pending completions.
 	for !conn.queue.Empty() {
-		req := conn.queue.Front()
-		conn.queue.Remove(req)
+		conn.queue.Remove(conn.queue.Front())
 	}
 
-	var terminate []linux.FUSEOpID
-
-	// 2. Collect the requests have not been sent to FUSE daemon,
-	// or have not received a reply.
-	for unique := range conn.completions {
-		terminate = append(terminate, unique)
+	// Likewise for pending FUSE_INTERRUPT requests, including those for
+	// requests that have been abandoned.
+	for !conn.interrupts.Empty() {
+		conn.interrupts.Remove(conn.interrupts.Front())
 	}
 
-	// Release locks to avoid deadlock.
-	conn.asyncMu.Unlock()
-	conn.mu.Unlock()
+	// Callers waiting for INIT will see that the connection is disconnected.
+	conn.setInitializedLocked()
 
-	// 1. The request blocked before initialization.
-	// Will reach call() `connected` check and return.
-	if !conn.isInitialized() {
-		conn.setInitialized()
+	for unique, fut := range conn.completions {
+		// Any pending interrupt was removed above.
+		fut.intrReq = nil
+		conn.sendError(ctx, -int32(unix.ECONNABORTED), unique)
 	}
 
-	// 2. Terminate the requests collected above.
-	// Set ECONNABORTED error.
-	// sendError() will remove them from `fd.completion` map.
-	// Will enter the path of a normally received error.
-	conn.mu.Lock()
-	defer conn.mu.Unlock()
-	for _, toTerminate := range terminate {
-		conn.sendError(ctx, -int32(unix.ECONNABORTED), toTerminate)
-	}
-
-	// 3. The requests not yet written to FUSE device.
-	// Early terminate.
-	// Will reach callFutureLocked() `connected` check and return.
+	// sendError signals fullQueueCh, so close it after completing requests.
 	close(conn.fullQueueCh)
 
 	// TODO(gvisor.dev/issue/3528): Forget all pending forget reqs.
