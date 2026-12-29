@@ -98,6 +98,7 @@ go_test(
         "//runsc/boot/sentryapi",
         "//runsc/cgroup",
         "//runsc/config",
+        "//runsc/donation",
         "//runsc/gofer/net",
         "//runsc/gvisorbinaries",
         "//runsc/specutils",

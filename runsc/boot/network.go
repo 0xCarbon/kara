@@ -444,13 +444,13 @@ func networkProtocol(addr netip.Addr) tcpip.NetworkProtocolNumber {
 
 // --- Egress flow gate -------------------------------------------------------
 //
-// egressGateClient is the Sentry-side client of the Oca egress data path. Oca
-// donates one AF_UNIX stream FD (--egress-fd); for every outbound TCP connect
-// and every outbound UDP datagram the netstack calls CheckTCP/CheckUDP, which
-// sends a compact flow descriptor over that FD and blocks for a one-byte verdict
-// from the host Oca process (which runs the real Resolver — the single source of
-// truth for policy, the DNS-derived allowlist, and the operator floor). No
-// policy logic is duplicated here; this only marshals the flow tuple.
+// egressGateClient is the Sentry-side client of the host egress flow gate. The
+// host embedder donates one AF_UNIX stream FD (--egress-fd); for every outbound
+// TCP connect and every outbound UDP datagram the netstack calls
+// CheckTCP/CheckUDP, which sends a compact flow descriptor over that FD and
+// blocks for a one-byte verdict from the host process (the single source of
+// truth for policy, DNS-derived allowlists, and operator floors). No policy
+// logic is duplicated here; this only marshals the flow tuple.
 //
 // FAIL-CLOSED is the contract: any framing/IO/timeout error denies the flow AND
 // marks the connection dead, so no later flow is ever judged by a stale verdict

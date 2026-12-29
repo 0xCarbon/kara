@@ -49,10 +49,10 @@ streams; invalid destination lengths are rejected before encoding.
 invalid-verdict failures and passes after the correction. It also covers queue
 expiry without poisoning a healthy connection, shutdown during a check, late
 replies, valid denials, packet-socket rejection and donation cleanup. The host
-protocol remains version 1, checked against Oca's `network/gate.go`.
+protocol remains version 1, checked against the external embedder's egress gate.
 
 Full release, root regressions and GitHub CI passed before PR #12 was merged.
-The Oca consumer validation recorded below also includes these changes.
+External embedder validation recorded below also includes these changes.
 
 ### Egress enforcement after restore
 
@@ -141,14 +141,11 @@ remote errors retain originals, successful calls consume them, argument objects
 remain unchanged, and guest exec output and bidirectional forwarding continue
 through the sandbox's copies.
 
-Oca at `ac61345762ec3ee91c3dc59560b7c94cfa4c0824` passes managed boot,
-filesystem workload, extended filesystem operations, loopback, egress denial,
-and the egress policy matrix against the release at `82e4b121e`. Its managed
-ingress test also passes. Initial fixture failures were resolved by supplying
-the expected hostname, installing iproute2 in the test container, and keeping source and
-temporary copies on one filesystem for the consumer's hard-link copy helper.
-The Oca source tree was unchanged. GitHub CI passed at `82e4b121e`, including
-the generated Go consumer, both root platforms, and CodeQL with no new alerts.
+An external embedder passed managed boot, filesystem workload, extended
+filesystem operations, loopback, egress denial, egress policy matrix, and
+managed ingress checks against the release at `82e4b121e`. GitHub CI passed at
+`82e4b121e`, including the generated Go consumer, both root platforms, and
+CodeQL with no new alerts.
 
 ### Library configuration and spec isolation
 

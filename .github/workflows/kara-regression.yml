@@ -40,7 +40,7 @@ jobs:
           # runsc/cmd also runs there: its TestMain needs root, and hosted
           # runners restrict unprivileged user namespace creation.
           bazel test --test_output=errors \
-            //pkg/flipcall:flipcall_layout_test \
+            //pkg/flipcall:flipcall_test \
             //pkg/hostifc:hostifc_test \
             //pkg/lisafs:abi_conformance_test \
             //pkg/lisafs:fuzz_test \

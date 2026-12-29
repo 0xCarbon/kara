@@ -2644,7 +2644,7 @@ func (c *sandboxNetstackCreator) newEmptySandboxNetworkStack() (*netstack.Stack,
 		// once and keep the live client for every later namespace.
 		gateClient, err := newEgressGateClient(*c.egressFD)
 		if err != nil {
-			return nil, fmt.Errorf("oca egress gate: %w", err)
+			return nil, fmt.Errorf("egress gate: %w", err)
 		}
 		c.egressGate = gateClient
 		c.egressGated = true

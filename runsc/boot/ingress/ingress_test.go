@@ -88,10 +88,10 @@ func echoGuest(t *testing.T) (addr netip.AddrPort, halfCloses *atomic.Int64) {
 							return
 						}
 						if bytes.IndexByte(buf[:n], 0x04) >= 0 {
+							halfCloses.Add(1)
 							if tc, ok := c.(*net.TCPConn); ok {
 								_ = tc.CloseWrite()
 							}
-							halfCloses.Add(1)
 						}
 					}
 					if rerr != nil {
@@ -180,9 +180,9 @@ func loopback16() [16]byte {
 }
 
 func TestWireFormatGolden(t *testing.T) {
-	// The wire format is frozen and shared byte-for-byte with the oca host
-	// relay wire format. These are the v1 protocol constants.
-	// golden vectors; any drift here breaks the managed sandbox protocol.
+	// The wire format is frozen at v1 and shared byte-for-byte with host
+	// ingress relays. These golden vectors pin the exact byte layout; any
+	// drift here breaks wire interoperability.
 
 	// OPEN(connID=7, target 127.0.0.1:8080): 24-byte body.
 	frame := MarshalOpen(7, loopback16(), 8080)

@@ -29,13 +29,6 @@ go_library(
 )
 
 go_test(
-    name = "flipcall_layout_test",
-    size = "small",
-    srcs = ["flipcall_layout_test.go"],
-    embed = [":flipcall"],
-)
-
-go_test(
     name = "flipcall_test",
     size = "small",
     srcs = [

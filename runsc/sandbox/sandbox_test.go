@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -32,6 +33,8 @@ import (
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/cgroup"
 	"gvisor.dev/gvisor/runsc/config"
+	"gvisor.dev/gvisor/runsc/donation"
+	"gvisor.dev/gvisor/runsc/gvisorbinaries"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
 
@@ -848,5 +851,99 @@ func TestSandboxNetworkNamespace(t *testing.T) {
 				t.Errorf("sandboxNetworkNamespace() = (%+v, %t), want (%+v, %t)", gotNS, gotOK, tc.wantNS, tc.wantOK)
 			}
 		})
+	}
+}
+
+func TestDonateProcUmounterUsesConfigExecutablePath(t *testing.T) {
+	t.Setenv("GVISOR_SIDECAR_BINARIES_DIR", "")
+
+	installDir := t.TempDir()
+	runscPath := filepath.Join(installDir, "runsc")
+	if err := os.WriteFile(runscPath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("write fake runsc: %v", err)
+	}
+	sidecarDir := filepath.Join(installDir, "gvisor-bin")
+	if err := os.MkdirAll(sidecarDir, 0o755); err != nil {
+		t.Fatalf("mkdir gvisor-bin: %v", err)
+	}
+	wantPath := filepath.Join(sidecarDir, gvisorbinaries.ProcUmounter.Name)
+	if err := os.WriteFile(wantPath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("write fake proc umounter: %v", err)
+	}
+
+	var donations donation.Agency
+	defer donations.Close()
+
+	conf := &config.Config{ExecutablePath: runscPath}
+	if err := donateProcUmounter(conf, &donations); err != nil {
+		t.Fatalf("donateProcUmounter() failed: %v", err)
+	}
+
+	cmd := exec.Command("/bin/true")
+	_ = donations.Transfer(cmd, 3)
+	if len(cmd.ExtraFiles) != 1 {
+		t.Fatalf("donated %d extra files, want 1", len(cmd.ExtraFiles))
+	}
+	gotPath, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", cmd.ExtraFiles[0].Fd()))
+	if err != nil {
+		t.Fatalf("readlink donated fd: %v", err)
+	}
+	if gotPath != wantPath {
+		t.Errorf("donated proc-umounter path = %q, want %q", gotPath, wantPath)
+	}
+
+	// An installation without the sidecar must fail rather than falling back to
+	// a process-global resolver.
+	emptyDir := t.TempDir()
+	emptyRunsc := filepath.Join(emptyDir, "runsc")
+	if err := os.WriteFile(emptyRunsc, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("write empty fake runsc: %v", err)
+	}
+	var emptyDonations donation.Agency
+	defer emptyDonations.Close()
+	if err := donateProcUmounter(&config.Config{ExecutablePath: emptyRunsc}, &emptyDonations); err == nil {
+		t.Errorf("donateProcUmounter() unexpectedly succeeded for installation missing sidecar")
+	}
+}
+
+func TestCreateNetgoferUsesConfigExecutablePath(t *testing.T) {
+	t.Setenv("GVISOR_SIDECAR_BINARIES_DIR", "")
+
+	installDir := t.TempDir()
+	runscPath := filepath.Join(installDir, "runsc")
+	if err := os.WriteFile(runscPath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("write fake runsc: %v", err)
+	}
+	sidecarDir := filepath.Join(installDir, "gvisor-bin")
+	if err := os.MkdirAll(sidecarDir, 0o755); err != nil {
+		t.Fatalf("mkdir gvisor-bin: %v", err)
+	}
+	// Non-executable ELF content causes execve/StartInNS to fail with an error
+	// naming the resolved binPath, proving resolver.Path used conf.ExecutablePath.
+	wantPath := filepath.Join(sidecarDir, gvisorbinaries.Netgofer.Name)
+	if err := os.WriteFile(wantPath, []byte("not-an-elf"), 0o755); err != nil {
+		t.Fatalf("write fake netgofer: %v", err)
+	}
+
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("socketpair: %v", err)
+	}
+	udsHost := os.NewFile(uintptr(fds[0]), "uds-host")
+	udsPeer := os.NewFile(uintptr(fds[1]), "uds-peer")
+	defer udsHost.Close()
+	defer udsPeer.Close()
+
+	s := &Sandbox{ID: "netgofer-test"}
+	conf := &config.Config{
+		ExecutablePath: runscPath,
+	}
+	err = s.startProxy(conf, &specs.Spec{}, udsHost, os.Getpid(), 1500)
+	if err == nil {
+		s.stopNetgofer()
+		t.Fatalf("startProxy() unexpectedly succeeded with non-ELF stub")
+	}
+	if !strings.Contains(err.Error(), wantPath) {
+		t.Errorf("startProxy() error = %q, want error naming resolved sidecar %q", err.Error(), wantPath)
 	}
 }

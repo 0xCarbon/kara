@@ -2726,7 +2726,7 @@ func (e *Endpoint) connect(addr tcpip.FullAddress, handshake bool) tcpip.Error {
 		return &tcpip.ErrInvalidEndpointState{}
 	}
 
-	// Oca egress gate (#447): reject a denied outbound connect before
+	// Egress gate: reject a denied outbound connect before
 	// FindRoute so the guest gets a clean error and no SYN is sent. This
 	// runs after endpoint-state validation so already-connected and
 	// already-connecting sockets keep Linux's EISCONN/EALREADY precedence

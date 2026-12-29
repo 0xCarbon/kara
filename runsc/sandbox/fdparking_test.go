@@ -301,3 +301,62 @@ func TestStartFDParkingNoSidecar(t *testing.T) {
 	defer socket.Close()
 	expectOtherEndClosed(t, socket)
 }
+
+func TestSpawnFDParkingUsesConfigExecutablePath(t *testing.T) {
+	t.Setenv("GVISOR_SIDECAR_BINARIES_DIR", "")
+
+	srcPath, err := testutil.FindFile("runsc/fdparking/runsc-fd-parking")
+	if err != nil {
+		t.Fatalf("cannot find the sidecar binary: %v", err)
+	}
+	data, err := os.ReadFile(srcPath)
+	if err != nil {
+		t.Fatalf("read sidecar binary: %v", err)
+	}
+
+	installDir := t.TempDir()
+	runscPath := filepath.Join(installDir, "runsc")
+	if err := os.WriteFile(runscPath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("write fake runsc: %v", err)
+	}
+	sidecarDir := filepath.Join(installDir, "gvisor-bin")
+	if err := os.MkdirAll(sidecarDir, 0o755); err != nil {
+		t.Fatalf("mkdir gvisor-bin: %v", err)
+	}
+	// Copy (not symlink) so /proc/<pid>/exe uniquely identifies this installDir
+	// rather than any GVISOR_SIDECAR_BINARIES_DIR binary cached by Default().
+	wantPath := filepath.Join(sidecarDir, gvisorbinaries.FDParking.Name)
+	if err := os.WriteFile(wantPath, data, 0o755); err != nil {
+		t.Fatalf("write copied sidecar binary: %v", err)
+	}
+	resolvedWant, err := filepath.EvalSymlinks(wantPath)
+	if err != nil {
+		t.Fatalf("resolve sidecar path: %v", err)
+	}
+
+	sbx := exec.Command("sleep", "1000")
+	if err := sbx.Start(); err != nil {
+		t.Fatalf("cannot start sandbox stand-in: %v", err)
+	}
+	defer func() {
+		sbx.Process.Kill()
+		sbx.Wait()
+	}()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	defer r.Close()
+	defer w.Close()
+
+	s := &Sandbox{}
+	s.Pid.Store(sbx.Process.Pid)
+	conf := &config.Config{ExecutablePath: runscPath}
+	if err := s.spawnFDParking(conf, nil, nil, parkedFDs{w}); err != nil {
+		t.Fatalf("spawnFDParking() failed: %v", err)
+	}
+	sidecars := sidecarsOf(t, sbx.Process.Pid, resolvedWant)
+	if len(sidecars) != 1 {
+		t.Fatalf("sandbox has %d sidecars from %q (%v), want 1", len(sidecars), resolvedWant, sidecars)
+	}
+}
