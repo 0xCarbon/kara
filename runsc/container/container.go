@@ -289,7 +289,7 @@ func New(conf *config.Config, args Args) (*Container, error) {
 			return nil, fmt.Errorf("ingress donation requires a root container")
 		}
 	}
-	if (len(args.IOFiles) != 0 || args.EgressFile != nil || len(args.PassFiles) != 0 || args.ExecFile != nil) && !specutils.IsRootContainer(args.Spec) {
+	if (len(args.IOFiles) != 0 || args.EgressFile != nil || args.ExecFile != nil) && !specutils.IsRootContainer(args.Spec) {
 		return nil, fmt.Errorf("create-time file donations require a root container")
 	}
 	log.Debugf("Create container, cid: %s, rootDir: %q", args.ID, conf.RootDir)
