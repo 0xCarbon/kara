@@ -97,6 +97,7 @@ go_library(
         "socket_file.go",
         "symlink.go",
         "tar.go",
+        "tar_sparse.go",
         "tmpfs.go",
     ],
     imports = [
@@ -166,7 +167,7 @@ go_test(
         "tar_test.go",
         "tmpfs_test.go",
     ],
-    library = ":tmpfs",
+    embed = [":tmpfs"],
     deps = [
         "//pkg/abi/linux",
         "//pkg/atomicbitops",
@@ -177,6 +178,9 @@ go_test(
         "//pkg/sentry/contexttest",
         "//pkg/sentry/fsimpl/lock",
         "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/memmap",
+        "//pkg/sentry/pgalloc",
+        "//pkg/sentry/usage",
         "//pkg/sentry/vfs",
         "//pkg/usermem",
     ],

@@ -28,6 +28,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -141,6 +142,13 @@ func IsRestoreSupported() bool {
 	return major <= 27
 }
 
+// SupportsWritableCgroups returns true if Docker supports the
+// "writable-cgroups" security option, which Docker 28 added.
+func SupportsWritableCgroups() bool {
+	major, _ := getDockerVersion()
+	return major >= 28
+}
+
 // RuntimePath returns the binary path for the current runtime.
 func RuntimePath() (string, error) {
 	rs, err := runtimeMap()
@@ -184,8 +192,15 @@ func RuntimeArgs() ([]string, error) {
 
 // IsGVisorRuntime returns whether the default container runtime used by
 // `dockerutil` is gVisor-based or not.
-func IsGVisorRuntime(ctx context.Context, t *testing.T) (bool, error) {
-	output, err := MakeContainer(ctx, t).Run(ctx, RunOpts{Image: "basic/alpine"}, "dmesg")
+func IsGVisorRuntime(ctx context.Context) (bool, error) {
+	if *runtime == "runc" {
+		return false, nil
+	}
+	if strings.Contains(*runtime, "runsc") {
+		return true, nil
+	}
+	logger := testutil.DefaultLogger("is-gvisor-runtime")
+	output, err := MakeContainer(ctx, logger).Run(ctx, RunOpts{Image: "basic/alpine"}, "dmesg")
 	if err != nil {
 		if strings.Contains(output, "dmesg: klogctl: Operation not permitted") {
 			return false, nil
@@ -240,6 +255,28 @@ func UsingSystemdCgroup() (bool, error) {
 	return false, nil
 }
 
+// CgroupfsParent returns the configured absolute parent for containers using the
+// cgroupfs driver, or Docker's default when no parent is configured.
+func CgroupfsParent() (string, error) {
+	data, err := os.ReadFile(*config)
+	if err != nil {
+		return "", err
+	}
+	var cfg struct {
+		Parent string `json:"cgroup-parent"`
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return "", err
+	}
+	if cfg.Parent == "" {
+		return "/docker", nil
+	}
+	if !strings.HasPrefix(cfg.Parent, "/") {
+		return "", fmt.Errorf("relative Docker cgroup parent %q requires the daemon's cgroup path", cfg.Parent)
+	}
+	return cfg.Parent, nil
+}
+
 func runtimeMap() (map[string]any, error) {
 	// Read the configuration data; the file must exist.
 	configBytes, err := os.ReadFile(*config)
@@ -292,4 +329,25 @@ func Save(logger testutil.Logger, image string, w io.Writer) error {
 // Runtime returns the value of the flag runtime.
 func Runtime() string {
 	return *runtime
+}
+
+// SetRuntime sets the value of the flag runtime.
+func SetRuntime(r string) {
+	*runtime = r
+}
+
+// nameShardingDisabled makes ensureShouldRun keep each test on all shards.
+var nameShardingDisabled atomic.Bool
+
+// DisableNameSharding makes MakeContainer, MakeContainerWithRuntime and
+// MakeNativeContainer keep each test on all shards, for the remaining life of
+// the test binary. By default, these functions skip a test when
+// testutil.ShouldRun returns false for the test name.
+//
+// A test binary that divides its work between the shards by a different
+// method, such as testutil.TestIndicesForShard, must call this function before
+// its tests start. If it does not, each shard does only the part of its work
+// that the two methods have in common.
+func DisableNameSharding() {
+	nameShardingDisabled.Store(true)
 }

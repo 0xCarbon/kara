@@ -11,6 +11,7 @@ go_library(
         "endpoint.go",
         "endpoint_state.go",
     ],
+    importpath = "gvisor.dev/gvisor/pkg/tcpip/transport/internal/network",
     visibility = [
         "//pkg/tcpip/transport/icmp:__pkg__",
         "//pkg/tcpip/transport/raw:__pkg__",
@@ -45,10 +46,10 @@ go_test(
         "//pkg/tcpip/network/ipv4",
         "//pkg/tcpip/network/ipv6",
         "//pkg/tcpip/stack",
-        "//pkg/tcpip/testutil",
         "//pkg/tcpip/transport",
         "//pkg/tcpip/transport/udp",
         "//pkg/waiter",
         "@com_github_google_go_cmp//cmp:go_default_library",
+        "@com_github_google_go_cmp//cmp/cmpopts:go_default_library",
     ],
 )

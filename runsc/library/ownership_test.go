@@ -25,10 +25,10 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
-	"gvisor.dev/gvisor/pkg/sentry/control"
+	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/pkg/urpc"
-	"gvisor.dev/gvisor/runsc/boot"
+	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/library"
 )
@@ -154,11 +154,11 @@ func TestLibraryRPCDonationOwnership(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer file.Close()
-		args := &control.ExecArgs{
+		args := &controlapi.ExecArgs{
 			Filename:    "/missing-executable",
 			Argv:        []string{"/missing-executable"},
 			ContainerID: "caller-value",
-			FilePayload: control.NewFilePayload(map[int]*os.File{3: file}, nil),
+			FilePayload: controlapi.NewFilePayload(map[int]*os.File{3: file}, nil),
 		}
 		if _, err := c.Execute(args); err == nil {
 			t.Fatal("executed a missing executable")
@@ -212,7 +212,7 @@ func TestLibraryRPCDonationOwnership(t *testing.T) {
 		if err := probe.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
 			t.Fatal(err)
 		}
-		opts := &boot.PortForwardOpts{
+		opts := &sentryapi.PortForwardOpts{
 			Port:        uint16(listener.Addr().(*net.TCPAddr).Port),
 			ContainerID: "caller-value",
 			FilePayload: urpc.FilePayload{Files: []*os.File{file, file}},

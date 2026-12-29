@@ -1,9 +1,29 @@
 load("//tools:defs.bzl", "bzl_library")
+load(":exec.bzl", "remote_linux_platform")
 
 package(
     default_applicable_licenses = ["//:license"],
     default_visibility = ["//:sandbox"],
     licenses = ["notice"],
+)
+
+[
+    remote_linux_platform(
+        name = "rbe_linux_" + arch,
+        arch = arch,
+        parent = ":linux_" + arch,
+        visibility = ["//visibility:public"],
+    )
+    for arch in [
+        "amd64",
+        "arm64",
+    ]
+]
+
+bzl_library(
+    name = "exec_bzl",
+    srcs = ["exec.bzl"],
+    visibility = ["//visibility:private"],
 )
 
 bzl_library(
@@ -22,6 +42,37 @@ bzl_library(
     name = "defs_bzl",
     srcs = ["defs.bzl"],
     visibility = ["//visibility:private"],
+    deps = [
+        "@bazel_skylib//rules/directory:providers",
+        "@rules_cc//cc/common",
+    ],
+)
+
+bzl_library(
+    name = "go_bzl",
+    srcs = ["go.bzl"],
+    visibility = ["//visibility:private"],
+    deps = [":defs_bzl"],
+)
+
+# Keep Go's pure/cgo mode in its build settings, not the target platform:
+# Bazel 9 also uses target constraints to select a test execution platform.
+platform(
+    name = "linux_amd64",
+    constraint_values = [
+        "@platforms//cpu:x86_64",
+        "@platforms//os:linux",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+platform(
+    name = "linux_arm64",
+    constraint_values = [
+        "@platforms//cpu:aarch64",
+        "@platforms//os:linux",
+    ],
+    visibility = ["//visibility:public"],
 )
 
 config_setting(
@@ -56,19 +107,4 @@ genrule(
         "notap",
     ],
     visibility = ["//:sandbox"],
-)
-
-# Page size configurations for ARM64
-config_setting(
-    name = "pagesize_64k",
-    define_values = {"pagesize": "64k"},
-)
-
-# Combined config: ARM64 with 64K page size
-config_setting(
-    name = "arm64_pagesize_64k",
-    constraint_values = [
-        "@platforms//cpu:aarch64",
-    ],
-    define_values = {"pagesize": "64k"},
 )

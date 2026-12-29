@@ -1,9 +1,17 @@
 load("//tools:defs.bzl", "go_binary")
-load("//tools/embeddedbinary:defs.bzl", "embedded_binary_go_library")
 
 package(
     default_applicable_licenses = ["//:license"],
     licenses = ["notice"],
+)
+
+filegroup(
+    name = "go_export_sources",
+    srcs = glob(
+        ["*.go"],
+        exclude = ["*_test.go"],
+    ),
+    visibility = ["//:__pkg__"],
 )
 
 go_binary(
@@ -11,6 +19,7 @@ go_binary(
     srcs = [
         "metricserver_main.go",
     ],
+    noasan = True,
     pure = True,
     visibility = [
         "//:sandbox",
@@ -25,13 +34,5 @@ go_binary(
         "//runsc/gvisorbinaries",
         "//runsc/metricserver",
         "@com_github_google_subcommands//:go_default_library",
-    ],
-)
-
-embedded_binary_go_library(
-    name = "metricserver",
-    binary = ":runsc-metric-server",
-    visibility = [
-        "//runsc:__subpackages__",
     ],
 )

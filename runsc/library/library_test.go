@@ -34,7 +34,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"gvisor.dev/gvisor/pkg/log"
-	"gvisor.dev/gvisor/pkg/sentry/control"
+	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/state/statefile"
 	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/runsc/compat"
@@ -406,7 +406,7 @@ func TestLibraryEmbedderLifecycle(t *testing.T) {
 	// Exec liveness inside the restored container while its init task is
 	// still blocked reading fd 3: a fresh process runs and exits 0,
 	// observed through the library Execute/WaitPID pair.
-	pid, err := c2.Execute(&control.ExecArgs{
+	pid, err := c2.Execute(&controlapi.ExecArgs{
 		Filename: "/bin/sh",
 		Argv:     []string{"/bin/sh", "-c", "exit 0"},
 	})

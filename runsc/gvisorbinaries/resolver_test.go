@@ -40,7 +40,6 @@ func resolverInstallation(t *testing.T, exitCode int) *config.Config {
 	}
 	return &config.Config{
 		ExecutablePath:                  filepath.Join(dir, "runsc"),
-		SidecarUsagePolicy:              config.SidecarUsageStrict,
 		SidecarReleaseEnforcementPolicy: config.SidecarReleaseAlways,
 	}
 }
@@ -96,28 +95,17 @@ func TestResolverPolicies(t *testing.T) {
 	t.Setenv(enforceReleaseEnv, "")
 	conf := resolverInstallation(t, 0)
 	strict := ForConfig(conf)
-	conf.SidecarUsagePolicy = config.SidecarUsageLegacyEmbedded
 	conf.SidecarReleaseEnforcementPolicy = config.SidecarReleaseNever
-	legacy := ForConfig(conf)
+	relaxed := ForConfig(conf)
 
-	called := false
-	b := &Binary{Name: "missing", embeddedForkExec: func(opts Options) (int, error) {
-		called = true
-		if !slices.Contains(opts.Envv, enforceReleaseEnv+"=SKIP:"+version.Version()) {
-			t.Errorf("fallback did not receive its own release policy: %v", opts.Envv)
-		}
-		return 123, nil
-	}}
-	if _, err := strict.ForkExec(b, Options{}); err == nil || called {
-		t.Fatal("strict resolver used another runtime's embedded fallback policy")
-	}
-	if pid, err := legacy.ForkExec(b, Options{}); err != nil || !called || pid != 123 {
-		t.Fatalf("legacy fallback: pid=%d err=%v called=%v", pid, err, called)
-	}
 	input := []string{"KEEP=1", enforceReleaseEnv + "=old"}
-	want := []string{"KEEP=1", enforceReleaseEnv + "=" + version.Version()}
-	if got := strict.WithEnforceRelease(input); !slices.Equal(got, want) {
-		t.Errorf("strict release environment = %v, want %v", got, want)
+	wantStrict := []string{"KEEP=1", enforceReleaseEnv + "=" + version.Version()}
+	if got := strict.WithEnforceRelease(input); !slices.Equal(got, wantStrict) {
+		t.Errorf("strict release environment = %v, want %v", got, wantStrict)
+	}
+	wantRelaxed := []string{"KEEP=1", enforceReleaseEnv + "=SKIP:" + version.Version()}
+	if got := relaxed.WithEnforceRelease(input); !slices.Equal(got, wantRelaxed) {
+		t.Errorf("relaxed release environment = %v, want %v", got, wantRelaxed)
 	}
 	if input[1] != enforceReleaseEnv+"=old" {
 		t.Error("release enforcement mutated the caller's environment")

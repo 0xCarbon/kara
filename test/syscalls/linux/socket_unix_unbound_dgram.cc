@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <unistd.h>
 
 #include <cerrno>
 #include <cstring>
@@ -124,6 +125,24 @@ TEST_P(UnboundDgramUnixSocketPairTest, ZeroWriteAllowed) {
   // Receive the packet.
   char received_data[sizeof(sent_data)];
   ASSERT_THAT(read(sockets->first_fd(), received_data, sizeof(received_data)),
+              SyscallSucceedsWithValue(0));
+}
+
+TEST_P(UnboundDgramUnixSocketPairTest, ZeroSendtoAllowed) {
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+  ASSERT_THAT(bind(sockets->first_fd(), sockets->first_addr(),
+                   sockets->first_addr_size()),
+              SyscallSucceeds());
+
+  // Send a zero length packet without connecting.
+  ASSERT_THAT(
+      RetryEINTR(sendto)(sockets->second_fd(), nullptr, 0, 0,
+                         sockets->first_addr(), sockets->first_addr_size()),
+      SyscallSucceedsWithValue(0));
+  // Receive the packet.
+  char received_data[3];
+  ASSERT_THAT(RetryEINTR(recv)(sockets->first_fd(), received_data,
+                               sizeof(received_data), MSG_DONTWAIT),
               SyscallSucceedsWithValue(0));
 }
 

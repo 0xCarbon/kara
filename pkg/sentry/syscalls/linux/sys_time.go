@@ -125,15 +125,13 @@ func getClock(t *kernel.Task, clockID int32) (ktime.Clock, error) {
 		return t.Kernel().RealtimeClock(), nil
 	case linux.CLOCK_MONOTONIC_RAW:
 		return t.Kernel().MonotonicRawClock(), nil
-	case linux.CLOCK_MONOTONIC, linux.CLOCK_MONOTONIC_COARSE,
-		linux.CLOCK_BOOTTIME:
-		// CLOCK_BOOTTIME is internally mapped to CLOCK_MONOTONIC, as:
-		//	- CLOCK_BOOTTIME should behave as CLOCK_MONOTONIC while also
-		//		including suspend time.
-		//	- gVisor has no concept of suspend/resume.
-		//	- CLOCK_MONOTONIC already includes save/restore time, which is
-		//		the closest to suspend time.
+	case linux.CLOCK_MONOTONIC, linux.CLOCK_MONOTONIC_COARSE:
 		return t.Kernel().MonotonicClock(), nil
+	case linux.CLOCK_BOOTTIME:
+		// Unlike CLOCK_MONOTONIC, CLOCK_BOOTTIME counts the time that the
+		// sandbox spends checkpointed, as it counts the time that the
+		// system spends suspended on Linux.
+		return t.Kernel().BoottimeClock(), nil
 	case linux.CLOCK_PROCESS_CPUTIME_ID:
 		return t.ThreadGroup().CPUClock(), nil
 	case linux.CLOCK_THREAD_CPUTIME_ID:
@@ -204,6 +202,20 @@ func ClockNanosleep(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (
 	addr := args[2].Pointer()
 	rem := args[3].Pointer()
 
+	// Reject invalid and non-sleepable fixed clocks before reading the
+	// request. Resolve dynamic clock IDs only after checking the request.
+	if clockID >= 0 {
+		switch clockID {
+		case linux.CLOCK_REALTIME, linux.CLOCK_MONOTONIC, linux.CLOCK_BOOTTIME, linux.CLOCK_PROCESS_CPUTIME_ID:
+		case linux.CLOCK_REALTIME_ALARM, linux.CLOCK_BOOTTIME_ALARM, linux.CLOCK_TAI:
+			// These clocks accept a sleep request, but getClock doesn't implement them.
+		case linux.CLOCK_MONOTONIC_RAW, linux.CLOCK_REALTIME_COARSE, linux.CLOCK_MONOTONIC_COARSE, linux.CLOCK_THREAD_CPUTIME_ID:
+			return 0, nil, linuxerr.EOPNOTSUPP
+		default:
+			return 0, nil, linuxerr.EINVAL
+		}
+	}
+
 	req, err := copyTimespecIn(t, addr)
 	if err != nil {
 		return 0, nil, err
@@ -213,17 +225,6 @@ func ClockNanosleep(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (
 		return 0, nil, linuxerr.EINVAL
 	}
 
-	// Only allow clock constants also allowed by Linux. (CLOCK_TAI is
-	// unimplemented.)
-	if clockID > 0 {
-		if clockID != linux.CLOCK_REALTIME &&
-			clockID != linux.CLOCK_MONOTONIC &&
-			clockID != linux.CLOCK_BOOTTIME &&
-			clockID != linux.CLOCK_PROCESS_CPUTIME_ID {
-			return 0, nil, linuxerr.EINVAL
-		}
-	}
-
 	c, err := getClock(t, clockID)
 	if err != nil {
 		return 0, nil, err
@@ -231,6 +232,15 @@ func ClockNanosleep(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (
 
 	if flags&linux.TIMER_ABSTIME != 0 {
 		return 0, nil, clockNanosleepUntil(t, c, ktime.FromTimespec(req), 0, false)
+	}
+
+	// As on Linux, measure relative CLOCK_REALTIME sleeps with
+	// CLOCK_MONOTONIC, so that discontinuous changes to the realtime clock,
+	// such as its jump forward on restore, do not change their duration.
+	// glibc implements nanosleep(3), and thus sleep(3) and usleep(3), with
+	// relative CLOCK_REALTIME sleeps.
+	if clockID == linux.CLOCK_REALTIME {
+		c = t.Kernel().MonotonicClock()
 	}
 
 	dur := time.Duration(req.ToNsecCapped()) * time.Nanosecond

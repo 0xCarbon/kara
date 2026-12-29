@@ -16,14 +16,21 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/capability.h>
+#include <linux/limits.h>
+#include <sched.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstddef>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -36,8 +43,10 @@
 #include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
 #include "test/util/linux_capability_util.h"
+#include "test/util/mount_util.h"
 #include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
+#include "test/util/save_util.h"
 #include "test/util/temp_path.h"
 #include "test/util/test_util.h"
 
@@ -115,6 +124,25 @@ TEST_F(XattrTest, XattrInvalidPrefix) {
               SyscallFailsWithErrno(EOPNOTSUPP));
   EXPECT_THAT(removexattr(path, name.c_str()),
               SyscallFailsWithErrno(EOPNOTSUPP));
+}
+
+// getxattr of a name outside the security/system/trusted namespaces requires
+// read permission on the file, per Linux's fs/xattr.c:xattr_permission().
+TEST_F(XattrTest, UnknownPrefixRequiresReadPermission) {
+  // A caller-owned mode-0000 file is unreadable even to its owner once the
+  // DAC-bypassing capabilities are dropped, without requiring an ownership
+  // change (which an unprivileged host gofer cannot perform).
+  const char* path = test_file_name_.c_str();
+
+  // Do not allow save/restore cycles after making the test file inaccessible,
+  // as the restore will fail to reopen it.
+  DisableSave ds;
+  ASSERT_THAT(chmod(path, 0000), SyscallSucceeds());
+
+  AutoCapability cap_override(CAP_DAC_OVERRIDE, false);
+  AutoCapability cap_read_search(CAP_DAC_READ_SEARCH, false);
+  EXPECT_THAT(getxattr(path, "ceph.file.layout", nullptr, 0),
+              SyscallFailsWithErrno(EACCES));
 }
 
 TEST_F(XattrTest, SecurityCapacityXattr) {
@@ -289,6 +317,29 @@ TEST_F(XattrTest, XattrOnSymlink) {
   EXPECT_STREQ(list, name);
 
   EXPECT_THAT(removexattr(link.path().c_str(), name), SyscallSucceeds());
+}
+
+// getxattr() through a magic link to an O_PATH file descriptor for a symlink
+// operates on the symlink, not on its target.
+TEST_F(XattrTest, XattrOnSymlinkThroughMagicLink) {
+  TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const char name[] = "user.test";
+  ASSERT_THAT(setxattr(dir.path().c_str(), name, nullptr, 0, /*flags=*/0),
+              SyscallSucceeds());
+  // /dev/shm is a tmpfs.
+  for (const std::string& parent :
+       {GetAbsoluteTestTmpdir(), std::string("/dev/shm")}) {
+    for (const std::string& target : {dir.path(), NewTempAbsPath()}) {
+      TempPath link =
+          ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateSymlinkTo(parent, target));
+      const FileDescriptor fd =
+          ASSERT_NO_ERRNO_AND_VALUE(Open(link.path(), O_PATH | O_NOFOLLOW));
+      const std::string magic = "/proc/self/fd/" + std::to_string(fd.get());
+      EXPECT_THAT(getxattr(magic.c_str(), name, nullptr, 0),
+                  SyscallFailsWithErrno(ENODATA))
+          << link.path() << " -> " << target;
+    }
+  }
 }
 
 TEST_F(XattrTest, XattrOnInvalidFileTypes) {
@@ -798,6 +849,46 @@ TEST_F(XattrTest, TrustedNamespaceWithoutCapSysAdmin) {
   EXPECT_THAT(removexattr(path, name), SyscallFailsWithErrno(EPERM));
 }
 
+TEST_F(XattrTest, TrustedNamespaceListWithoutCapSysAdmin) {
+  // FUSE file descriptors list the server's names unfiltered.
+  SKIP_IF(absl::NullSafeStringView(getenv("GVISOR_FUSE_TEST")) == "TRUE");
+
+  const char* path = test_file_name_.c_str();
+  const char trusted_name[] = "trusted.test";
+  const char user_name[] = "user.test";
+
+  char val = 'a';
+  if (setxattr(path, trusted_name, &val, sizeof(val), /*flags=*/0) < 0) {
+    SKIP_IF(errno == EPERM || errno == EOPNOTSUPP);
+    FAIL() << "unexpected errno from setxattr: " << errno;
+  }
+  ASSERT_THAT(setxattr(path, user_name, &val, sizeof(val), /*flags=*/0),
+              SyscallSucceeds());
+
+  AutoCapability cap(CAP_SYS_ADMIN, false);
+
+  char list[sizeof(trusted_name) + sizeof(user_name)];
+  EXPECT_THAT(listxattr(path, list, sizeof(list)),
+              SyscallSucceedsWithValue(sizeof(user_name)));
+  EXPECT_STREQ(list, user_name);
+  EXPECT_THAT(flistxattr(test_file_fd_.get(), list, sizeof(list)),
+              SyscallSucceedsWithValue(sizeof(user_name)));
+  EXPECT_STREQ(list, user_name);
+
+  ssize_t size = listxattr(path, nullptr, 0);
+  ASSERT_GE(size, static_cast<ssize_t>(sizeof(user_name)));
+  std::vector<char> buf(size);
+  EXPECT_THAT(listxattr(path, buf.data(), buf.size()),
+              SyscallSucceedsWithValue(sizeof(user_name)));
+  EXPECT_STREQ(buf.data(), user_name);
+  size = flistxattr(test_file_fd_.get(), nullptr, 0);
+  ASSERT_GE(size, static_cast<ssize_t>(sizeof(user_name)));
+  buf.resize(size);
+  EXPECT_THAT(flistxattr(test_file_fd_.get(), buf.data(), buf.size()),
+              SyscallSucceedsWithValue(sizeof(user_name)));
+  EXPECT_STREQ(buf.data(), user_name);
+}
+
 int UnshareAndSetxattrInNewUserns(const char* path) {
   if (syscall(SYS_unshare, CLONE_NEWUSER) == -1) {
     return 1;
@@ -844,10 +935,63 @@ TEST_F(XattrTest, TrustedNamespaceWithCapSysAdminInNewUserns) {
       << "status = " << status;
 }
 
+TEST_F(XattrTest, XattrOnReadOnlyMount) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  // gVisor tmpfs and FUSE do not check mount writability on xattr writes.
+  SKIP_IF(IsRunningOnGvisor() &&
+          (ASSERT_NO_ERRNO_AND_VALUE(IsTmpfs(test_file_name_)) ||
+           absl::NullSafeStringView(getenv("GVISOR_FUSE_TEST")) == "TRUE"));
+
+  TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  TempPath file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileIn(dir.path()));
+  TempPath link = ASSERT_NO_ERRNO_AND_VALUE(
+      TempPath::CreateSymlinkTo(dir.path(), test_file_name_));
+
+  const std::string existing_val = "existing";
+  ASSERT_THAT(setxattr(file.path().c_str(), "user.test", existing_val.data(),
+                       existing_val.size(), /*flags=*/0),
+              SyscallSucceeds());
+
+  auto unmount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount(dir.path(), dir.path(), "", MS_BIND, "", MNT_DETACH));
+  ASSERT_THAT(
+      mount(nullptr, dir.path().c_str(), nullptr,
+            MS_BIND | MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC,
+            nullptr),
+      SyscallSucceeds());
+
+  FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(Open(file.path(), O_RDONLY));
+  for (const char* attr : {"user.test", "test"}) {
+    EXPECT_THAT(setxattr(file.path().c_str(), attr, "v", 1, /*flags=*/0),
+                SyscallFailsWithErrno(EROFS));
+    EXPECT_THAT(removexattr(file.path().c_str(), attr),
+                SyscallFailsWithErrno(EROFS));
+    EXPECT_THAT(fsetxattr(fd.get(), attr, "v", 1, /*flags=*/0),
+                SyscallFailsWithErrno(EROFS));
+    EXPECT_THAT(fremovexattr(fd.get(), attr), SyscallFailsWithErrno(EROFS));
+  }
+  char buf[32] = {};
+  EXPECT_THAT(getxattr(file.path().c_str(), "user.test", buf, sizeof(buf)),
+              SyscallSucceedsWithValue(existing_val.size()));
+  EXPECT_EQ(std::string(buf, existing_val.size()), existing_val);
+
+  // Symlink on the RO mount: l*xattr fails with EROFS, while following to the
+  // RW mount succeeds.
+  EXPECT_THAT(lsetxattr(link.path().c_str(), "test", nullptr, 0, /*flags=*/0),
+              SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(lremovexattr(link.path().c_str(), "test"),
+              SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(setxattr(link.path().c_str(), "user.test", "v", 1, /*flags=*/0),
+              SyscallSucceeds());
+  EXPECT_THAT(removexattr(link.path().c_str(), "user.test"), SyscallSucceeds());
+}
+
 }  // namespace
 
 }  // namespace testing
 }  // namespace gvisor
+
+using gvisor::testing::UnshareAndSetxattrInNewUserns;
 
 int main(int argc, char** argv) {
   // TrustedNamespaceWithCapSysAdminInNewUserns will exec with the following
@@ -859,8 +1003,7 @@ int main(int argc, char** argv) {
     if (arg == gvisor::testing::kUnshareAndSetTrustedXattrInNewUserns) {
       // The next argument is the path to set the trusted xattr on.
       if (i + 1 < argc) {
-        return gvisor::testing::UnshareAndSetxattrInNewUserns(
-            argv[i + 1]);
+        return UnshareAndSetxattrInNewUserns(argv[i + 1]);
       }
       return 4;
     }

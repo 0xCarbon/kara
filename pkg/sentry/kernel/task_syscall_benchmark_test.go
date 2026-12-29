@@ -22,7 +22,6 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/seccheck"
-
 	pointspb "gvisor.dev/gvisor/pkg/sentry/seccheck/points/points_go_proto"
 )
 
@@ -81,7 +80,7 @@ func BenchmarkExecuteSyscall(b *testing.B) {
 			},
 		},
 		{
-			// Tests protobuf nesting. Calling task.Credentials().LoadSeccheckData(...)
+			// Tests protobuf nesting. Loading the task's credentials
 			// dynamically builds out nested structs (euid, suid, fsuid, groups, etc.)
 			// and performs heavier allocations.
 			name: "Credentials",

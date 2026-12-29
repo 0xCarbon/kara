@@ -14,6 +14,7 @@ go_library(
         "hackbench.go",
         "hey.go",
         "iperf.go",
+        "iperf3.go",
         "meminfo.go",
         "parser_util.go",
         "redis.go",
@@ -21,6 +22,7 @@ go_library(
         "sysbench.go",
         "tools.go",
     ],
+    importpath = "gvisor.dev/gvisor/test/benchmarks/tools",
     visibility = ["//:sandbox"],
 )
 
@@ -31,9 +33,10 @@ go_test(
         "ab_test.go",
         "fio_test.go",
         "hey_test.go",
+        "iperf3_test.go",
         "iperf_test.go",
         "meminfo_test.go",
         "sysbench_test.go",
     ],
-    library = ":tools",
+    embed = [":tools"],
 )

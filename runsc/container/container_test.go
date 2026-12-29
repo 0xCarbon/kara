@@ -17,12 +17,15 @@ package container
 import (
 	"bufio"
 	"bytes"
+	"debug/elf"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"math/rand"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path"
@@ -32,7 +35,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -44,16 +46,14 @@ import (
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/hostos"
 	"gvisor.dev/gvisor/pkg/log"
-	"gvisor.dev/gvisor/pkg/sentry/control"
+	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/erofs"
-	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
-	"gvisor.dev/gvisor/pkg/sentry/platform"
+	"gvisor.dev/gvisor/pkg/sentry/platform/platformdesc"
 	"gvisor.dev/gvisor/pkg/state/statefile"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/test/testutil"
-	"gvisor.dev/gvisor/pkg/urpc"
-	"gvisor.dev/gvisor/runsc/boot"
+	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/cgroup"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/flag"
@@ -77,7 +77,7 @@ func TestMain(m *testing.M) {
 }
 
 func execute(conf *config.Config, cont *Container, name string, arg ...string) (unix.WaitStatus, error) {
-	args := &control.ExecArgs{
+	args := &controlapi.ExecArgs{
 		Filename: name,
 		Argv:     append([]string{name}, arg...),
 	}
@@ -98,10 +98,10 @@ func executeCombinedOutputWithStatus(conf *config.Config, cont *Container, execF
 	if execFile != nil {
 		name = ""
 	}
-	args := &control.ExecArgs{
+	args := &controlapi.ExecArgs{
 		Filename: name,
 		Argv:     append([]string{name}, arg...),
-		FilePayload: control.NewFilePayload(map[int]*os.File{
+		FilePayload: controlapi.NewFilePayload(map[int]*os.File{
 			0: os.Stdin, 1: w, 2: w,
 		}, execFile),
 	}
@@ -136,7 +136,7 @@ func executeCombinedOutput(conf *config.Config, cont *Container, execFile *os.Fi
 }
 
 // executeSync synchronously executes a new process.
-func (c *Container) executeSync(conf *config.Config, args *control.ExecArgs) (unix.WaitStatus, error) {
+func (c *Container) executeSync(conf *config.Config, args *controlapi.ExecArgs) (unix.WaitStatus, error) {
 	pid, err := c.Execute(conf, args)
 	if err != nil {
 		return 0, fmt.Errorf("error executing: %v", err)
@@ -149,7 +149,7 @@ func (c *Container) executeSync(conf *config.Config, args *control.ExecArgs) (un
 }
 
 // waitForProcessList waits for the given process list to show up in the container.
-func waitForProcessList(cont *Container, want []*control.Process) error {
+func waitForProcessList(cont *Container, want []*controlapi.Process) error {
 	cb := func() error {
 		got, err := cont.Processes()
 		if err != nil {
@@ -166,7 +166,7 @@ func waitForProcessList(cont *Container, want []*control.Process) error {
 }
 
 // waitForProcess waits for the given process to show up in the container.
-func waitForProcess(cont *Container, want *control.Process) error {
+func waitForProcess(cont *Container, want *controlapi.Process) error {
 	cb := func() error {
 		gots, err := cont.Processes()
 		if err != nil {
@@ -205,9 +205,9 @@ func waitForProcessCount(cont *Container, want int) error {
 // processes and returns them. The same PIDs must be observed in two
 // consecutive poll samples: a single sample can count a transient task in
 // place of a process that has not been forked yet.
-func waitForStableProcessList(cont *Container, want int) ([]*control.Process, error) {
-	var prev []kernel.ThreadID
-	var procs []*control.Process
+func waitForStableProcessList(cont *Container, want int) ([]*controlapi.Process, error) {
+	var prev []int32
+	var procs []*controlapi.Process
 	cb := func() error {
 		var err error
 		procs, err = cont.Processes()
@@ -216,7 +216,7 @@ func waitForStableProcessList(cont *Container, want int) ([]*control.Process, er
 			return &backoff.PermanentError{Err: err}
 		}
 		// Processes() returns the list sorted by PID.
-		pids := make([]kernel.ThreadID, 0, len(procs))
+		pids := make([]int32, 0, len(procs))
 		for _, p := range procs {
 			pids = append(pids, p.PID)
 		}
@@ -245,8 +245,66 @@ func blockUntilWaitable(pid int) error {
 	return err
 }
 
+func TestSetOOMScoreAdjExited(t *testing.T) {
+	cmd := exec.Command("/bin/cat")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { stdin.Close() })
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cmd.Process.Kill()
+		cmd.Wait()
+	})
+
+	pid := cmd.Process.Pid
+	if err := setOOMScoreAdj(pid, 1000); err != nil {
+		t.Fatalf("setOOMScoreAdj(%d, 1000) while alive: %v", pid, err)
+	}
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/oom_score_adj", pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(string(data)); got != "1000" {
+		t.Fatalf("live oom_score_adj = %q, want 1000", got)
+	}
+
+	// Keep the child waitable but unreaped so its proc files still exist.
+	if err := stdin.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := blockUntilWaitable(pid); err != nil {
+		t.Fatal(err)
+	}
+	if err := setOOMScoreAdj(pid, 1000); err != nil {
+		t.Fatalf("setOOMScoreAdj(%d, 1000) after exit = %v, want nil", pid, err)
+	}
+}
+
+func TestSetOOMScoreAdjPermissionDenied(t *testing.T) {
+	// Probe without writing: a privileged caller may be able to change PID 1's
+	// score, in which case this permission-denied control does not apply.
+	f, err := os.OpenFile("/proc/1/oom_score_adj", os.O_WRONLY, 0)
+	if err == nil {
+		f.Close()
+		t.Skip("PID 1's oom_score_adj is writable")
+	}
+	if !errors.Is(err, unix.EACCES) {
+		t.Fatalf("opening PID 1's oom_score_adj: %v, want EACCES", err)
+	}
+	if running, err := specutils.IsProcessRunning(1, 0); err != nil || !running {
+		t.Fatalf("IsProcessRunning(1) = (%t, %v), want (true, nil)", running, err)
+	}
+	if err := setOOMScoreAdj(1, 1000); !errors.Is(err, unix.EACCES) {
+		t.Fatalf("setOOMScoreAdj(1, 1000) = %v, want EACCES", err)
+	}
+}
+
 // execPS executes `ps` inside the container and return the processes.
-func execPS(conf *config.Config, c *Container) ([]*control.Process, error) {
+func execPS(conf *config.Config, c *Container) ([]*controlapi.Process, error) {
 	out, err := executeCombinedOutput(conf, c, nil, "/bin/ps", "-e")
 	if err != nil {
 		return nil, err
@@ -255,7 +313,7 @@ func execPS(conf *config.Config, c *Container) ([]*control.Process, error) {
 	if len(lines) < 1 {
 		return nil, fmt.Errorf("missing header: %q", lines)
 	}
-	procs := make([]*control.Process, 0, len(lines)-1)
+	procs := make([]*controlapi.Process, 0, len(lines)-1)
 	for _, line := range lines[1:] {
 		if len(line) == 0 {
 			continue
@@ -270,8 +328,8 @@ func execPS(conf *config.Config, c *Container) ([]*control.Process, error) {
 		}
 		cmd := fields[3]
 		// Fill only the fields we need thus far.
-		procs = append(procs, &control.Process{
-			PID: kernel.ThreadID(pid),
+		procs = append(procs, &controlapi.Process{
+			PID: int32(pid),
 			Cmd: cmd,
 		})
 	}
@@ -281,7 +339,7 @@ func execPS(conf *config.Config, c *Container) ([]*control.Process, error) {
 // procListsEqual is used to check whether 2 Process lists are equal. Fields
 // set to -1 in wants are ignored. Timestamp and threads fields are always
 // ignored.
-func procListsEqual(gots, wants []*control.Process) bool {
+func procListsEqual(gots, wants []*controlapi.Process) bool {
 	if len(gots) != len(wants) {
 		return false
 	}
@@ -293,7 +351,7 @@ func procListsEqual(gots, wants []*control.Process) bool {
 	return true
 }
 
-func procEqual(got, want *control.Process) bool {
+func procEqual(got, want *controlapi.Process) bool {
 	if want.UID != math.MaxUint32 && want.UID != got.UID {
 		return false
 	}
@@ -316,12 +374,12 @@ func procEqual(got, want *control.Process) bool {
 }
 
 type processBuilder struct {
-	process control.Process
+	process controlapi.Process
 }
 
 func newProcessBuilder() *processBuilder {
 	return &processBuilder{
-		process: control.Process{
+		process: controlapi.Process{
 			UID:  math.MaxUint32,
 			PID:  -1,
 			PPID: -1,
@@ -335,17 +393,17 @@ func (p *processBuilder) Cmd(cmd string) *processBuilder {
 	return p
 }
 
-func (p *processBuilder) PID(pid kernel.ThreadID) *processBuilder {
+func (p *processBuilder) PID(pid int32) *processBuilder {
 	p.process.PID = pid
 	return p
 }
 
-func (p *processBuilder) PPID(ppid kernel.ThreadID) *processBuilder {
+func (p *processBuilder) PPID(ppid int32) *processBuilder {
 	p.process.PPID = ppid
 	return p
 }
 
-func (p *processBuilder) PGID(pgid kernel.ThreadID) *processBuilder {
+func (p *processBuilder) PGID(pgid int32) *processBuilder {
 	p.process.PGID = pgid
 	return p
 }
@@ -355,11 +413,11 @@ func (p *processBuilder) UID(uid auth.KUID) *processBuilder {
 	return p
 }
 
-func (p *processBuilder) Process() *control.Process {
+func (p *processBuilder) Process() *controlapi.Process {
 	return &p.process
 }
 
-func procListToString(pl []*control.Process) string {
+func procListToString(pl []*controlapi.Process) string {
 	strs := make([]string, 0, len(pl))
 	for _, p := range pl {
 		strs = append(strs, fmt.Sprintf("%+v", p))
@@ -447,15 +505,6 @@ func readOutputNum(file string, position int) (int, error) {
 	return num, nil
 }
 
-// countLines returns the number of lines in the file at path.
-func countLines(path string) (int, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return 0, err
-	}
-	return strings.Count(string(b), "\n"), nil
-}
-
 // run starts the sandbox and waits for it to exit, checking that the
 // application succeeded.
 func run(spec *specs.Spec, conf *config.Config) error {
@@ -489,7 +538,7 @@ var platforms = flag.String("test_platforms", os.Getenv("TEST_PLATFORMS"), "Plat
 func configs(t *testing.T, noOverlay bool) map[string]*config.Config {
 	var ps []string
 	if *platforms == "" {
-		ps = platform.List()
+		ps = platformdesc.List()
 	} else {
 		ps = strings.Split(*platforms, ",")
 	}
@@ -561,6 +610,68 @@ func TestPostStartHookFailure(t *testing.T) {
 	}
 }
 
+// TestSpecChangeAfterCreate checks that changes to config.json after create
+// don't affect the container.
+func TestSpecChangeAfterCreate(t *testing.T) {
+	spec, conf := sleepSpecConf(t)
+	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("error setting up container: %v", err)
+	}
+	defer cleanup()
+	c, err := New(conf, Args{ID: testutil.RandomContainerID(), Spec: spec, BundleDir: bundleDir})
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	defer c.Destroy()
+
+	if err := os.WriteFile(filepath.Join(bundleDir, "config.json"), nil, 0644); err != nil {
+		t.Fatalf("error truncating config.json: %v", err)
+	}
+	if err := c.Start(conf); err != nil {
+		t.Fatalf("error starting container: %v", err)
+	}
+	if out, err := executeCombinedOutput(conf, c, nil, "/bin/true"); err != nil {
+		t.Errorf("exec failed: %v, output: %s", err, out)
+	}
+}
+
+// TestRootStartFailureStops checks that a root container that the sandbox
+// fails to start is reported as stopped once its sandbox exits.
+func TestRootStartFailureStops(t *testing.T) {
+	spec, conf := sleepSpecConf(t)
+	spec.Process.Args = []string{"/does/not/exist"}
+	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("error setting up container: %v", err)
+	}
+	defer cleanup()
+	c, err := New(conf, Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir,
+	})
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	defer c.Destroy()
+	if err := c.Start(conf); err == nil {
+		t.Fatalf("starting a container with a missing executable succeeded")
+	}
+	if err := testutil.Poll(func() error {
+		loaded, err := Load(conf.RootDir, FullID{ContainerID: c.ID}, LoadOpts{})
+		if err != nil {
+			return &backoff.PermanentError{Err: err}
+		}
+		if loaded.Status != Stopped {
+			return fmt.Errorf("got status %v, expected %v", loaded.Status, Stopped)
+		}
+		return nil
+	}, pollTimeout); err != nil {
+		t.Error(err)
+	}
+}
+
 func TestGetNetworkConfig(t *testing.T) {
 	for name, conf := range configs(t, false /* noOverlay */) {
 		t.Run(name, func(t *testing.T) {
@@ -590,8 +701,15 @@ func TestGetNetworkConfig(t *testing.T) {
 			if err != nil {
 				t.Fatalf("error calling GetNetworkConfig: %v", err)
 			}
-			if len(networkArgs.LoopbackLinks) == 0 {
-				t.Error("network config loopback links is empty, want not empty")
+			if got, want := len(networkArgs.LoopbackLinks), 1; got != want {
+				t.Fatalf("network config loopback links: got %d, want %d", got, want)
+			}
+			want := []netip.Prefix{
+				netip.MustParsePrefix("127.0.0.1/8"),
+				netip.MustParsePrefix("::1/128"),
+			}
+			if got := networkArgs.LoopbackLinks[0].Addresses; !slices.Equal(got, want) {
+				t.Errorf("network config loopback addresses: got %v, want %v", got, want)
 			}
 		})
 	}
@@ -619,7 +737,7 @@ func TestLifecycle(t *testing.T) {
 			defer cleanup()
 
 			// expectedPL lists the expected process state of the container.
-			expectedPL := []*control.Process{
+			expectedPL := []*controlapi.Process{
 				newProcessBuilder().Cmd("sleep").Process(),
 			}
 			// Create the container.
@@ -738,6 +856,133 @@ func TestLifecycle(t *testing.T) {
 				t.Errorf("expected loading destroyed container to fail, but it did not")
 			}
 		})
+	}
+}
+
+func TestGoferWillNeedHostRPC(t *testing.T) {
+	allIDs := []specs.LinuxIDMapping{{ContainerID: 0, HostID: 0, Size: math.MaxUint32}}
+	uidMappings, err := getIdentityMapping("uid_map")
+	if err != nil {
+		t.Fatalf("getIdentityMapping failed: %v", err)
+	}
+	gidMappings, err := getIdentityMapping("gid_map")
+	if err != nil {
+		t.Fatalf("getIdentityMapping failed: %v", err)
+	}
+	// Tests may run in a user namespace that doesn't map every ID, where the
+	// gofer may always need this process.
+	partialUserNS := !slices.Equal(uidMappings, allIDs) || !slices.Equal(gidMappings, allIDs)
+	userns := []specs.LinuxNamespace{{Type: specs.UserNamespace}}
+	shifted := []specs.LinuxIDMapping{{ContainerID: 0, HostID: 100000, Size: 65536}}
+	idMapped := specs.Mount{Destination: "/mnt", Source: "/mnt", Type: "bind", UIDMappings: shifted, GIDMappings: shifted}
+	for _, tc := range []struct {
+		name string
+		spec *specs.Spec
+		want bool
+	}{
+		{name: "no userns", spec: &specs.Spec{Linux: &specs.Linux{}}, want: partialUserNS},
+		{name: "userns mapping all IDs", spec: &specs.Spec{Linux: &specs.Linux{Namespaces: userns, UIDMappings: allIDs, GIDMappings: allIDs}}, want: partialUserNS},
+		{name: "shifted userns", spec: &specs.Spec{Linux: &specs.Linux{Namespaces: userns, UIDMappings: shifted, GIDMappings: shifted}}, want: true},
+		{name: "id-mapped mount", spec: &specs.Spec{Linux: &specs.Linux{}, Mounts: []specs.Mount{idMapped}}, want: true},
+		{name: "host procfs mount", spec: &specs.Spec{Linux: &specs.Linux{}, Mounts: []specs.Mount{{Destination: "/mnt", Source: "/proc/1/ns", Type: "bind"}}}, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := goferWillNeedHostRPC(tc.spec)
+			if err != nil {
+				t.Fatalf("goferWillNeedHostRPC failed: %v", err)
+			}
+			if got != tc.want {
+				t.Errorf("goferWillNeedHostRPC got %t, expected %t", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestSandboxExitBeforeStart checks that if the sandbox exits before the
+// container starts (e.g. because it failed to boot), `start` still reports
+// it as exited, and the container can still be properly destroyed.
+func TestSandboxExitBeforeStart(t *testing.T) {
+	spec, conf := sleepSpecConf(t)
+	rootDir, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("error setting up container: %v", err)
+	}
+	defer cleanup()
+	id := testutil.RandomContainerID()
+	c, err := New(conf, Args{ID: id, Spec: spec, BundleDir: bundleDir})
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	defer c.Destroy()
+	if err := unix.Kill(c.SandboxPid(), unix.SIGKILL); err != nil {
+		t.Fatalf("error killing sandbox: %v", err)
+	}
+
+	// The sandbox process exits asynchronously.
+	var loaded *Container
+	if err := testutil.Poll(func() error {
+		var err error
+		if loaded, err = Load(rootDir, FullID{ContainerID: id}, LoadOpts{}); err != nil {
+			return &backoff.PermanentError{Err: err}
+		}
+		if got, want := loaded.Status, Stopped; got != want {
+			return fmt.Errorf("container status got %v, want %v", got, want)
+		}
+		return nil
+	}, pollTimeout); err != nil {
+		t.Fatalf("container status check failed: %v", err)
+	}
+	const want = "the sandbox exited before the container started"
+	// loaded is Stopped, while c is still Created.
+	for _, cont := range []*Container{loaded, c} {
+		if err := cont.Start(conf); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("starting %v container got error %v, expected it to contain %q", cont.Status, err, want)
+		}
+	}
+	if err := c.Destroy(); err != nil {
+		t.Errorf("error destroying container: %v", err)
+	}
+}
+
+// TestProductName checks that the product name annotation replaces the host's
+// value in /sys/devices/virtual/dmi/id/product_name.
+func TestProductName(t *testing.T) {
+	const want = "gVisor test product"
+	dir, err := os.MkdirTemp(testutil.TmpDir(), "product-name")
+	if err != nil {
+		t.Fatalf("os.MkdirTemp() failed: %v", err)
+	}
+	defer os.RemoveAll(dir)
+	out := filepath.Join(dir, "product_name")
+
+	spec := testutil.NewSpecWithArgs("/bin/sh", "-c", "cat /sys/devices/virtual/dmi/id/product_name > "+out)
+	spec.Annotations = map[string]string{specutils.AnnotationProductName: want}
+	conf := testutil.TestConfig(t)
+	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("error setting up container: %v", err)
+	}
+	defer cleanup()
+
+	args := Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir,
+		Attached:  true,
+	}
+	ws, err := Run(conf, args)
+	if err != nil {
+		t.Fatalf("running container: %v", err)
+	}
+	if !ws.Exited() || ws.ExitStatus() != 0 {
+		t.Fatalf("container failed, waitStatus: %v", ws)
+	}
+	got, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) failed: %v", out, err)
+	}
+	if string(got) != want+"\n" {
+		t.Errorf("product_name = %q, want %q", got, want+"\n")
 	}
 }
 
@@ -925,7 +1170,7 @@ func TestExec(t *testing.T) {
 			}
 
 			// Wait until sleep is running to ensure the symlink was created.
-			expectedPL := []*control.Process{
+			expectedPL := []*controlapi.Process{
 				newProcessBuilder().Cmd("sh").Process(),
 				newProcessBuilder().Cmd("sleep").Process(),
 			}
@@ -935,71 +1180,71 @@ func TestExec(t *testing.T) {
 
 			for _, tc := range []struct {
 				name string
-				args control.ExecArgs
+				args controlapi.ExecArgs
 			}{
 				{
 					name: "complete",
-					args: control.ExecArgs{
+					args: controlapi.ExecArgs{
 						Filename: "/bin/true",
 						Argv:     []string{"/bin/true"},
 					},
 				},
 				{
 					name: "filename",
-					args: control.ExecArgs{
+					args: controlapi.ExecArgs{
 						Filename: "/bin/true",
 					},
 				},
 				{
 					name: "argv",
-					args: control.ExecArgs{
+					args: controlapi.ExecArgs{
 						Argv: []string{"/bin/true"},
 					},
 				},
 				{
 					name: "filename resolution",
-					args: control.ExecArgs{
+					args: controlapi.ExecArgs{
 						Filename: "true",
 						Envv:     []string{"PATH=/bin"},
 					},
 				},
 				{
 					name: "argv resolution",
-					args: control.ExecArgs{
+					args: controlapi.ExecArgs{
 						Argv: []string{"true"},
 						Envv: []string{"PATH=/bin"},
 					},
 				},
 				{
 					name: "argv symlink",
-					args: control.ExecArgs{
+					args: controlapi.ExecArgs{
 						Argv: []string{filepath.Join(dir, "symlink")},
 					},
 				},
 				{
 					name: "working dir",
-					args: control.ExecArgs{
+					args: controlapi.ExecArgs{
 						Argv:             []string{"/bin/sh", "-c", `if [[ "${PWD}" != "/tmp" ]]; then exit 1; fi`},
 						WorkingDirectory: "/tmp",
 					},
 				},
 				{
 					name: "user",
-					args: control.ExecArgs{
+					args: controlapi.ExecArgs{
 						Argv: []string{"/bin/sh", "-c", `if [[ "$(id -u)" != "343" ]]; then exit 1; fi`},
 						KUID: 343,
 					},
 				},
 				{
 					name: "group",
-					args: control.ExecArgs{
+					args: controlapi.ExecArgs{
 						Argv: []string{"/bin/sh", "-c", `if [[ "$(id -g)" != "343" ]]; then exit 1; fi`},
 						KGID: 343,
 					},
 				},
 				{
 					name: "env",
-					args: control.ExecArgs{
+					args: controlapi.ExecArgs{
 						Argv: []string{"/bin/sh", "-c", `if [[ "${FOO}" != "123" ]]; then exit 1; fi`},
 						Envv: []string{"FOO=123"},
 					},
@@ -1025,9 +1270,9 @@ func TestExec(t *testing.T) {
 				}
 				defer unix.Close(fds[0])
 
-				_, err = cont.executeSync(conf, &control.ExecArgs{
+				_, err = cont.executeSync(conf, &controlapi.ExecArgs{
 					Argv: []string{"/nonexist"},
-					FilePayload: control.NewFilePayload(map[int]*os.File{
+					FilePayload: controlapi.NewFilePayload(map[int]*os.File{
 						0: os.NewFile(uintptr(fds[1]), "sock"),
 					}, nil),
 				})
@@ -1069,7 +1314,7 @@ func TestExecProcList(t *testing.T) {
 				t.Fatalf("error starting container: %v", err)
 			}
 
-			execArgs := &control.ExecArgs{
+			execArgs := &controlapi.ExecArgs{
 				Filename:         "/bin/sleep",
 				Argv:             []string{"/bin/sleep", "5"},
 				WorkingDirectory: "/",
@@ -1084,9 +1329,9 @@ func TestExecProcList(t *testing.T) {
 			}
 
 			// expectedPL lists the expected process state of the container.
-			expectedPL := []*control.Process{
+			expectedPL := []*controlapi.Process{
 				newProcessBuilder().PID(1).PPID(0).Cmd("sleep").UID(0).Process(),
-				newProcessBuilder().PID(kernel.ThreadID(pid2)).PPID(0).Cmd("sleep").UID(uid).Process(),
+				newProcessBuilder().PID(int32(pid2)).PPID(0).Cmd("sleep").UID(uid).Process(),
 			}
 			if err := waitForProcessList(cont, expectedPL); err != nil {
 				t.Fatalf("error waiting for processes: %v", err)
@@ -1134,7 +1379,7 @@ func TestKillPid(t *testing.T) {
 			if err != nil {
 				t.Fatalf("timed out waiting for processes to start: %v", err)
 			}
-			t.Logf("current process list:\n%v", control.ProcessListToTable(procs))
+			t.Logf("current process list:\n%v", controlapi.ProcessListToTable(procs))
 
 			// Kill the child process with the largest PID. Processes are
 			// created in a chain, so this is the deepest child.
@@ -1167,7 +1412,7 @@ func TestKillPid(t *testing.T) {
 				return nil
 			}, pollTimeout); err != nil {
 				procs, procsErr := cont.Processes()
-				t.Fatalf("error waiting for process %d to be killed: %v; current processes (err: %v):\n%v", pid, err, procsErr, control.ProcessListToTable(procs))
+				t.Fatalf("error waiting for process %d to be killed: %v; current processes (err: %v):\n%v", pid, err, procsErr, controlapi.ProcessListToTable(procs))
 			}
 		})
 	}
@@ -1259,1488 +1504,461 @@ func TestSignalProcessGroup(t *testing.T) {
 	}
 }
 
-// testCheckpointRestore creates a container that continuously writes successive
-// integers to a file. To test checkpoint and restore functionality, the
-// container is checkpointed and the last number printed to the file is
-// recorded. Then, it is restored in two new containers and the first number
-// printed from these containers is checked. Both should be the next consecutive
-// number after the last number from the checkpointed container.
-func testCheckpointRestore(t *testing.T, conf *config.Config, compression statefile.CompressionLevel, newSpecWithScript func(string) *specs.Spec) {
-	dir, err := os.MkdirTemp(testutil.TmpDir(), "checkpoint-test")
-	if err != nil {
-		t.Fatalf("os.MkdirTemp failed: %v", err)
-	}
-	defer os.RemoveAll(dir)
-	if err := os.Chmod(dir, 0777); err != nil {
-		t.Fatalf("error chmoding file: %q, %v", dir, err)
-	}
-
-	outputPath := filepath.Join(dir, "output")
-	outputFile, err := createWriteableOutputFile(outputPath)
-	if err != nil {
-		t.Fatalf("error creating output file: %v", err)
-	}
-	defer outputFile.Close()
-
-	script := fmt.Sprintf("i=0; while true; do echo $i >> %q; sleep 1; i=$((i+1)); done", outputPath)
-	spec := newSpecWithScript(script)
-	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
-	if err != nil {
-		t.Fatalf("error setting up container: %v", err)
-	}
-	defer cleanup()
-
-	// Create and start the container.
-	args := Args{
-		ID:        testutil.RandomContainerID(),
-		Spec:      spec,
-		BundleDir: bundleDir,
-	}
-	cont, err := New(conf, args)
-	if err != nil {
-		t.Fatalf("error creating container: %v", err)
-	}
-	defer cont.Destroy()
-	if err := cont.Start(conf); err != nil {
-		t.Fatalf("error starting container: %v", err)
-	}
-
-	// Wait until application has ran.
-	if err := waitForFileNotEmpty(outputFile); err != nil {
-		t.Fatalf("Failed to wait for output file: %v", err)
-	}
-
-	// Checkpoint running container; save state into new file.
-	if err := cont.Checkpoint(conf, dir, sandbox.CheckpointOpts{Compression: compression}); err != nil {
-		t.Fatalf("error checkpointing container to empty file: %v", err)
-	}
-
-	lastNum, err := readOutputNum(outputPath, -1)
-	if err != nil {
-		t.Fatalf("error with outputFile: %v", err)
-	}
-
-	// Delete and recreate file before restoring.
-	if err := os.Remove(outputPath); err != nil {
-		t.Fatalf("error removing file")
-	}
-	outputFile2, err := createWriteableOutputFile(outputPath)
-	if err != nil {
-		t.Fatalf("error creating output file: %v", err)
-	}
-	defer outputFile2.Close()
-
-	// Restore into a new container with different ID (e.g. clone). Keep the
-	// initial container running to ensure no conflict with it.
-	args2 := Args{
-		ID:        testutil.RandomContainerID(),
-		Spec:      spec,
-		BundleDir: bundleDir,
-	}
-	cont2, err := New(conf, args2)
-	if err != nil {
-		t.Fatalf("error creating container: %v", err)
-	}
-	defer cont2.Destroy()
-
-	if err := cont2.Restore(conf, dir, false /* direct */, false /* background */, nil /* networkArgs */); err != nil {
-		t.Fatalf("error restoring container: %v", err)
-	}
-
-	if !cont2.Sandbox.Restored {
-		t.Fatalf("sandbox returned wrong value for Sandbox.Restored, got: false, want: true")
-	}
-
-	if cont2.Sandbox.Checkpointed {
-		t.Fatalf("sandbox returned wrong value for Sandbox.Checkpointed, got: true, want: false")
-	}
-
-	// Wait until application has ran.
-	if err := waitForFileNotEmpty(outputFile2); err != nil {
-		t.Fatalf("Failed to wait for output file: %v", err)
-	}
-
-	firstNum, err := readOutputNum(outputPath, 0)
-	if err != nil {
-		t.Fatalf("error with outputFile: %v", err)
-	}
-
-	// Check that lastNum is one less than firstNum and that the container
-	// picks up from where it left off.
-	if lastNum+1 != firstNum {
-		t.Errorf("error numbers not in order, previous: %d, next: %d", lastNum, firstNum)
-	}
-	cont2.Destroy()
-	cont2 = nil
-
-	// Restore into a container using the same ID (e.g. save/resume). It requires
-	// the original container to cease to exist because they share the same identity.
-	cont.Destroy()
-	cont = nil
-
-	// Delete and recreate file before restoring.
-	if err := os.Remove(outputPath); err != nil {
-		t.Fatalf("error removing file")
-	}
-	outputFile3, err := createWriteableOutputFile(outputPath)
-	if err != nil {
-		t.Fatalf("error creating output file: %v", err)
-	}
-	defer outputFile3.Close()
-
-	cont3, err := New(conf, args)
-	if err != nil {
-		t.Fatalf("error creating container: %v", err)
-	}
-	defer cont3.Destroy()
-
-	if err := cont3.Restore(conf, dir, false /* direct */, false /* background */, nil /* networkArgs */); err != nil {
-		t.Fatalf("error restoring container: %v", err)
-	}
-
-	// Wait until application has ran.
-	if err := waitForFileNotEmpty(outputFile3); err != nil {
-		t.Fatalf("Failed to wait for output file: %v", err)
-	}
-
-	firstNum2, err := readOutputNum(outputPath, 0)
-	if err != nil {
-		t.Fatalf("error with outputFile: %v", err)
-	}
-
-	// Check that lastNum is one less than firstNum and that the container
-	// picks up from where it left off.
-	if lastNum+1 != firstNum2 {
-		t.Errorf("error numbers not in order, previous: %d, next: %d", lastNum, firstNum2)
-	}
-	cont3.Destroy()
+// killedBySIGKILL reports whether ws says the container's init process was
+// killed by SIGKILL. Killing init can tear the sandbox down before it can
+// respond to the Sandbox.Wait RPC, in which case we fall back to the sandbox
+// process's own exit status, which reports the signal as `128+SIGKILL`.
+func killedBySIGKILL(ws unix.WaitStatus) bool {
+	return killedBySignal(ws, unix.SIGKILL)
 }
 
-// TestCheckpointRestore does the checkpoint/restore test on each platform.
-func TestCheckpointRestore(t *testing.T) {
-	// Skip overlay because test requires writing to host file.
+func killedBySignal(ws unix.WaitStatus, sig unix.Signal) bool {
+	if ws.Signaled() {
+		return ws.Signal() == sig
+	}
+	return ws.ExitStatus() == 128+int(sig)
+}
+
+// TestSignalUnkillablePolicy verifies Linux SIGNAL_UNKILLABLE semantics for PID 1:
+//   - Peer processes in the same PID namespace sending unhandled default-fatal signals
+//     (like SIGKILL) to PID 1 have their signals discarded.
+//   - Peer processes sending handled signals to PID 1 have their signals delivered.
+//   - External/host signals sent to PID 1 (via cont.SignalProcess) are forced and
+//     take effect normally.
+//   - Under SignalUnkillableNone, peer signals kill PID 1 normally.
+func TestSignalUnkillablePolicy(t *testing.T) {
 	for name, conf := range configs(t, true /* noOverlay */) {
 		t.Run(name, func(t *testing.T) {
-			compressionLevels := []statefile.CompressionLevel{
-				statefile.CompressionLevelNone,
-				statefile.CompressionLevelFlateBestSpeed,
-			}
-			for _, compression := range compressionLevels {
-				t.Run(string(compression), func(t *testing.T) {
-					testCheckpointRestore(t, conf, compression, func(script string) *specs.Spec {
-						return testutil.NewSpecWithArgs("bash", "-c", script)
-					})
+			t.Run("LinuxPolicyPeerSIGKILLDiscarded", func(t *testing.T) {
+				testConf := *conf
+				testConf.SignalUnkillablePolicy = config.SignalUnkillableLinux
+
+				spec, _ := sleepSpecConf(t)
+				_, bundleDir, cleanup, err := testutil.SetupContainer(spec, &testConf)
+				if err != nil {
+					t.Fatalf("error setting up container: %v", err)
+				}
+				defer cleanup()
+
+				cont, err := New(&testConf, Args{
+					ID:        testutil.RandomContainerID(),
+					Spec:      spec,
+					BundleDir: bundleDir,
 				})
-			}
+				if err != nil {
+					t.Fatalf("error creating container: %v", err)
+				}
+				defer cont.Destroy()
+				if err := cont.Start(&testConf); err != nil {
+					t.Fatalf("error starting container: %v", err)
+				}
+
+				if err := waitForProcessCount(cont, 1); err != nil {
+					t.Fatalf("timed out waiting for init process: %v", err)
+				}
+
+				// Exec a peer process in the container that sends SIGKILL to PID 1.
+				ws, err := execute(&testConf, cont, "/bin/sh", "-c", "kill -9 1")
+				if err != nil {
+					t.Fatalf("execute kill -9 1 failed: %v", err)
+				}
+				if ws.ExitStatus() != 0 {
+					t.Fatalf("kill command exited with status %d, want 0", ws.ExitStatus())
+				}
+
+				// Verify PID 1 survived the peer SIGKILL.
+				time.Sleep(100 * time.Millisecond)
+				procs, err := cont.Processes()
+				if err != nil || len(procs) != 1 || procs[0].PID != 1 {
+					t.Fatalf("expected PID 1 to survive peer SIGKILL, got err=%v, procs=%s", err, procListToString(procs))
+				}
+
+				// Now send host SIGKILL to PID 1; external signals bypass SIGNAL_UNKILLABLE.
+				if err := cont.SignalProcess(unix.SIGKILL, 1); err != nil {
+					t.Fatalf("failed to send host SIGKILL: %v", err)
+				}
+				waitStatus, err := cont.Wait()
+				if err != nil {
+					t.Fatalf("failed waiting for container after host SIGKILL: %v", err)
+				}
+				if !killedBySIGKILL(waitStatus) {
+					t.Fatalf("expected container killed by SIGKILL, got %v (status=%d)", waitStatus, waitStatus.ExitStatus())
+				}
+			})
+
+			t.Run("LinuxPolicyPeerHandledSignalDelivered", func(t *testing.T) {
+				testConf := *conf
+				testConf.SignalUnkillablePolicy = config.SignalUnkillableLinux
+
+				readyFile := filepath.Join(testutil.TmpDir(), fmt.Sprintf("ready-%s", testutil.RandomContainerID()))
+				defer os.Remove(readyFile)
+
+				spec := testutil.NewSpecWithArgs(
+					"/bin/sh", "-c",
+					"trap 'exit 0' USR1; touch \"$1\"; while true; do sleep 0.05; done",
+					"sh", readyFile,
+				)
+				_, bundleDir, cleanup, err := testutil.SetupContainer(spec, &testConf)
+				if err != nil {
+					t.Fatalf("error setting up container: %v", err)
+				}
+				defer cleanup()
+
+				cont, err := New(&testConf, Args{
+					ID:        testutil.RandomContainerID(),
+					Spec:      spec,
+					BundleDir: bundleDir,
+				})
+				if err != nil {
+					t.Fatalf("error creating container: %v", err)
+				}
+				defer cont.Destroy()
+				if err := cont.Start(&testConf); err != nil {
+					t.Fatalf("error starting container: %v", err)
+				}
+
+				// Wait for container to install its trap handler and create the ready file.
+				if err := testutil.Poll(func() error {
+					_, err := os.Stat(readyFile)
+					return err
+				}, pollTimeout); err != nil {
+					t.Fatalf("timed out waiting for container to install signal handler: %v", err)
+				}
+
+				// Exec peer process to send SIGUSR1 to PID 1.
+				if _, err := execute(&testConf, cont, "/bin/sh", "-c", "kill -USR1 1"); err != nil {
+					t.Fatalf("execute kill -USR1 1 failed: %v", err)
+				}
+
+				// Wait for PID 1 to handle the signal and exit with status 0.
+				waitStatus, err := cont.Wait()
+				if err != nil {
+					t.Fatalf("cont.Wait: %v", err)
+				}
+				if waitStatus.ExitStatus() != 0 {
+					t.Fatalf("expected exit status 0 after handled signal, got %v", waitStatus)
+				}
+			})
+
+			t.Run("NonePolicyPeerKillsInit", func(t *testing.T) {
+				testConf := *conf
+				testConf.SignalUnkillablePolicy = config.SignalUnkillableNone
+
+				spec, _ := sleepSpecConf(t)
+				_, bundleDir, cleanup, err := testutil.SetupContainer(spec, &testConf)
+				if err != nil {
+					t.Fatalf("error setting up container: %v", err)
+				}
+				defer cleanup()
+
+				cont, err := New(&testConf, Args{
+					ID:        testutil.RandomContainerID(),
+					Spec:      spec,
+					BundleDir: bundleDir,
+				})
+				if err != nil {
+					t.Fatalf("error creating container: %v", err)
+				}
+				defer cont.Destroy()
+				if err := cont.Start(&testConf); err != nil {
+					t.Fatalf("error starting container: %v", err)
+				}
+
+				if err := waitForProcessCount(cont, 1); err != nil {
+					t.Fatalf("timed out waiting for init process: %v", err)
+				}
+
+				// Peer sends SIGKILL; under None policy this kills PID 1 immediately.
+				_, _ = execute(&testConf, cont, "/bin/sh", "-c", "kill -9 1")
+				ws, err := cont.Wait()
+				if err != nil {
+					t.Fatalf("cont.Wait: %v", err)
+				}
+				if !killedBySIGKILL(ws) {
+					t.Fatalf("expected container killed by SIGKILL under policy=none, got %v (status=%d)", ws, ws.ExitStatus())
+				}
+			})
 		})
 	}
 }
 
-// TestCheckpointRestoreSignalHandlerRead mirrors the user scenario reported
-// in gvisor#14139: after checkpoint/restore, a signal is delivered to the
-// restored container and its handler performs a read on a file descriptor
-// that was opened before the checkpoint.
-//
-// The original report used busybox 1.38.0, whose `read` builtin spins
-// forever inside any trap handler, even on plain Linux without gVisor:
-// onsig() sets bb_got_signal, dotrap() clears only pending_sig, and
-// shell_builtin_read() then keeps returning EINTR without ever polling,
-// which readcmd() retries in a tight userspace loop (busybox regression
-// between 1.37.0 and 1.38.0; fix: clear bb_got_signal in dotrap). This test
-// therefore uses bash, which handles read-in-trap correctly, and verifies
-// the gVisor properties the report is actually about: signal delivery to a
-// restored task, the handler's redirections, and the read on the pre-opened
-// gofer-backed fd all complete, and the main loop keeps running. (The read
-// has data pre-seeded, so this verifies post-restore fd state and delivery,
-// not blocking semantics.)
-// procDead reports whether the given pid is gone or a zombie.
-func procDead(pid int) bool {
-	if err := syscall.Kill(pid, 0); err != nil {
-		return true
-	}
-	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
-	if err != nil {
-		return true
-	}
-	// The state is the field after the parenthesized comm; find the last ')'.
-	if i := bytes.LastIndexByte(data, ')'); i >= 0 && i+2 < len(data) {
-		return data[i+2] == 'Z'
-	}
-	return false
-}
-
-// TestCheckpointCleansImageWhenSandboxDies reproduces the failure mode behind
-// the checkpoint-image-truncation ticket (wave-04): when the sandbox dies
-// before the checkpoint RPC completes (observed in the wild as "urpc method
-// ... failed: EOF" from a sandbox that exited mid-save, e.g. after a sentry
-// panic), the image directory used to be left with the O_EXCL-created stub
-// files. A subsequent restore then consumed a truncated state file and failed
-// with "failed to load kernel: header error: EOF" instead of a clear
-// missing-image error. The contract now is: a failed checkpoint leaves NO
-// image behind. This test kills the sandbox out from under the checkpoint and
-// asserts the cleanup; it fails on trees without it.
-func TestCheckpointCleansImageWhenSandboxDies(t *testing.T) {
-	if !testutil.IsCheckpointSupported() {
-		t.Skip("Checkpoint not supported")
-	}
+// TestSignalUnkillablePolicyForcedSignals verifies forced signal delivery to PID 1
+// from the host under SignalUnkillableLinux:
+//   - Host SIGKILL is forced and terminates PID 1.
+//   - Host unhandled SIGTERM is forced but discarded for PID 1 with default handler.
+//   - Host handled signals (e.g. SIGUSR1 with installed handler) are forced and delivered.
+func TestSignalUnkillablePolicyForcedSignals(t *testing.T) {
 	for name, conf := range configs(t, true /* noOverlay */) {
 		t.Run(name, func(t *testing.T) {
-			dir, err := os.MkdirTemp(testutil.TmpDir(), "checkpoint-dead")
-			if err != nil {
-				t.Fatalf("os.MkdirTemp failed: %v", err)
-			}
-			defer os.RemoveAll(dir)
+			t.Run("HostForcedSIGKILLTerminatesInit", func(t *testing.T) {
+				testConf := *conf
+				testConf.SignalUnkillablePolicy = config.SignalUnkillableLinux
 
-			outputPath := filepath.Join(dir, "output")
-			outputFile, err := createWriteableOutputFile(outputPath)
-			if err != nil {
-				t.Fatalf("error creating output file: %v", err)
-			}
-			defer outputFile.Close()
-			// Keep the image dir separate from the output file's dir so the
-			// assertions below only see checkpoint artifacts.
-			imageDir := filepath.Join(dir, "image")
-			if err := os.MkdirAll(imageDir, 0755); err != nil {
-				t.Fatalf("os.MkdirAll failed: %v", err)
-			}
-
-			script := fmt.Sprintf("i=0; while true; do echo $i >> %q; sleep 1; i=$((i+1)); done", outputPath)
-			spec := testutil.NewSpecWithArgs("bash", "-c", script)
-			_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
-			if err != nil {
-				t.Fatalf("error setting up container: %v", err)
-			}
-			defer cleanup()
-
-			args := Args{
-				ID:        testutil.RandomContainerID(),
-				Spec:      spec,
-				BundleDir: bundleDir,
-			}
-			cont, err := New(conf, args)
-			if err != nil {
-				t.Fatalf("error creating container: %v", err)
-			}
-			defer cont.Destroy()
-			if err := cont.Start(conf); err != nil {
-				t.Fatalf("error starting container: %v", err)
-			}
-			if err := waitForFileNotEmpty(outputFile); err != nil {
-				t.Fatalf("Failed to wait for output file: %v", err)
-			}
-
-			// Kill the sandbox process the way an unexpected sentry death
-			// would: the checkpoint RPC below must fail, and the failure must
-			// not leave the image files it created behind.
-			sandboxPid := cont.SandboxPid()
-			if err := syscall.Kill(sandboxPid, syscall.SIGKILL); err != nil {
-				t.Fatalf("syscall.Kill(%d, SIGKILL) failed: %v", sandboxPid, err)
-			}
-			// Wait for the process to die so the RPC below fails on a closed
-			// control socket rather than racing the signal. A killed sentry
-			// may linger as a zombie (its parent has not reaped it), which
-			// still counts as dead: its descriptors are gone.
-			deadline := time.Now().Add(30 * time.Second)
-			for {
-				if procDead(sandboxPid) {
-					break
+				spec, _ := sleepSpecConf(t)
+				_, bundleDir, cleanup, err := testutil.SetupContainer(spec, &testConf)
+				if err != nil {
+					t.Fatalf("error setting up container: %v", err)
 				}
-				if time.Now().After(deadline) {
-					t.Fatalf("sandbox process %d did not die after SIGKILL", sandboxPid)
-				}
-				time.Sleep(10 * time.Millisecond)
-			}
+				defer cleanup()
 
-			err = cont.Checkpoint(conf, imageDir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelNone})
+				cont, err := New(&testConf, Args{
+					ID:        testutil.RandomContainerID(),
+					Spec:      spec,
+					BundleDir: bundleDir,
+				})
+				if err != nil {
+					t.Fatalf("error creating container: %v", err)
+				}
+				defer cont.Destroy()
+				if err := cont.Start(&testConf); err != nil {
+					t.Fatalf("error starting container: %v", err)
+				}
+
+				if err := waitForProcessCount(cont, 1); err != nil {
+					t.Fatalf("timed out waiting for init process: %v", err)
+				}
+
+				// Host sends forced SIGKILL to PID 1.
+				if err := cont.SignalProcess(unix.SIGKILL, 1); err != nil {
+					t.Fatalf("failed to send host SIGKILL: %v", err)
+				}
+				waitStatus, err := cont.Wait()
+				if err != nil {
+					t.Fatalf("failed waiting for container: %v", err)
+				}
+				if !killedBySIGKILL(waitStatus) {
+					t.Fatalf("expected container killed by SIGKILL, got %v (status=%d)", waitStatus, waitStatus.ExitStatus())
+				}
+			})
+
+			t.Run("HostForcedUnhandledSIGTERMDiscarded", func(t *testing.T) {
+				testConf := *conf
+				testConf.SignalUnkillablePolicy = config.SignalUnkillableLinux
+
+				spec, _ := sleepSpecConf(t)
+				_, bundleDir, cleanup, err := testutil.SetupContainer(spec, &testConf)
+				if err != nil {
+					t.Fatalf("error setting up container: %v", err)
+				}
+				defer cleanup()
+
+				cont, err := New(&testConf, Args{
+					ID:        testutil.RandomContainerID(),
+					Spec:      spec,
+					BundleDir: bundleDir,
+				})
+				if err != nil {
+					t.Fatalf("error creating container: %v", err)
+				}
+				defer cont.Destroy()
+				if err := cont.Start(&testConf); err != nil {
+					t.Fatalf("error starting container: %v", err)
+				}
+
+				if err := waitForProcessCount(cont, 1); err != nil {
+					t.Fatalf("timed out waiting for init process: %v", err)
+				}
+
+				// Host sends forced SIGTERM to PID 1. Since PID 1 has default action,
+				// the signal must be discarded per Linux SIGNAL_UNKILLABLE semantics.
+				if err := cont.SignalProcess(unix.SIGTERM, 1); err != nil {
+					t.Fatalf("failed to send host SIGTERM: %v", err)
+				}
+
+				// Verify PID 1 survived.
+				time.Sleep(100 * time.Millisecond)
+				procs, err := cont.Processes()
+				if err != nil || len(procs) != 1 || procs[0].PID != 1 {
+					t.Fatalf("expected PID 1 to survive unhandled host SIGTERM, got err=%v, procs=%s", err, procListToString(procs))
+				}
+
+				// Now terminate container with host SIGKILL.
+				if err := cont.SignalProcess(unix.SIGKILL, 1); err != nil {
+					t.Fatalf("failed to send host SIGKILL: %v", err)
+				}
+				waitStatus, err := cont.Wait()
+				if err != nil {
+					t.Fatalf("failed waiting for container: %v", err)
+				}
+				if !killedBySIGKILL(waitStatus) {
+					t.Fatalf("expected container killed by SIGKILL, got %v (status=%d)", waitStatus, waitStatus.ExitStatus())
+				}
+			})
+
+			t.Run("HostForcedHandledSignalDelivered", func(t *testing.T) {
+				testConf := *conf
+				testConf.SignalUnkillablePolicy = config.SignalUnkillableLinux
+
+				readyFile := filepath.Join(testutil.TmpDir(), fmt.Sprintf("ready-host-%s", testutil.RandomContainerID()))
+				defer os.Remove(readyFile)
+
+				spec := testutil.NewSpecWithArgs(
+					"/bin/sh", "-c",
+					"trap 'exit 42' USR1; touch \"$1\"; while true; do sleep 0.05; done",
+					"sh", readyFile,
+				)
+				_, bundleDir, cleanup, err := testutil.SetupContainer(spec, &testConf)
+				if err != nil {
+					t.Fatalf("error setting up container: %v", err)
+				}
+				defer cleanup()
+
+				cont, err := New(&testConf, Args{
+					ID:        testutil.RandomContainerID(),
+					Spec:      spec,
+					BundleDir: bundleDir,
+				})
+				if err != nil {
+					t.Fatalf("error creating container: %v", err)
+				}
+				defer cont.Destroy()
+				if err := cont.Start(&testConf); err != nil {
+					t.Fatalf("error starting container: %v", err)
+				}
+
+				if err := testutil.Poll(func() error {
+					_, err := os.Stat(readyFile)
+					return err
+				}, pollTimeout); err != nil {
+					t.Fatalf("timed out waiting for signal handler to be installed: %v", err)
+				}
+
+				// Host sends forced SIGUSR1 to PID 1.
+				if err := cont.SignalProcess(unix.SIGUSR1, 1); err != nil {
+					t.Fatalf("failed to send host SIGUSR1: %v", err)
+				}
+
+				waitStatus, err := cont.Wait()
+				if err != nil {
+					t.Fatalf("cont.Wait: %v", err)
+				}
+				if waitStatus.ExitStatus() != 42 {
+					t.Fatalf("expected exit status 42 after handled host signal, got %v", waitStatus)
+				}
+			})
+		})
+	}
+}
+
+// TestNoRootContainerRejectsRootArgs checks that Args describing a root
+// container process or its rootfs are refused rather than dropped.
+func TestNoRootContainerRejectsRootArgs(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		args    Args
+		wantErr string
+	}{
+		{
+			name:    "console socket",
+			args:    Args{ConsoleSocket: "/tmp/console.sock"},
+			wantErr: "ConsoleSocket cannot be set with NoRootContainer",
+		},
+		{
+			name:    "pass files",
+			args:    Args{PassFiles: map[int]*os.File{3: os.Stdin}},
+			wantErr: "PassFiles and ExecFile cannot be set with NoRootContainer",
+		},
+		{
+			name:    "exec file",
+			args:    Args{ExecFile: os.Stdin},
+			wantErr: "PassFiles and ExecFile cannot be set with NoRootContainer",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf := testutil.TestConfig(t)
+			rootDir, cleanupRoot, err := testutil.SetupRootDir()
+			if err != nil {
+				t.Fatalf("error creating root dir: %v", err)
+			}
+			defer cleanupRoot()
+			conf.RootDir = rootDir
+
+			// A sandbox spec has no process and no rootfs.
+			spec := &specs.Spec{
+				Version: specs.Version,
+				Annotations: map[string]string{
+					specutils.ContainerdContainerTypeAnnotation: specutils.ContainerdContainerTypeSandbox,
+				},
+			}
+			bundleDir, cleanupBundle, err := testutil.SetupBundleDir(spec)
+			if err != nil {
+				t.Fatalf("error setting up bundle: %v", err)
+			}
+			defer cleanupBundle()
+
+			args := tc.args
+			args.ID = testutil.RandomContainerID()
+			args.Spec = spec
+			args.BundleDir = bundleDir
+			args.NoRootContainer = true
+
+			c, err := New(conf, args)
 			if err == nil {
-				t.Fatalf("checkpoint unexpectedly succeeded on a dead sandbox")
+				c.Destroy()
+				t.Fatalf("New() succeeded, want error containing %q", tc.wantErr)
 			}
-			for _, name := range []string{"checkpoint.img", "pages_meta.img", "pages.img"} {
-				if _, statErr := os.Stat(filepath.Join(imageDir, name)); !os.IsNotExist(statErr) {
-					t.Errorf("image file %q left behind by failed checkpoint (checkpoint error: %v)", name, err)
-				}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("New() error = %v, want it to contain %q", err, tc.wantErr)
 			}
 		})
 	}
 }
 
-// TestCheckpointRestoreBackToBack is the contract test for the
-// checkpoint-image-truncation ticket: checkpoint, delete, restore cycles run
-// back-to-back must always yield a restorable image. The historical bug left
-// truncated images behind roughly one run in three under load; with the
-// failure-cleanup fix a failed checkpoint now removes its image, so a restore
-// can never observe a truncated state file.
-// TestCheckpointRestorePassFDDonation verifies the restored stdio / pass-FD
-// re-donation contract (wave-04): host resources that back guest descriptors
-// are keyed at save time by (container name, descriptor number) and are
-// re-bound at restore to NEWLY donated host files. oca's suspend tier depends
-// on this to swap a saved init's stdio for a fresh full-duplex endpoint.
-//
-// The container's guest fd 3 is a host pipe read-end via Args.PassFiles. The
-// container is checkpointed while blocked reading fd 3; the restore donates a
-// completely different pipe under the same guest descriptor and container
-// name, and the restored task must consume data written to the NEW pipe.
-func TestCheckpointRestorePassFDDonation(t *testing.T) {
-	if !testutil.IsCheckpointSupported() {
-		t.Skip("Checkpoint not supported")
+// TestSignalUnkillablePolicyFaultKillsInit verifies that a fault in PID 1
+// terminates it under SignalUnkillableLinux. The sentry forces the SIGSEGV,
+// which ends the protection of the init process, analogous to Linux's
+// kernel/signal.c:force_sig_info_to_task().
+func TestSignalUnkillablePolicyFaultKillsInit(t *testing.T) {
+	app, err := testutil.FindFile("test/cmd/test_app/test_app")
+	if err != nil {
+		t.Fatal("error finding test_app:", err)
 	}
 	for name, conf := range configs(t, true /* noOverlay */) {
 		t.Run(name, func(t *testing.T) {
-			dir, err := os.MkdirTemp(testutil.TmpDir(), "passfd-donate")
-			if err != nil {
-				t.Fatalf("os.MkdirTemp failed: %v", err)
-			}
-			defer os.RemoveAll(dir)
+			testConf := *conf
+			testConf.SignalUnkillablePolicy = config.SignalUnkillableLinux
 
-			outputPath := filepath.Join(dir, "output")
-			outputFile, err := createWriteableOutputFile(outputPath)
-			if err != nil {
-				t.Fatalf("error creating output file: %v", err)
-			}
-			defer outputFile.Close()
-
-			// The container name annotation is the re-donation key's name
-			// component: both the checkpointed and the restored container must
-			// carry the same one.
-			const containerName = "w04-passfd-donation"
-			spec := testutil.NewSpecWithArgs("bash", "-c", fmt.Sprintf("cat <&3 > %q", outputPath))
-			spec.Annotations = map[string]string{
-				"io.kubernetes.cri.container-name": containerName,
-			}
-			_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+			spec := testutil.NewSpecWithArgs(app, "segfault")
+			_, bundleDir, cleanup, err := testutil.SetupContainer(spec, &testConf)
 			if err != nil {
 				t.Fatalf("error setting up container: %v", err)
 			}
 			defer cleanup()
 
-			// Guest fd 3 reads the FIRST pipe; keep it open and empty so the
-			// task blocks in read and survives until the checkpoint.
-			pipeARead, pipeAWrite, err := os.Pipe()
-			if err != nil {
-				t.Fatalf("os.Pipe: %v", err)
-			}
-			defer pipeAWrite.Close()
-
-			args := Args{
+			cont, err := New(&testConf, Args{
 				ID:        testutil.RandomContainerID(),
 				Spec:      spec,
 				BundleDir: bundleDir,
-				PassFiles: map[int]*os.File{3: pipeARead},
-			}
-			cont, err := New(conf, args)
-			if err != nil {
-				t.Fatalf("error creating container: %v", err)
-			}
-			if err := cont.Start(conf); err != nil {
-				t.Fatalf("error starting container: %v", err)
-			}
-			// Give the task time to reach the blocking read on fd 3 before
-			// the checkpoint freezes it.
-			time.Sleep(2 * time.Second)
-
-			if err := cont.Checkpoint(conf, dir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelNone}); err != nil {
-				t.Fatalf("error checkpointing container: %v", err)
-			}
-			if err := cont.Destroy(); err != nil {
-				t.Fatalf("error destroying container: %v", err)
-			}
-			// Closing the original pipe's write end must not matter anymore;
-			// the restored task must not read from it either way.
-			pipeAWrite.Close()
-
-			// Restore under a fresh container ID but the same container-name
-			// annotation, donating a DIFFERENT pipe as guest fd 3.
-			pipeBRead, pipeBWrite, err := os.Pipe()
-			if err != nil {
-				t.Fatalf("os.Pipe: %v", err)
-			}
-			defer pipeBRead.Close()
-
-			args2 := Args{
-				ID:        testutil.RandomContainerID(),
-				Spec:      spec,
-				BundleDir: bundleDir,
-				PassFiles: map[int]*os.File{3: pipeBRead},
-			}
-			cont2, err := New(conf, args2)
-			if err != nil {
-				t.Fatalf("error creating restored container: %v", err)
-			}
-			defer cont2.Destroy()
-			if err := cont2.Restore(conf, dir, false /* direct */, false /* background */, nil /* networkArgs */); err != nil {
-				t.Fatalf("error restoring container: %v", err)
-			}
-
-			const donated = "donated-after-restore\n"
-			if _, err := pipeBWrite.Write([]byte(donated)); err != nil {
-				t.Fatalf("writing to donated pipe: %v", err)
-			}
-			pipeBWrite.Close()
-
-			if err := waitForFileNotEmpty(outputFile); err != nil {
-				t.Fatalf("restored task never wrote output: %v", err)
-			}
-			got, err := os.ReadFile(outputPath)
-			if err != nil {
-				t.Fatalf("os.ReadFile: %v", err)
-			}
-			if string(got) != donated {
-				t.Errorf("restored task output = %q, want %q (fd 3 must read the pipe donated at restore)", string(got), donated)
-			}
-		})
-	}
-}
-
-func TestCheckpointRestoreBackToBack(t *testing.T) {
-	if !testutil.IsCheckpointSupported() {
-		t.Skip("Checkpoint not supported")
-	}
-	for name, conf := range configs(t, true /* noOverlay */) {
-		t.Run(name, func(t *testing.T) {
-			dir, err := os.MkdirTemp(testutil.TmpDir(), "checkpoint-b2b")
-			if err != nil {
-				t.Fatalf("os.MkdirTemp failed: %v", err)
-			}
-			defer os.RemoveAll(dir)
-
-			outputPath := filepath.Join(dir, "output")
-			specScript := fmt.Sprintf("i=0; while true; do echo $i >> %q; sleep 1; i=$((i+1)); done", outputPath)
-			spec := testutil.NewSpecWithArgs("bash", "-c", specScript)
-			_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
-			if err != nil {
-				t.Fatalf("error setting up container: %v", err)
-			}
-			defer cleanup()
-
-			const cycles = 3
-			var prevDir string
-			for cycle := 0; cycle < cycles; cycle++ {
-				cycleDir := filepath.Join(dir, fmt.Sprintf("cycle-%d", cycle))
-				if err := os.MkdirAll(cycleDir, 0755); err != nil {
-					t.Fatalf("os.MkdirAll failed: %v", err)
-				}
-				if err := os.Remove(outputPath); err != nil && !os.IsNotExist(err) {
-					t.Fatalf("cycle %d: error removing output file: %v", cycle, err)
-				}
-				outputFile, err := createWriteableOutputFile(outputPath)
-				if err != nil {
-					t.Fatalf("error creating output file: %v", err)
-				}
-
-				id := testutil.RandomContainerID()
-				args := Args{ID: id, Spec: spec, BundleDir: bundleDir}
-				cont, err := New(conf, args)
-				if err != nil {
-					t.Fatalf("cycle %d: error creating container: %v", cycle, err)
-				}
-				if cycle == 0 {
-					if err := cont.Start(conf); err != nil {
-						t.Fatalf("cycle %d: error starting container: %v", cycle, err)
-					}
-					if err := waitForFileNotEmpty(outputFile); err != nil {
-						t.Fatalf("cycle %d: failed to wait for output file: %v", cycle, err)
-					}
-				} else {
-					if err := cont.Restore(conf, prevDir, false /* direct */, false /* background */, nil /* networkArgs */); err != nil {
-						t.Fatalf("cycle %d: error restoring container: %v", cycle, err)
-					}
-					if err := waitForFileNotEmpty(outputFile); err != nil {
-						t.Fatalf("cycle %d: failed to wait for restored output file: %v", cycle, err)
-					}
-				}
-
-				// Back-to-back: checkpoint then immediately delete and let
-				// the next cycle restore from the fresh image.
-				if err := cont.Checkpoint(conf, cycleDir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelNone}); err != nil {
-					t.Fatalf("cycle %d: error checkpointing container: %v", cycle, err)
-				}
-				if err := cont.Destroy(); err != nil {
-					t.Fatalf("cycle %d: error destroying container: %v", cycle, err)
-				}
-				outputFile.Close()
-				prevDir = cycleDir
-			}
-		})
-	}
-}
-
-func TestCheckpointRestoreSignalHandlerRead(t *testing.T) {
-	if !testutil.IsCheckpointSupported() {
-		t.Skip("Checkpoint not supported")
-	}
-	for name, conf := range configs(t, true /* noOverlay */) {
-		t.Run(name, func(t *testing.T) {
-			testCheckpointRestoreSignalHandlerRead(t, conf)
-		})
-	}
-}
-
-func testCheckpointRestoreSignalHandlerRead(t *testing.T, conf *config.Config) {
-	dir, err := os.MkdirTemp(testutil.TmpDir(), "checkpoint-signal-test")
-	if err != nil {
-		t.Fatalf("os.MkdirTemp failed: %v", err)
-	}
-	defer os.RemoveAll(dir)
-	if err := os.Chmod(dir, 0777); err != nil {
-		t.Fatalf("error chmoding file: %q, %v", dir, err)
-	}
-
-	streamPath := filepath.Join(dir, "stream")
-	if err := os.WriteFile(streamPath, []byte("alpha\nbeta\n"), 0666); err != nil {
-		t.Fatalf("error creating stream file: %v", err)
-	}
-	proofFile, err := createWriteableOutputFile(filepath.Join(dir, "proof"))
-	if err != nil {
-		t.Fatalf("error creating proof file: %v", err)
-	}
-	defer proofFile.Close()
-	trapFile, err := createWriteableOutputFile(filepath.Join(dir, "trap"))
-	if err != nil {
-		t.Fatalf("error creating trap file: %v", err)
-	}
-	defer trapFile.Close()
-	ticksFile, err := createWriteableOutputFile(filepath.Join(dir, "ticks"))
-	if err != nil {
-		t.Fatalf("error creating ticks file: %v", err)
-	}
-	defer ticksFile.Close()
-
-	script := fmt.Sprintf(`
-set -eu
-exec 3< %q
-IFS= read -r first <&3
-trap 'echo trap > %q; IFS= read -r second <&3; echo proof:$first:$second > %q' USR1
-while :; do echo tick >> %q; sleep 1; done
-`, streamPath, trapFile.Name(), proofFile.Name(), ticksFile.Name())
-	spec := testutil.NewSpecWithArgs("bash", "-c", script)
-	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
-	if err != nil {
-		t.Fatalf("error setting up container: %v", err)
-	}
-	defer cleanup()
-
-	args := Args{
-		ID:        testutil.RandomContainerID(),
-		Spec:      spec,
-		BundleDir: bundleDir,
-	}
-	cont, err := New(conf, args)
-	if err != nil {
-		t.Fatalf("error creating container: %v", err)
-	}
-	defer cont.Destroy()
-	if err := cont.Start(conf); err != nil {
-		t.Fatalf("error starting container: %v", err)
-	}
-
-	// Wait until the application is running.
-	if err := waitForFileNotEmpty(ticksFile); err != nil {
-		t.Fatalf("failed to wait for ticks file: %v", err)
-	}
-
-	// Checkpoint while the loop is running, destroy, and restore under a
-	// new ID.
-	if err := cont.Checkpoint(conf, dir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelNone}); err != nil {
-		t.Fatalf("error checkpointing container: %v", err)
-	}
-	cont.Destroy()
-	cont = nil
-	// Sample the baseline after Destroy: the original container keeps
-	// ticking until then, and ticks written after an earlier sample would
-	// falsely count as restored-container progress.
-	lastTicks, err := countLines(ticksFile.Name())
-	if err != nil {
-		t.Fatalf("error with ticks file: %v", err)
-	}
-
-	cont2 := restoreIntoNewContainer(t, conf, spec, bundleDir, dir)
-
-	// Wait for the restored loop to make progress.
-	if err := testutil.Poll(func() error {
-		n, err := countLines(ticksFile.Name())
-		if err != nil {
-			return err
-		}
-		if n <= lastTicks {
-			return fmt.Errorf("restored container has not resumed: ticks=%d, want > %d", n, lastTicks)
-		}
-		return nil
-	}, pollTimeout); err != nil {
-		t.Fatalf("restored container did not resume: %v", err)
-	}
-
-	// Deliver the signal whose handler performs the read. The handler must
-	// complete and the main loop must keep ticking. Distinguish "handler
-	// entered but blocked in its read" (trap file non-empty, proof empty)
-	// from "signal never delivered" (both empty).
-	if err := cont2.SignalContainer(unix.SIGUSR1, false); err != nil {
-		t.Fatalf("error sending SIGUSR1: %v", err)
-	}
-	if err := waitForFileNotEmpty(proofFile); err != nil {
-		trapContent, _ := os.ReadFile(trapFile.Name())
-		t.Fatalf("signal handler did not complete (read in trap): %v; trap file content (empty = signal never delivered/handler never entered): %q", err, trapContent)
-	}
-	// Sample a fresh baseline now that the handler has completed: progress
-	// accumulated before the signal must not satisfy the post-handler
-	// liveness check.
-	ticksAfterHandler, err := countLines(ticksFile.Name())
-	if err != nil {
-		t.Fatalf("error with ticks file: %v", err)
-	}
-	proof, err := os.ReadFile(proofFile.Name())
-	if err != nil {
-		t.Fatalf("error reading proof file: %v", err)
-	}
-	if want := "proof:alpha:beta\n"; string(proof) != want {
-		t.Errorf("proof file = %q, want %q", proof, want)
-	}
-	if err := testutil.Poll(func() error {
-		n, err := countLines(ticksFile.Name())
-		if err != nil {
-			return err
-		}
-		if n <= ticksAfterHandler+2 {
-			return fmt.Errorf("main loop stalled after signal handler: ticks=%d", n)
-		}
-		return nil
-	}, pollTimeout); err != nil {
-		t.Errorf("main loop did not continue after signal handler: %v", err)
-	}
-	cont2.Destroy()
-}
-
-// restoreIntoNewContainer restores the checkpoint image in dir into a new
-// container with a fresh ID and the original spec, and registers its
-// destruction with t. The caller must have destroyed the original container.
-func restoreIntoNewContainer(t *testing.T, conf *config.Config, spec *specs.Spec, bundleDir, dir string) *Container {
-	t.Helper()
-	args := Args{
-		ID:        testutil.RandomContainerID(),
-		Spec:      spec,
-		BundleDir: bundleDir,
-	}
-	cont, err := New(conf, args)
-	if err != nil {
-		t.Fatalf("error creating restored container: %v", err)
-	}
-	t.Cleanup(func() { cont.Destroy() })
-	if err := cont.Restore(conf, dir, false /* direct */, false /* background */, nil /* networkArgs */); err != nil {
-		t.Fatalf("error restoring container: %v", err)
-	}
-	return cont
-}
-
-// TestCheckpointRestoreLongSleep verifies that a sleep deadline that is
-// pending across a checkpoint/restore still fires after the restore, even
-// if nothing else in the container requests time in between (a silent
-// window). This guards that a pending deadline is not lost across restore.
-func TestCheckpointRestoreLongSleep(t *testing.T) {
-	if !testutil.IsCheckpointSupported() {
-		t.Skip("Checkpoint not supported")
-	}
-	for name, conf := range configs(t, true /* noOverlay */) {
-		t.Run(name, func(t *testing.T) {
-			testCheckpointRestoreLongSleep(t, conf)
-		})
-	}
-}
-
-func testCheckpointRestoreLongSleep(t *testing.T, conf *config.Config) {
-	dir, err := os.MkdirTemp(testutil.TmpDir(), "checkpoint-longsleep-test")
-	if err != nil {
-		t.Fatalf("os.MkdirTemp failed: %v", err)
-	}
-	defer os.RemoveAll(dir)
-	if err := os.Chmod(dir, 0777); err != nil {
-		t.Fatalf("error chmoding file: %q, %v", dir, err)
-	}
-
-	outputFile, err := createWriteableOutputFile(filepath.Join(dir, "output"))
-	if err != nil {
-		t.Fatalf("error creating output file: %v", err)
-	}
-	defer outputFile.Close()
-
-	// The sleep deadline must fire long after the restore, while the
-	// container is otherwise silent. The start marker is written only after
-	// the sleep child exists, so a visible "start" without "done" implies a
-	// pending sleep deadline (not a shell that has not reached sleep yet).
-	script := fmt.Sprintf("sleep 15 & p=$!; echo start >> %q; wait $p; echo done >> %q", outputFile.Name(), outputFile.Name())
-	spec := testutil.NewSpecWithArgs("bash", "-c", script)
-	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
-	if err != nil {
-		t.Fatalf("error setting up container: %v", err)
-	}
-	defer cleanup()
-
-	args := Args{
-		ID:        testutil.RandomContainerID(),
-		Spec:      spec,
-		BundleDir: bundleDir,
-	}
-	cont, err := New(conf, args)
-	if err != nil {
-		t.Fatalf("error creating container: %v", err)
-	}
-	defer cont.Destroy()
-	if err := cont.Start(conf); err != nil {
-		t.Fatalf("error starting container: %v", err)
-	}
-	if err := waitForFileNotEmpty(outputFile); err != nil {
-		t.Fatalf("failed to wait for output file: %v", err)
-	}
-
-	// The sleep deadline must still be pending at checkpoint time; a slow
-	// runner that lets it expire first would silently turn the test into a
-	// no-op, so fail loudly instead.
-	if got, err := os.ReadFile(outputFile.Name()); err != nil || strings.Contains(string(got), "done") {
-		t.Fatalf("sleep already completed before checkpoint (machine too slow); output=%q err=%v", got, err)
-	}
-	// Checkpoint while the sleep is pending, then restore.
-	if err := cont.Checkpoint(conf, dir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelNone}); err != nil {
-		t.Fatalf("error checkpointing container: %v", err)
-	}
-	cont.Destroy()
-	cont = nil
-
-	cont2 := restoreIntoNewContainer(t, conf, spec, bundleDir, dir)
-
-	// Give the restored container a silent window, then require the sleep
-	// deadline to have fired.
-	time.Sleep(5 * time.Second)
-	if err := testutil.Poll(func() error {
-		got, err := os.ReadFile(outputFile.Name())
-		if err != nil {
-			return err
-		}
-		if !strings.Contains(string(got), "done") {
-			return fmt.Errorf("sleep deadline pending before restore has not fired yet: %q", got)
-		}
-		return nil
-	}, pollTimeout); err != nil {
-		t.Errorf("long sleep did not complete after restore: %v", err)
-	}
-	cont2.Destroy()
-}
-
-// TestSignalUserspaceSpinTask verifies that a task that spins in userspace
-// without issuing any syscalls is still interruptible: SIGKILL must be
-// delivered and the container must stop within a bounded time. This guards
-// the platform interrupt paths (e.g. systrap NotifyInterrupt) that runsc
-// relies on to preempt syscall-free tasks.
-func TestSignalUserspaceSpinTask(t *testing.T) {
-	for name, conf := range configs(t, true /* noOverlay */) {
-		t.Run(name, func(t *testing.T) {
-			// Skip overlay because the test requires writing to host file.
-			dir, err := os.MkdirTemp(testutil.TmpDir(), "spin-test")
-			if err != nil {
-				t.Fatalf("os.MkdirTemp failed: %v", err)
-			}
-			defer os.RemoveAll(dir)
-			if err := os.Chmod(dir, 0777); err != nil {
-				t.Fatalf("error chmoding file: %q, %v", dir, err)
-			}
-			startFile, err := createWriteableOutputFile(filepath.Join(dir, "started"))
-			if err != nil {
-				t.Fatalf("error creating start file: %v", err)
-			}
-			defer startFile.Close()
-
-			script := fmt.Sprintf("echo started > %q; while :; do :; done", startFile.Name())
-			spec := testutil.NewSpecWithArgs("bash", "-c", script)
-			_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
-			if err != nil {
-				t.Fatalf("error setting up container: %v", err)
-			}
-			defer cleanup()
-
-			args := Args{
-				ID:        testutil.RandomContainerID(),
-				Spec:      spec,
-				BundleDir: bundleDir,
-			}
-			cont, err := New(conf, args)
+			})
 			if err != nil {
 				t.Fatalf("error creating container: %v", err)
 			}
 			defer cont.Destroy()
-			if err := cont.Start(conf); err != nil {
+			if err := cont.Start(&testConf); err != nil {
 				t.Fatalf("error starting container: %v", err)
 			}
 
-			// Wait until the task is actually spinning, then kill it. The
-			// marker write proves the script reached the loop, but the shell
-			// may still be inside the write/close syscalls; dwell briefly so
-			// the signal exercises the syscall-free interrupt path. The task
-			// must die from SIGKILL (not from a crash), so capture the wait
-			// status.
-			if err := waitForFileNotEmpty(startFile); err != nil {
-				t.Fatalf("failed to wait for spin task to start: %v", err)
-			}
-			time.Sleep(1 * time.Second)
-			if err := cont.SignalContainer(unix.SIGKILL, false); err != nil {
-				t.Fatalf("error sending SIGKILL: %v", err)
-			}
 			type waitResult struct {
 				ws  unix.WaitStatus
 				err error
 			}
-			resCh := make(chan waitResult, 1)
+			done := make(chan waitResult, 1)
 			go func() {
 				ws, err := cont.Wait()
-				resCh <- waitResult{ws, err}
+				done <- waitResult{ws, err}
 			}()
 			select {
-			case res := <-resCh:
+			case res := <-done:
 				if res.err != nil {
-					t.Errorf("container.Wait() = %v, want nil", res.err)
-				} else if !res.ws.Signaled() || res.ws.Signal() != unix.SIGKILL {
-					t.Errorf("container wait status = %v, want killed by SIGKILL", res.ws)
+					t.Fatalf("cont.Wait: %v", res.err)
+				}
+				if !killedBySignal(res.ws, unix.SIGSEGV) {
+					t.Fatalf("expected container killed by SIGSEGV, got %v (status=%d)", res.ws, res.ws.ExitStatus())
 				}
 			case <-time.After(pollTimeout):
-				cont.Destroy()
-				t.Errorf("container with userspace-spinning task did not stop within %v", pollTimeout)
+				t.Fatalf("PID 1 is still running %v after faulting", pollTimeout)
 			}
 		})
-	}
-}
-
-// TestStateAfterInitKilled verifies that the container state settles to
-// "stopped" on its own after the init process is killed, without anyone
-// waiting on or destroying the container, and without anyone reaping the
-// sandbox process. A sandbox that exited but was never reaped remains a
-// zombie, and signal 0 succeeds on zombies, so liveness checks that rely on
-// signal 0 alone report the container as running forever.
-func TestStateAfterInitKilled(t *testing.T) {
-	// Deliberately do not start testutil.Reaper: the sandbox process must
-	// remain an unreaped zombie after it exits, as happens with detached
-	// sandboxes whose original parent is gone.
-	for name, conf := range configs(t, true /* noOverlay */) {
-		for _, restored := range []bool{false, true} {
-			sub := "fresh"
-			if restored {
-				if !testutil.IsCheckpointSupported() {
-					continue
-				}
-				sub = "restored"
-			}
-			t.Run(name+"-"+sub, func(t *testing.T) {
-				testStateAfterInitKilled(t, conf, restored)
-			})
-		}
-	}
-}
-
-// waitForProcessExit waits until the process with the given PID has exited
-// (i.e. it can no longer be found in /proc, or it is a zombie that has not
-// been reaped yet).
-func waitForProcessExit(pid int) error {
-	return testutil.Poll(func() error {
-		b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
-		if err != nil {
-			// The process is gone.
-			return nil
-		}
-		// The process state is the field following comm, which is enclosed
-		// in parentheses and may itself contain parentheses and spaces.
-		if i := strings.LastIndexByte(string(b), ')'); i >= 0 && i+2 < len(b) && b[i+2] != 'Z' {
-			return fmt.Errorf("process %d is still running", pid)
-		}
-		return nil
-	}, pollTimeout)
-}
-
-func testStateAfterInitKilled(t *testing.T, conf *config.Config, restored bool) {
-	spec := testutil.NewSpecWithArgs("sleep", "1000")
-	rootDir, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
-	if err != nil {
-		t.Fatalf("error setting up container: %v", err)
-	}
-	defer cleanup()
-
-	args := Args{
-		ID:        testutil.RandomContainerID(),
-		Spec:      spec,
-		BundleDir: bundleDir,
-	}
-	cont, err := New(conf, args)
-	if err != nil {
-		t.Fatalf("error creating container: %v", err)
-	}
-	origCont := cont
-	t.Cleanup(func() { origCont.Destroy() })
-	if err := cont.Start(conf); err != nil {
-		t.Fatalf("error starting container: %v", err)
-	}
-	expectedPL := []*control.Process{newProcessBuilder().Cmd("sleep").Process()}
-	if err := waitForProcessList(cont, expectedPL); err != nil {
-		t.Fatalf("error waiting for container to start: %v", err)
-	}
-
-	if restored {
-		dir, err := os.MkdirTemp(testutil.TmpDir(), "checkpoint-state-test")
-		if err != nil {
-			t.Fatalf("os.MkdirTemp failed: %v", err)
-		}
-		defer os.RemoveAll(dir)
-		if err := cont.Checkpoint(conf, dir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelNone}); err != nil {
-			t.Fatalf("error checkpointing container: %v", err)
-		}
-		cont.Destroy()
-		cont = restoreIntoNewContainer(t, conf, spec, bundleDir, dir)
-		if err := waitForProcessList(cont, expectedPL); err != nil {
-			t.Fatalf("error waiting for restored container to start: %v", err)
-		}
-	}
-
-	// Kill the init process. The container state must settle to "stopped"
-	// without any further runtime call: nobody waits on the container and
-	// nobody reaps the sandbox process, so a zombie-blind liveness check
-	// would keep the container "running" forever.
-	sandboxPid := cont.Sandbox.Getpid()
-	if err := cont.SignalContainer(unix.SIGTERM, false); err != nil {
-		t.Fatalf("error sending SIGTERM to container: %v", err)
-	}
-	// Wait for the sandbox process to exit before asserting on the state:
-	// while its control server is still up, the sandbox may report the
-	// container as stopped on its own; the unreaped zombie sandbox left
-	// afterwards is the condition under test.
-	if err := waitForProcessExit(sandboxPid); err != nil {
-		t.Fatalf("sandbox process %d did not exit: %v", sandboxPid, err)
-	}
-	cid := cont.ID
-	if err := testutil.Poll(func() error {
-		c, err := Load(rootDir, FullID{ContainerID: cid}, LoadOpts{})
-		if err != nil {
-			return err
-		}
-		if got, want := c.Status, Stopped; got != want {
-			return fmt.Errorf("container status = %v, want %v", got, want)
-		}
-		return nil
-	}, pollTimeout); err != nil {
-		t.Errorf("container state did not settle after init was killed: %v", err)
-	}
-}
-
-// TestCheckpointRestoreHostname verifies that hostname is updated on restore
-// if it was not changed inside the container, and is NOT updated if it was changed.
-func TestCheckpointRestoreHostname(t *testing.T) {
-	for _, changed := range []bool{false, true} {
-		t.Run(fmt.Sprintf("changed_%t", changed), func(t *testing.T) {
-			spec, conf := sleepSpecConf(t)
-			spec.Hostname = "old-host"
-
-			_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
-			if err != nil {
-				t.Fatalf("error setting up container: %v", err)
-			}
-			defer cleanup()
-
-			args := Args{
-				ID:        testutil.RandomContainerID(),
-				Spec:      spec,
-				BundleDir: bundleDir,
-			}
-			cont, err := New(conf, args)
-			if err != nil {
-				t.Fatalf("error creating container: %v", err)
-			}
-			defer cont.Destroy()
-			if err := cont.Start(conf); err != nil {
-				t.Fatalf("error starting container: %v", err)
-			}
-
-			// Verify initial hostname.
-			out, err := executeCombinedOutput(conf, cont, nil, "/bin/sh", "-c", "read -r name < /proc/sys/kernel/hostname && echo $name")
-			if err != nil {
-				t.Fatalf("exec failed: %v", err)
-			}
-			if got, want := strings.TrimSpace(string(out)), "old-host"; got != want {
-				t.Fatalf("hostname got %q, want %q", got, want)
-			}
-
-			if changed {
-				// Change hostname inside container.
-				_, err = executeCombinedOutput(conf, cont, nil, "/bin/sh", "-c", "echo user-host > /proc/sys/kernel/hostname")
-				if err != nil {
-					t.Logf("Failed to write to /proc/sys/kernel/hostname: %v, trying hostname command", err)
-					_, err = executeCombinedOutput(conf, cont, nil, "/bin/sh", "-c", "hostname user-host")
-					if err != nil {
-						t.Fatalf("Failed to change hostname: %v", err)
-					}
-				}
-
-				// Verify it changed.
-				out, err = executeCombinedOutput(conf, cont, nil, "/bin/sh", "-c", "read -r name < /proc/sys/kernel/hostname && echo $name")
-				if err != nil {
-					t.Fatalf("exec failed: %v", err)
-				}
-				if got, want := strings.TrimSpace(string(out)), "user-host"; got != want {
-					t.Fatalf("hostname got %q, want %q", got, want)
-				}
-			}
-
-			// Checkpoint.
-			dir, err := os.MkdirTemp(testutil.TmpDir(), "checkpoint-test")
-			if err != nil {
-				t.Fatalf("os.MkdirTemp failed: %v", err)
-			}
-			defer os.RemoveAll(dir)
-			if err := cont.Checkpoint(conf, dir, sandbox.CheckpointOpts{}); err != nil {
-				t.Fatalf("error checkpointing: %v", err)
-			}
-
-			cont.Destroy()
-
-			// Restore with new spec.
-			spec2, _ := sleepSpecConf(t)
-			spec2.Hostname = "new-host"
-
-			_, bundleDir2, cleanup2, err := testutil.SetupContainer(spec2, conf)
-			if err != nil {
-				t.Fatalf("error setting up container: %v", err)
-			}
-			defer cleanup2()
-
-			args2 := Args{
-				ID:        args.ID,
-				Spec:      spec2,
-				BundleDir: bundleDir2,
-			}
-			cont2, err := New(conf, args2)
-			if err != nil {
-				t.Fatalf("error creating container: %v", err)
-			}
-			defer cont2.Destroy()
-
-			if err := cont2.Restore(conf, dir, false, false, nil); err != nil {
-				t.Fatalf("error restoring: %v", err)
-			}
-
-			// Verify hostname.
-			out, err = executeCombinedOutput(conf, cont2, nil, "/bin/sh", "-c", "read -r name < /proc/sys/kernel/hostname && echo $name")
-			if err != nil {
-				t.Fatalf("exec failed: %v", err)
-			}
-			want := "new-host"
-			if changed {
-				want = "user-host"
-			}
-			if got, want := strings.TrimSpace(string(out)), want; got != want {
-				t.Fatalf("hostname got %q, want %q", got, want)
-			}
-		})
-	}
-}
-
-// TestPortForwardDialProbe exercises the minimum host-to-sandbox dial
-// surface used for health probes without exec-in-sandbox (wave-04):
-// Container.PortForward donates one file descriptor and the sandbox splices
-// it to the (container, port) target. With host networking the target is
-// 127.0.0.1:port, so the test itself can be the listener and prove the dial
-// carries data in both directions.
-func TestPortForwardDialProbe(t *testing.T) {
-	for name, conf := range configs(t, true /* noOverlay */) {
-		conf.Network = config.NetworkHost
-		t.Run(name, func(t *testing.T) {
-			ln, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatalf("net.Listen: %v", err)
-			}
-			defer ln.Close()
-			port := ln.Addr().(*net.TCPAddr).Port
-
-			spec := testutil.NewSpecWithArgs("sleep", "1000")
-			_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
-			if err != nil {
-				t.Fatalf("error setting up container: %v", err)
-			}
-			defer cleanup()
-
-			cont, err := New(conf, Args{
-				ID:        testutil.RandomContainerID(),
-				Spec:      spec,
-				BundleDir: bundleDir,
-			})
-			if err != nil {
-				t.Fatalf("error creating container: %v", err)
-			}
-			defer cont.Destroy()
-			if err := cont.Start(conf); err != nil {
-				t.Fatalf("error starting container: %v", err)
-			}
-
-			// The probe endpoint: one end of a socketpair is donated to the
-			// sandbox; the test keeps the other.
-			probeClient, probeServer, err := socketpair()
-			if err != nil {
-				t.Fatalf("socketpair: %v", err)
-			}
-			defer probeClient.Close()
-
-			done := make(chan error, 1)
-			go func() {
-				done <- cont.PortForward(&boot.PortForwardOpts{
-					Port: uint16(port),
-					FilePayload: urpc.FilePayload{
-						Files: []*os.File{probeServer},
-					},
-				})
-			}()
-
-			// The dial must reach the listener; data written on the probe end
-			// must arrive there, and a reply must come back.
-			type result struct {
-				conn net.Conn
-				err  error
-			}
-			accepted := make(chan result, 1)
-			go func() {
-				conn, err := ln.Accept()
-				accepted <- result{conn, err}
-			}()
-
-			const probeMsg = "probe-dial"
-			if _, err := probeClient.Write([]byte(probeMsg)); err != nil {
-				t.Fatalf("writing probe message: %v", err)
-			}
-			var conn net.Conn
-			select {
-			case r := <-accepted:
-				if r.err != nil {
-					t.Fatalf("Accept: %v", r.err)
-				}
-				conn = r.conn
-			case <-time.After(pollTimeout):
-				t.Fatalf("port-forward dial never reached the listener")
-			}
-			defer conn.Close()
-
-			buf := make([]byte, len(probeMsg))
-			_ = conn.SetReadDeadline(time.Now().Add(pollTimeout))
-			if _, err := io.ReadFull(conn, buf); err != nil {
-				t.Fatalf("reading probe message at the listener: %v", err)
-			}
-			if string(buf) != probeMsg {
-				t.Errorf("listener got %q, want %q", string(buf), probeMsg)
-			}
-			const replyMsg = "probe-ack"
-			if _, err := conn.Write([]byte(replyMsg)); err != nil {
-				t.Fatalf("writing reply: %v", err)
-			}
-			reply := make([]byte, len(replyMsg))
-			_ = probeClient.SetReadDeadline(time.Now().Add(pollTimeout))
-			if _, err := io.ReadFull(probeClient, reply); err != nil {
-				t.Fatalf("reading reply on the probe end: %v", err)
-			}
-			if string(reply) != replyMsg {
-				t.Errorf("probe got %q, want %q", string(reply), replyMsg)
-			}
-			// PortForward acknowledges setup; forwarding continues in the
-			// sandbox until the connection is closed.
-			conn.Close()
-			probeClient.Close()
-			select {
-			case err := <-done:
-				if err != nil {
-					t.Errorf("PortForward returned error: %v", err)
-				}
-			case <-time.After(pollTimeout):
-				t.Errorf("PortForward did not return after the connection closed")
-			}
-		})
-	}
-}
-
-// socketpair returns the two ends of a connected AF_UNIX SOCK_STREAM pair.
-func socketpair() (*os.File, *os.File, error) {
-	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
-	if err != nil {
-		return nil, nil, err
-	}
-	a := os.NewFile(uintptr(fds[0]), "probe-a")
-	b := os.NewFile(uintptr(fds[1]), "probe-b")
-	return a, b, nil
-}
-
-// TestCheckpointRestoreHostinet does the checkpoint/restore test with host
-// networking.
-func TestCheckpointRestoreHostinet(t *testing.T) {
-	app, err := testutil.FindFile("test/cmd/test_app/test_app")
-	if err != nil {
-		t.Fatal("error finding test_app:", err)
-	}
-
-	// Skip overlay because the test app writes its log to a bind-mounted
-	// host file.
-	for name, conf := range configs(t, true /* noOverlay */) {
-		conf.Network = config.NetworkHost
-		t.Run(name, func(t *testing.T) {
-			testCheckpointRestoreHostinet(t, conf, app)
-		})
-	}
-}
-
-// TestCheckpointResumeHostinet does the checkpoint --leave-running test with
-// host networking.
-func TestCheckpointResumeHostinet(t *testing.T) {
-	app, err := testutil.FindFile("test/cmd/test_app/test_app")
-	if err != nil {
-		t.Fatal("error finding test_app:", err)
-	}
-
-	// Skip overlay because the test app writes its log to a bind-mounted
-	// host file.
-	for name, conf := range configs(t, true /* noOverlay */) {
-		conf.Network = config.NetworkHost
-		t.Run(name, func(t *testing.T) {
-			testCheckpointResumeHostinet(t, conf, app)
-		})
-	}
-}
-
-// testCheckpointRestoreHostinet checkpoints a hostinet container and checks
-// that connected sockets return ECONNABORTED after restore while the restored
-// listener keeps accepting.
-func testCheckpointRestoreHostinet(t *testing.T, conf *config.Config, app string) {
-	dir, err := os.MkdirTemp(testutil.TmpDir(), "checkpoint-test")
-	if err != nil {
-		t.Fatalf("os.MkdirTemp failed: %v", err)
-	}
-	defer os.RemoveAll(dir)
-	if err := os.Chmod(dir, 0777); err != nil {
-		t.Fatalf("error chmoding file: %q, %v", dir, err)
-	}
-
-	target, connClosed, stopServer := startHostinetSRServer(t)
-	defer stopServer()
-
-	logPath := filepath.Join(dir, "hostinet-sr.log")
-	spec := testutil.NewSpecWithArgs(app, "hostinet-sr", "--file", logPath, "--target", target)
-	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
-	if err != nil {
-		t.Fatalf("error setting up container: %v", err)
-	}
-	defer cleanup()
-
-	args := Args{
-		ID:        testutil.RandomContainerID(),
-		Spec:      spec,
-		BundleDir: bundleDir,
-	}
-	cont, err := New(conf, args)
-	if err != nil {
-		t.Fatalf("error creating container: %v", err)
-	}
-	defer cont.Destroy()
-	if err := cont.Start(conf); err != nil {
-		t.Fatalf("error starting container: %v", err)
-	}
-
-	if err := waitForHostinetSRLog(logPath, "SETUP_DONE", "TCP_WRITE OK", "UDP_WRITE OK", "EPOLL_WAIT TIMEOUT"); err != nil {
-		t.Fatalf("wait for setup: %v", err)
-	}
-	lastCount, err := lastHostinetSRCount(logPath)
-	if err != nil {
-		t.Fatalf("lastHostinetSRCount pre-restore: %v", err)
-	}
-	select {
-	case <-connClosed:
-		t.Fatalf("server connection closed before checkpoint")
-	default:
-	}
-
-	if err := cont.Checkpoint(conf, dir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelFlateBestSpeed}); err != nil {
-		t.Fatalf("error checkpointing container: %v", err)
-	}
-
-	// The remote peer must observe the connection closing when the
-	// checkpointed sandbox exits.
-	select {
-	case <-connClosed:
-	case <-time.After(30 * time.Second):
-		t.Fatalf("remote peer did not observe connection close after checkpoint")
-	}
-
-	args2 := Args{
-		ID:        testutil.RandomContainerID(),
-		Spec:      spec,
-		BundleDir: bundleDir,
-	}
-	cont2, err := New(conf, args2)
-	if err != nil {
-		t.Fatalf("error creating container: %v", err)
-	}
-	defer cont2.Destroy()
-	if err := cont2.Restore(conf, dir, false /* direct */, false /* background */, nil /* networkArgs */); err != nil {
-		t.Fatalf("error restoring container: %v", err)
-	}
-	if !cont2.Sandbox.Restored {
-		t.Fatalf("sandbox returned wrong value for Sandbox.Restored, got: false, want: true")
-	}
-
-	if err := waitForHostinetSRLog(logPath,
-		"TCP_WRITE ERRNO=32",
-		"TCP_READ ERRNO=104",
-		"UDP_WRITE ERRNO=104",
-		"UDP_READ ERRNO=104",
-		"EPOLL_EVENT_ERR",
-		"EPOLL_EVENT_HUP",
-		"SO_ERROR=104",
-		"NEW_TCP_WRITE OK"); err != nil {
-		t.Fatalf("wait for post-restore socket state: %v", err)
-	}
-	if err := waitForHostinetSRCountAfter(logPath, lastCount); err != nil {
-		t.Fatalf("wait for post-restore progress: %v", err)
-	}
-
-	// Dialing the re-created listener must wake the blocked accept.
-	listenerAddr, err := hostinetSRListenerAddr(logPath)
-	if err != nil {
-		t.Fatalf("hostinetSRListenerAddr: %v", err)
-	}
-	acceptConn, err := net.Dial("tcp", listenerAddr)
-	if err != nil {
-		t.Fatalf("dialing restored listener %q: %v", listenerAddr, err)
-	}
-	defer acceptConn.Close()
-	if err := waitForHostinetSRLog(logPath, "BLOCKING_ACCEPT OK"); err != nil {
-		t.Fatalf("wait for restored listener accept: %v", err)
-	}
-}
-
-// testCheckpointResumeHostinet checks that checkpoint with Resume leaves the
-// container's sockets working.
-func testCheckpointResumeHostinet(t *testing.T, conf *config.Config, app string) {
-	dir, err := os.MkdirTemp(testutil.TmpDir(), "checkpoint-test")
-	if err != nil {
-		t.Fatalf("os.MkdirTemp failed: %v", err)
-	}
-	defer os.RemoveAll(dir)
-	if err := os.Chmod(dir, 0777); err != nil {
-		t.Fatalf("error chmoding file: %q, %v", dir, err)
-	}
-
-	target, connClosed, stopServer := startHostinetSRServer(t)
-	defer stopServer()
-
-	logPath := filepath.Join(dir, "hostinet-sr.log")
-	spec := testutil.NewSpecWithArgs(app, "hostinet-sr", "--file", logPath, "--target", target)
-	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
-	if err != nil {
-		t.Fatalf("error setting up container: %v", err)
-	}
-	defer cleanup()
-
-	args := Args{
-		ID:        testutil.RandomContainerID(),
-		Spec:      spec,
-		BundleDir: bundleDir,
-	}
-	cont, err := New(conf, args)
-	if err != nil {
-		t.Fatalf("error creating container: %v", err)
-	}
-	defer cont.Destroy()
-	if err := cont.Start(conf); err != nil {
-		t.Fatalf("error starting container: %v", err)
-	}
-
-	if err := waitForHostinetSRLog(logPath, "SETUP_DONE", "TCP_WRITE OK", "UDP_WRITE OK", "EPOLL_WAIT TIMEOUT"); err != nil {
-		t.Fatalf("wait for setup: %v", err)
-	}
-	lastCount, err := lastHostinetSRCount(logPath)
-	if err != nil {
-		t.Fatalf("lastHostinetSRCount pre-checkpoint: %v", err)
-	}
-
-	if err := cont.Checkpoint(conf, dir, sandbox.CheckpointOpts{
-		Compression: statefile.CompressionLevelFlateBestSpeed,
-		Resume:      true,
-	}); err != nil {
-		t.Fatalf("error checkpointing container: %v", err)
-	}
-
-	// Wait for a few more iterations and check that no socket died. Idle
-	// nonblocking reads log EAGAIN, so check specifically for EBADF and
-	// ECONNABORTED.
-	if err := waitForHostinetSRCountAfter(logPath, lastCount+2); err != nil {
-		t.Fatalf("wait for resumed progress: %v", err)
-	}
-	b, err := os.ReadFile(logPath)
-	if err != nil {
-		t.Fatalf("error reading log file: %v", err)
-	}
-	if strings.Contains(string(b), "ERRNO=9\n") {
-		t.Errorf("socket returned EBADF after checkpoint --leave-running:\n%s", b)
-	}
-	if strings.Contains(string(b), "ERRNO=103\n") {
-		t.Errorf("socket returned ECONNABORTED after checkpoint --leave-running:\n%s", b)
-	}
-	select {
-	case <-connClosed:
-		t.Errorf("server connection closed after checkpoint --leave-running")
-	default:
-	}
-}
-
-// TestCheckpointHostinetRestoreNetworkMismatch checks that a checkpoint taken
-// with host networking cannot be restored with sandbox networking.
-func TestCheckpointHostinetRestoreNetworkMismatch(t *testing.T) {
-	dir, err := os.MkdirTemp(testutil.TmpDir(), "checkpoint-test")
-	if err != nil {
-		t.Fatalf("os.MkdirTemp failed: %v", err)
-	}
-	defer os.RemoveAll(dir)
-	if err := os.Chmod(dir, 0777); err != nil {
-		t.Fatalf("error chmoding file: %q, %v", dir, err)
-	}
-
-	conf := testutil.TestConfig(t)
-	conf.Network = config.NetworkHost
-	spec := testutil.NewSpecWithArgs("sleep", "1000")
-	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
-	if err != nil {
-		t.Fatalf("error setting up container: %v", err)
-	}
-	defer cleanup()
-
-	args := Args{
-		ID:        testutil.RandomContainerID(),
-		Spec:      spec,
-		BundleDir: bundleDir,
-	}
-	cont, err := New(conf, args)
-	if err != nil {
-		t.Fatalf("error creating container: %v", err)
-	}
-	defer cont.Destroy()
-	if err := cont.Start(conf); err != nil {
-		t.Fatalf("error starting container: %v", err)
-	}
-	if err := cont.Checkpoint(conf, dir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelFlateBestSpeed}); err != nil {
-		t.Fatalf("error checkpointing container: %v", err)
-	}
-
-	restoreConf := *conf
-	restoreConf.Network = config.NetworkSandbox
-	args2 := Args{
-		ID:        testutil.RandomContainerID(),
-		Spec:      spec,
-		BundleDir: bundleDir,
-	}
-	cont2, err := New(&restoreConf, args2)
-	if err != nil {
-		t.Fatalf("error creating container: %v", err)
-	}
-	defer cont2.Destroy()
-	err = cont2.Restore(&restoreConf, dir, false /* direct */, false /* background */, nil /* networkArgs */)
-	if err == nil {
-		t.Fatalf("restore with mismatched network type succeeded, want error")
-	}
-	if !strings.Contains(err.Error(), "cannot be restored with") {
-		t.Errorf("restore failed with %v, want network mismatch error", err)
 	}
 }
 
@@ -2849,195 +2067,6 @@ func lastHostinetSRCount(path string) (int, error) {
 	return last, nil
 }
 
-// TestCheckpointRestoreExecKilled checks that exec'd processes are killed
-// after the container is restored.
-func TestCheckpointRestoreExecKilled(t *testing.T) {
-	spec, conf := sleepSpecConf(t)
-	_, bundleDir, cu, err := testutil.SetupContainer(spec, conf)
-	if err != nil {
-		t.Fatalf("error setting up container: %v", err)
-	}
-	defer cu()
-
-	// Create and start the container.
-	args := Args{
-		ID:        testutil.RandomContainerID(),
-		Spec:      spec,
-		BundleDir: bundleDir,
-	}
-	cont, err := New(conf, args)
-	if err != nil {
-		t.Fatalf("error creating container: %v", err)
-	}
-	defer cont.Destroy()
-	if err := cont.Start(conf); err != nil {
-		t.Fatalf("error starting container: %v", err)
-	}
-
-	execArgs := &control.ExecArgs{
-		Filename: "/bin/sleep",
-		Argv:     []string{"/bin/sleep", "10000"},
-	}
-	pid1, err := cont.Execute(conf, execArgs)
-	if err != nil {
-		t.Fatalf("error executing in container: %v", err)
-	}
-
-	// Test exec process with stdio FDs. FDs will not be present after restore and
-	// should be ignored.
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	stdioCleanup := cleanup.Make(func() {
-		r.Close()
-		w.Close()
-	})
-	defer stdioCleanup.Clean()
-
-	fdMap := map[int]*os.File{0: r, 1: w, 2: w}
-	execArgs.FilePayload = control.NewFilePayload(fdMap, nil)
-	pid2, err := cont.Execute(conf, execArgs)
-	if err != nil {
-		t.Fatalf("error executing in container: %v", err)
-	}
-
-	// Since both share the same process name, ensure that the exec'd process
-	// has a different PID than the init process.
-	if pid1 == 1 || pid2 == 1 {
-		t.Fatalf("exec'd PID cannot be 1")
-	}
-	// Wait until the init process and exec'd processes are present.
-	expectedPL := []*control.Process{
-		newProcessBuilder().Cmd("sleep").PID(1).Process(),
-		newProcessBuilder().Cmd("sleep").PID(kernel.ThreadID(pid1)).Process(),
-		newProcessBuilder().Cmd("sleep").PID(kernel.ThreadID(pid2)).Process(),
-	}
-	if err := waitForProcessList(cont, expectedPL); err != nil {
-		t.Fatalf("Failed to kill exec'ed process, err: %v", err)
-	}
-
-	// Set the image path, which is where the checkpoint image will be saved.
-	dir, err := os.MkdirTemp(testutil.TmpDir(), "checkpoint-test")
-	if err != nil {
-		t.Fatalf("os.MkdirTemp failed: %v", err)
-	}
-	defer os.RemoveAll(dir)
-	if err := os.Chmod(dir, 0777); err != nil {
-		t.Fatalf("error chmoding file: %q, %v", dir, err)
-	}
-
-	// Checkpoint running container.
-	if err := cont.Checkpoint(conf, dir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelFlateBestSpeed}); err != nil {
-		t.Fatalf("error checkpointing container: %v", err)
-	}
-	cont.Destroy()
-	cont = nil
-	stdioCleanup.Clean()
-
-	cont2, err := New(conf, args)
-	if err != nil {
-		t.Fatalf("error creating container: %v", err)
-	}
-	defer cont2.Destroy()
-
-	if err := cont2.Restore(conf, dir, false /* direct */, false /* background */, nil /* networkArgs */); err != nil {
-		t.Fatalf("error restoring container: %v", err)
-	}
-
-	// Check that only the init process is present and the exec'ed
-	// processes were killed.
-	expectedPL = []*control.Process{
-		newProcessBuilder().Cmd("sleep").PID(1).Process(),
-	}
-	if err := waitForProcessList(cont2, expectedPL); err != nil {
-		t.Fatalf("Failed to kill exec'ed process, err: %v", err)
-	}
-}
-
-// TestCheckpointRestoreCreateMountPoint tests that mountpoints created during
-// container creation are re-created after checkpoint/restore.
-func TestCheckpointRestoreCreateMountPoint(t *testing.T) {
-	dir, err := os.MkdirTemp(testutil.TmpDir(), "checkpoint-test")
-	if err != nil {
-		t.Fatalf("os.MkdirTemp() failed: %v", err)
-	}
-	defer os.RemoveAll(dir)
-	if err := os.Chmod(dir, 0777); err != nil {
-		t.Fatalf("error chmoding file: %q, %v", dir, err)
-	}
-
-	spec, conf := sleepSpecConf(t)
-
-	mountDest := filepath.Join(dir, "/foo-dir")
-	spec.Mounts = append(spec.Mounts, specs.Mount{
-		Destination: mountDest,
-		Type:        "tmpfs",
-	})
-
-	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
-	if err != nil {
-		t.Fatalf("error setting up container: %v", err)
-	}
-	defer cleanup()
-
-	// Create and start the container.
-	args := Args{
-		ID:        testutil.RandomContainerID(),
-		Spec:      spec,
-		BundleDir: bundleDir,
-	}
-	cont, err := New(conf, args)
-	if err != nil {
-		t.Fatalf("error creating container: %v", err)
-	}
-	defer cont.Destroy()
-	if err := cont.Start(conf); err != nil {
-		t.Fatalf("error starting container: %v", err)
-	}
-	if err := waitForProcessCount(cont, 1); err != nil {
-		t.Fatal(err)
-	}
-
-	// Check that mount point was created.
-	if ws, err := execute(conf, cont, "/usr/bin/test", "-d", mountDest); err != nil {
-		t.Fatal(err)
-	} else if ws != 0 {
-		t.Fatalf("directory was not re-created upon restore, ws: %v", ws)
-	}
-
-	// Checkpoint running container; save state into new file.
-	if err := cont.Checkpoint(conf, dir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelDefault}); err != nil {
-		t.Fatalf("error checkpointing container to file: %v", err)
-	}
-
-	// Remove directory created by the container.
-	if err := os.RemoveAll(mountDest); err != nil {
-		t.Fatalf("error removing mount point directory: %v", err)
-	}
-
-	// Destroy the original container to restore it in place.
-	cont.Destroy()
-	cont = nil
-
-	cont2, err := New(conf, args)
-	if err != nil {
-		t.Fatalf("error creating container: %v", err)
-	}
-	defer cont2.Destroy()
-
-	if err := cont2.Restore(conf, dir, false /* direct */, false /* background */, nil /* networkArgs */); err != nil {
-		t.Fatalf("error restoring container: %v", err)
-	}
-
-	// Check that mount point was re-created after restore.
-	if ws, err := execute(conf, cont2, "/usr/bin/test", "-d", mountDest); err != nil {
-		t.Fatal(err)
-	} else if ws != 0 {
-		t.Fatalf("directory was not re-created upon restore, ws: %v", ws)
-	}
-}
-
 // TestUnixDomainSockets checks that Checkpoint/Restore works in cases
 // with filesystem Unix Domain Socket use.
 func TestUnixDomainSockets(t *testing.T) {
@@ -3138,7 +2167,7 @@ func TestUnixDomainSockets(t *testing.T) {
 			}
 			defer contRestore.Destroy()
 
-			if err := contRestore.Restore(conf, dir, false /* direct */, false /* background */, nil /* networkArgs */); err != nil {
+			if err := contRestore.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
 				t.Fatalf("error restoring container: %v", err)
 			}
 
@@ -3335,7 +2364,7 @@ func TestCapabilities(t *testing.T) {
 			}
 
 			// expectedPL lists the expected process state of the container.
-			expectedPL := []*control.Process{
+			expectedPL := []*controlapi.Process{
 				newProcessBuilder().Cmd("sleep").Process(),
 			}
 			if err := waitForProcessList(cont, expectedPL); err != nil {
@@ -3356,7 +2385,7 @@ func TestCapabilities(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			execArgs := &control.ExecArgs{
+			execArgs := &controlapi.ExecArgs{
 				Filename:         exePath,
 				Argv:             []string{exePath},
 				WorkingDirectory: "/",
@@ -3459,6 +2488,127 @@ func TestMountNewDir(t *testing.T) {
 	}
 }
 
+// TestInodeNumbers checks that files on bind mounts report their host inode
+// numbers.
+func TestInodeNumbers(t *testing.T) {
+	dir, err := os.MkdirTemp(testutil.TmpDir(), "ino-test")
+	if err != nil {
+		t.Fatalf("os.MkdirTemp() failed: %v", err)
+	}
+	defer os.RemoveAll(dir)
+	src := path.Join(dir, "src")
+	if err := os.Mkdir(src, 0777); err != nil {
+		t.Fatalf("os.Mkdir() failed: %v", err)
+	}
+	if err := os.WriteFile(path.Join(src, "file"), nil, 0666); err != nil {
+		t.Fatalf("os.WriteFile() failed: %v", err)
+	}
+	var st unix.Stat_t
+	if err := unix.Stat(path.Join(src, "file"), &st); err != nil {
+		t.Fatalf("stat failed: %v", err)
+	}
+	dst := path.Join(dir, "mnt")
+
+	for name, conf := range configs(t, false /* noOverlay */) {
+		for _, directfs := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/directfs=%t", name, directfs), func(t *testing.T) {
+				conf.DirectFS = directfs
+				spec, _ := sleepSpecConf(t)
+				spec.Mounts = append(spec.Mounts, specs.Mount{Destination: dst, Source: src, Type: "bind"})
+				_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+				if err != nil {
+					t.Fatalf("error setting up container: %v", err)
+				}
+				defer cleanup()
+				cont, err := New(conf, Args{ID: testutil.RandomContainerID(), Spec: spec, BundleDir: bundleDir})
+				if err != nil {
+					t.Fatalf("error creating container: %v", err)
+				}
+				defer cont.Destroy()
+				if err := cont.Start(conf); err != nil {
+					t.Fatalf("error starting container: %v", err)
+				}
+				out, err := executeCombinedOutput(conf, cont, nil, "/usr/bin/stat", "-c", "%i", path.Join(dst, "file"))
+				if err != nil {
+					t.Fatalf("stat failed: %v", err)
+				}
+				if got, want := strings.TrimSpace(string(out)), fmt.Sprint(st.Ino); got != want {
+					t.Errorf("inode number of bind-mounted file: got %s, want %s", got, want)
+				}
+			})
+		}
+	}
+}
+
+// TestHostOverlayfsWhiteouts checks that a directory that Linux overlayfs on
+// the host does not merge can be listed when it contains whiteouts. The
+// overlay omits them; without it, the listing is the host's.
+func TestHostOverlayfsWhiteouts(t *testing.T) {
+	dir, err := os.MkdirTemp(testutil.TmpDir(), "whiteout-test")
+	if err != nil {
+		t.Fatalf("os.MkdirTemp() failed: %v", err)
+	}
+	defer os.RemoveAll(dir)
+	top := path.Join(dir, "top")
+	bottom := path.Join(dir, "bottom")
+	merged := path.Join(dir, "merged")
+	for _, d := range []string{top, path.Join(bottom, "d"), merged} {
+		if err := os.MkdirAll(d, 0777); err != nil {
+			t.Fatalf("os.MkdirAll() failed: %v", err)
+		}
+	}
+	if err := os.WriteFile(path.Join(bottom, "d", "file"), nil, 0666); err != nil {
+		t.Fatalf("os.WriteFile() failed: %v", err)
+	}
+	if err := unix.Mknod(path.Join(bottom, "d", "whiteout"), unix.S_IFCHR, 0); err != nil {
+		t.Skipf("cannot create a whiteout: %v", err)
+	}
+	if err := unix.Mount("overlay", merged, "overlay", unix.MS_RDONLY, "lowerdir="+top+":"+bottom); err != nil {
+		t.Skipf("cannot mount overlayfs: %v", err)
+	}
+	defer unix.Unmount(merged, unix.MNT_DETACH)
+
+	for name, conf := range configs(t, false /* noOverlay */) {
+		for _, directfs := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/directfs=%t", name, directfs), func(t *testing.T) {
+				conf.DirectFS = directfs
+				spec, _ := sleepSpecConf(t)
+				// The bind mount of the test tmpdir must be recursive to
+				// include the overlayfs mount.
+				for i := range spec.Mounts {
+					if spec.Mounts[i].Destination == testutil.TmpDir() {
+						spec.Mounts[i].Options = append(spec.Mounts[i].Options, "rbind")
+					}
+				}
+				_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+				if err != nil {
+					t.Fatalf("error setting up container: %v", err)
+				}
+				defer cleanup()
+				cont, err := New(conf, Args{ID: testutil.RandomContainerID(), Spec: spec, BundleDir: bundleDir})
+				if err != nil {
+					t.Fatalf("error creating container: %v", err)
+				}
+				defer cont.Destroy()
+				if err := cont.Start(conf); err != nil {
+					t.Fatalf("error starting container: %v", err)
+				}
+				out, err := executeCombinedOutput(conf, cont, nil, "/bin/ls", path.Join(merged, "d"))
+				if err != nil {
+					t.Fatalf("ls failed: %v, output: %s", err, out)
+				}
+				want := "file\nwhiteout"
+				if conf.Overlay2.Enabled() {
+					want = "file"
+				}
+				if got := strings.TrimSpace(string(out)); got != want {
+					t.Errorf("ls got %q, want %q", got, want)
+				}
+			})
+		}
+	}
+}
+
 const (
 	unimplementedCharDevSrc  = "/dev/port"
 	unimplementedCharDevRdev = "1:4"
@@ -3545,6 +2695,23 @@ func checkBindMountCharDevices(t *testing.T, conf *config.Config, app string) {
 		if err := run(spec, conf); err != nil {
 			t.Fatalf("chardev-check of %s failed: %v", check.src, err)
 		}
+	}
+}
+
+// TestNvidiaDevicesWithoutNVProxy checks that a container starts when its spec
+// has NVIDIA device files and nvproxy is disabled.
+func TestNvidiaDevicesWithoutNVProxy(t *testing.T) {
+	spec := testutil.NewSpecWithArgs("/bin/true")
+	spec.Linux = &specs.Linux{}
+	for _, path := range []string{
+		"/dev/nvidia-uvm",
+		"/dev/nvidia-caps/nvidia-cap1",
+		"/dev/nvidia-caps-imex-channels/channel0",
+	} {
+		spec.Linux.Devices = append(spec.Linux.Devices, specs.LinuxDevice{Path: path, Type: "c", Major: 511})
+	}
+	if err := run(spec, testutil.TestConfig(t)); err != nil {
+		t.Fatalf("run() failed: %v", err)
 	}
 }
 
@@ -3655,6 +2822,74 @@ func TestReadonlyMount(t *testing.T) {
 	}
 }
 
+func TestRecursiveReadonlyMount(t *testing.T) {
+	version, err := hostos.KernelVersion()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !version.AtLeast(5, 12) {
+		t.Skip("rro requires mount_setattr")
+	}
+	src := t.TempDir()
+	nested := filepath.Join(src, "inherited")
+	for _, name := range []string{nested, filepath.Join(src, "overmount")} {
+		if err := os.Mkdir(name, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := unix.Mount("tmpfs", nested, "tmpfs", 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Unmount(nested, unix.MNT_DETACH)
+
+	plain, tree := t.TempDir(), t.TempDir()
+	spec, conf := sleepSpecConf(t)
+	conf.Overlay2.Set("none")
+	spec.Mounts = append(spec.Mounts,
+		specs.Mount{Source: src, Destination: plain, Type: "bind", Options: []string{"rbind", "ro"}},
+		specs.Mount{Source: src, Destination: tree, Type: "bind", Options: []string{"rbind", "rro"}},
+		specs.Mount{Source: t.TempDir(), Destination: filepath.Join(tree, "overmount"), Type: "bind", Options: []string{"rw"}},
+	)
+	setupTestRootDir(t, conf)
+	cs, cleanup, err := startContainers(conf, []*specs.Spec{spec}, []string{testutil.RandomContainerID()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+
+	// Inspect the Gofer's host mounts independently of Sentry VFS checks.
+	root := fmt.Sprintf("/proc/%d/root", cs[0].GoferPid.Load())
+	for path, wantReadonly := range map[string]bool{
+		nested:                                  false,
+		filepath.Join(root, nested):             false,
+		filepath.Join(root, plain):              true,
+		filepath.Join(root, plain, "inherited"): false,
+		filepath.Join(root, tree):               true,
+		filepath.Join(root, tree, "inherited"):  true,
+		filepath.Join(root, tree, "overmount"):  false,
+	} {
+		var st unix.Statfs_t
+		if err := unix.Statfs(path, &st); err != nil {
+			t.Fatalf("statfs(%q): %v", path, err)
+		}
+		if path != nested && st.Flags&(unix.ST_NODEV|unix.ST_NOSUID) != unix.ST_NODEV|unix.ST_NOSUID {
+			t.Errorf("statfs(%q) flags = %#x, want nodev and nosuid", path, st.Flags)
+		}
+		if ro := st.Flags&unix.ST_RDONLY != 0; ro != wantReadonly {
+			t.Errorf("statfs(%q) read-only = %t, want %t", path, ro, wantReadonly)
+		}
+	}
+	out, err := executeCombinedOutput(conf, cs[0], nil, "/bin/sh", "-c",
+		`grep -F " $1 " /proc/mounts | grep -Eq ' ro(,| )' && touch "$1/overmount/file"`, "sh", tree)
+	if err != nil {
+		t.Errorf("checking container mounts: %v, output: %s", err, out)
+	}
+	out, status, err := executeCombinedOutputWithStatus(conf, cs[0], nil, "/bin/touch", filepath.Join(tree, "inherited", "file"))
+	if err != nil || status == 0 || !strings.Contains(string(out), "Read-only file system") {
+		t.Errorf("touch in inherited rro mount: status %d, err %v, output %q, want EROFS", status, err, out)
+	}
+}
+
 func TestIDMappedMount(t *testing.T) {
 	for name, conf := range configs(t, false /* noOverlay */) {
 		t.Run(name, func(t *testing.T) {
@@ -3724,6 +2959,11 @@ func TestIDMappedMount(t *testing.T) {
 				t.Fatalf("error creating container: %v", err)
 			}
 			defer c.Destroy()
+			select {
+			case <-c.goferRPCDone:
+			default:
+				t.Errorf("New returned before the gofer was done with gofer-to-host RPCs")
+			}
 			if err := c.Start(conf); err != nil {
 				t.Fatalf("error starting container: %v", err)
 			}
@@ -3910,6 +3150,16 @@ func TestIDMappedMountFlags(t *testing.T) {
 				t.Fatalf("os.MkdirAll() failed: %v", err)
 			}
 
+			// ID-mapped rbinds also apply host mount flags to inherited mounts.
+			inherited := filepath.Join(dir1, "inherited")
+			if err := os.Mkdir(inherited, 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := unix.Mount("tmpfs", inherited, "tmpfs", 0, ""); err != nil {
+				t.Fatal(err)
+			}
+			defer unix.Unmount(inherited, unix.MNT_DETACH)
+
 			// Create a file in dir1 owned by 0:0 and a script/binary
 			testFilePath1 := filepath.Join(dir1, "test-file")
 			f, err := os.OpenFile(testFilePath1, os.O_RDONLY|os.O_CREATE, 0644)
@@ -3937,8 +3187,7 @@ func TestIDMappedMountFlags(t *testing.T) {
 			f.Close()
 
 			spec, _ := sleepSpecConf(t)
-			// Test with two mounts, since nodiratime and relatime are mutually exclusive.
-			spec.Mounts = append(spec.Mounts, specs.Mount{
+			plain := specs.Mount{
 				Destination: dir1,
 				Source:      dir1,
 				Type:        "bind",
@@ -3953,8 +3202,8 @@ func TestIDMappedMountFlags(t *testing.T) {
 					HostID:      0,
 					Size:        1,
 				}},
-			})
-			spec.Mounts = append(spec.Mounts, specs.Mount{
+			}
+			spec.Mounts = append(spec.Mounts, plain, specs.Mount{
 				Destination: dir2,
 				Source:      dir2,
 				Type:        "bind",
@@ -3970,6 +3219,46 @@ func TestIDMappedMountFlags(t *testing.T) {
 					Size:        1,
 				}},
 			})
+			rro := plain
+			rro.Destination = t.TempDir()
+			rro.Options = []string{"rbind", "idmap", "rro", "noexec"}
+			child := filepath.Join(inherited, "child")
+			if err := os.Mkdir(filepath.Join(inherited, "overmount"), 0755); err != nil {
+				t.Fatal(err)
+			}
+			overmount := filepath.Join(rro.Destination, "inherited", "overmount")
+			spec.Mounts = append(spec.Mounts, rro,
+				// Plain ro permits a new mountpoint in the inherited submount.
+				specs.Mount{Destination: child, Source: dir2, Type: "bind", Options: []string{"bind", "rw"}},
+				// An explicit mount on an rro tree keeps its own flags.
+				specs.Mount{Destination: overmount, Source: dir2, Type: "bind", Options: []string{"bind", "rw", "relatime"}},
+			)
+
+			// An explicit atime option replaces the atime mode of the source mount.
+			atimeMounts := []struct {
+				name        string
+				sourceFlags uintptr
+				option      string
+				want        int64
+			}{
+				{name: "relatime-over-noatime", sourceFlags: unix.MS_NOATIME, option: "relatime", want: unix.ST_RELATIME},
+				{name: "strictatime-over-relatime", sourceFlags: unix.MS_RELATIME, option: "strictatime", want: 0},
+			}
+			for _, am := range atimeMounts {
+				src := filepath.Join(dir, am.name)
+				if err := os.Mkdir(src, 0755); err != nil {
+					t.Fatal(err)
+				}
+				if err := unix.Mount("tmpfs", src, "tmpfs", am.sourceFlags, ""); err != nil {
+					t.Fatal(err)
+				}
+				defer unix.Unmount(src, unix.MNT_DETACH)
+				m := plain
+				m.Destination = src
+				m.Source = src
+				m.Options = []string{"bind", "idmap", am.option}
+				spec.Mounts = append(spec.Mounts, m)
+			}
 			spec.Root.Readonly = false
 
 			_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
@@ -4038,11 +3327,38 @@ func TestIDMappedMountFlags(t *testing.T) {
 			}
 
 			verifyMountinfo(dir1, []string{"ro", "noexec", "noatime", "nodiratime"})
+			goferRoot := fmt.Sprintf("/proc/%d/root", c.GoferPid.Load())
+			var st unix.Statfs_t
+			if err := unix.Statfs(filepath.Join(goferRoot, inherited), &st); err != nil {
+				t.Fatal(err)
+			}
+			const want = unix.ST_RDONLY | unix.ST_NOEXEC | unix.ST_NOSUID | unix.ST_NODEV
+			if st.Flags&want != want {
+				t.Errorf("inherited mount flags %#x, want ro, noexec, nosuid and nodev", st.Flags)
+			}
 			mnt2Want := []string{"rw", "relatime"}
 			if strings.Contains(name, "-overlay") {
 				mnt2Want = []string{"ro", "relatime"}
 			}
 			verifyMountinfo(dir2, mnt2Want)
+			verifyMountinfo(child, []string{"ro", "noexec"})
+			verifyMountinfo(rro.Destination, []string{"ro"})
+			verifyMountinfo(filepath.Join(rro.Destination, "inherited"), []string{"ro", "noexec", "nosuid", "nodev"})
+			verifyMountinfo(overmount, mnt2Want)
+			if err := unix.Statfs(filepath.Join(goferRoot, overmount), &st); err != nil {
+				t.Fatal(err)
+			}
+			if st.Flags&unix.ST_NOEXEC != 0 {
+				t.Errorf("explicit overmount inherited noexec from its rro parent")
+			}
+			for _, am := range atimeMounts {
+				if err := unix.Statfs(filepath.Join(goferRoot, dir, am.name), &st); err != nil {
+					t.Fatal(err)
+				}
+				if got := st.Flags & (unix.ST_NOATIME | unix.ST_RELATIME); got != am.want {
+					t.Errorf("%s: atime statfs flags %#x, want %#x", am.name, got, am.want)
+				}
+			}
 		})
 	}
 }
@@ -4277,6 +3593,11 @@ func TestUIDMap(t *testing.T) {
 			testFile := path.Join(testDir, "testfile")
 
 			spec := testutil.NewSpecWithArgs("touch", "/tmp/testfile")
+			// This test supplies its own writable /tmp. Remove the helper's
+			// temporary-directory bind, which /tmp would hide when TmpDir is below it.
+			spec.Mounts = slices.DeleteFunc(spec.Mounts, func(m specs.Mount) bool {
+				return m.Destination == testutil.TmpDir()
+			})
 			uid := os.Getuid()
 			gid := os.Getgid()
 			spec.Linux = &specs.Linux{
@@ -4535,6 +3856,272 @@ func TestUserLog(t *testing.T) {
 	}
 }
 
+// TestOCISeccompErrnoRet checks that an OCI seccomp profile's `errnoRet` is
+// honored end-to-end: the errno the application observes must be the one
+// named in the profile, and a rule that omits `errnoRet` must still default
+// to EPERM. This is the pattern glibc >= 2.34 relies on to fall back from
+// clone3(2) to clone(2): it only does so when clone3 fails with ENOSYS.
+// See gvisor.dev/issue/14688.
+func TestOCISeccompErrnoRet(t *testing.T) {
+	app, err := testutil.FindFile("test/cmd/test_app/test_app")
+	if err != nil {
+		t.Fatal("error finding test_app:", err)
+	}
+
+	spec, conf := sleepSpecConf(t)
+
+	// getsid(2) and getpgid(2) are both fully implemented by the sentry and
+	// are not on the Go runtime's startup path, so the only way test_app can
+	// observe a failure for either is through the seccomp filter below.
+	enosys := uint(unix.ENOSYS)
+	spec.Linux = &specs.Linux{
+		Seccomp: &specs.LinuxSeccomp{
+			DefaultAction: specs.ActAllow,
+			Syscalls: []specs.LinuxSyscall{
+				{
+					Names:    []string{"getsid"},
+					Action:   specs.ActErrno,
+					ErrnoRet: &enosys,
+				},
+				{
+					// No ErrnoRet: must default to EPERM, like runc.
+					Names:  []string{"getpgid"},
+					Action: specs.ActErrno,
+				},
+				{
+					// The action depends on the first argument.
+					Names:    []string{"getpriority"},
+					Action:   specs.ActErrno,
+					ErrnoRet: &enosys,
+					Args:     []specs.LinuxSeccompArg{{Index: 0, Value: unix.PRIO_PGRP, Op: specs.OpEqualTo}},
+				},
+			},
+		},
+	}
+
+	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("error setting up container: %v", err)
+	}
+	defer cleanup()
+
+	args := Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir,
+	}
+	cont, err := New(conf, args)
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	defer cont.Destroy()
+	if err := cont.Start(conf); err != nil {
+		t.Fatalf("error starting container: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		sysno int
+		args  []string
+		want  string
+	}{
+		{name: "errno_ret_honored", sysno: unix.SYS_GETSID, want: fmt.Sprintf("failed: %v", unix.ENOSYS)},
+		{name: "no_errno_ret_defaults_to_eperm", sysno: unix.SYS_GETPGID, want: fmt.Sprintf("failed: %v", unix.EPERM)},
+		{name: "args_match", sysno: unix.SYS_GETPRIORITY, args: []string{strconv.Itoa(unix.PRIO_PGRP), "0", "0"}, want: fmt.Sprintf("failed: %v", unix.ENOSYS)},
+		{name: "args_no_match", sysno: unix.SYS_GETPRIORITY, args: []string{strconv.Itoa(unix.PRIO_PROCESS), "0", "0"}, want: "success"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// test_app's "syscall" subcommand always exits 0; it prints the
+			// result it observed, which is what we assert on.
+			args := append([]string{"syscall", "--syscall=" + strconv.Itoa(tc.sysno)}, tc.args...)
+			out, err := executeCombinedOutput(conf, cont, nil, app, args...)
+			if err != nil {
+				t.Fatalf("error executing test_app: %v", err)
+			}
+			if !strings.Contains(string(out), tc.want) {
+				t.Errorf("syscall(%d) output %q does not contain %q", tc.sysno, out, tc.want)
+			}
+		})
+	}
+}
+
+// TestOCISeccompRestore checks that the OCI seccomp profile still
+// applies post-restore.
+func TestOCISeccompRestore(t *testing.T) {
+	app, err := testutil.FindFile("test/cmd/test_app/test_app")
+	if err != nil {
+		t.Fatal("error finding test_app:", err)
+	}
+	dir, err := os.MkdirTemp(testutil.TmpDir(), "seccomp-restore")
+	if err != nil {
+		t.Fatalf("os.MkdirTemp failed: %v", err)
+	}
+	defer os.RemoveAll(dir)
+	if err := os.Chmod(dir, 0777); err != nil {
+		t.Fatalf("error chmoding dir: %v", err)
+	}
+	imageDir := filepath.Join(dir, "image")
+	if err := os.Mkdir(imageDir, 0777); err != nil {
+		t.Fatalf("error creating image dir: %v", err)
+	}
+	outDir := filepath.Join(dir, "out")
+	if err := os.Mkdir(outDir, 0777); err != nil {
+		t.Fatalf("error creating output dir: %v", err)
+	}
+	script := fmt.Sprintf(`probe() {
+	{ %[1]s syscall --syscall=%[2]d; %[1]s syscall --syscall=%[3]d %[4]d 0 0; %[1]s syscall --syscall=%[3]d %[5]d 0 0; } > "$1.tmp"
+	mv "$1.tmp" "$1"
+}
+probe %[6]s/before
+while [ ! -e %[6]s/restored ]; do sleep 0.1; done
+probe %[6]s/after`, app, unix.SYS_GETSID, unix.SYS_GETPRIORITY, unix.PRIO_PGRP, unix.PRIO_PROCESS, outDir)
+	spec := testutil.NewSpecWithArgs("/bin/sh", "-c", script)
+	spec.Mounts = []specs.Mount{{
+		Type:        "bind",
+		Destination: outDir,
+		Source:      outDir,
+	}}
+	enosys := uint(unix.ENOSYS)
+	spec.Linux = &specs.Linux{
+		Seccomp: &specs.LinuxSeccomp{
+			DefaultAction: specs.ActAllow,
+			Syscalls: []specs.LinuxSyscall{
+				{
+					Names:    []string{"getsid"},
+					Action:   specs.ActErrno,
+					ErrnoRet: &enosys,
+				},
+				{
+					Names:    []string{"getpriority"},
+					Action:   specs.ActErrno,
+					ErrnoRet: &enosys,
+					Args:     []specs.LinuxSeccompArg{{Index: 0, Value: unix.PRIO_PGRP, Op: specs.OpEqualTo}},
+				},
+			},
+		},
+	}
+	conf := testutil.TestConfig(t)
+	conf.OCISeccomp = true
+	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("error setting up container: %v", err)
+	}
+	defer cleanup()
+
+	want := []string{
+		fmt.Sprintf("failed: %v", unix.ENOSYS),
+		fmt.Sprintf("failed: %v", unix.ENOSYS),
+		"success",
+	}
+	checkOutput := func(name string) {
+		t.Helper()
+		if err := testutil.Poll(func() error {
+			got, err := os.ReadFile(filepath.Join(outDir, name))
+			if err != nil {
+				return err
+			}
+			lines := strings.Split(strings.TrimSuffix(string(got), "\n"), "\n")
+			if len(lines) != len(want) {
+				return &backoff.PermanentError{Err: fmt.Errorf("%s: got %q, want %d lines", name, got, len(want))}
+			}
+			for i, line := range lines {
+				if !strings.HasSuffix(line, want[i]) {
+					return &backoff.PermanentError{Err: fmt.Errorf("%s line %d: got %q, want suffix %q", name, i, line, want[i])}
+				}
+			}
+			return nil
+		}, 30*time.Second); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cont, err := New(conf, Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir,
+	})
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	defer cont.Destroy()
+	if err := cont.Start(conf); err != nil {
+		t.Fatalf("error starting container: %v", err)
+	}
+	checkOutput("before")
+	if err := cont.Checkpoint(conf, imageDir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelDefault}); err != nil {
+		t.Fatalf("error checkpointing container: %v", err)
+	}
+	cont.Destroy()
+
+	contRestore, err := New(conf, Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir,
+	})
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	defer contRestore.Destroy()
+	if err := contRestore.Restore(conf, imageDir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+		t.Fatalf("error restoring container: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(outDir, "restored"), nil, 0666); err != nil {
+		t.Fatalf("error creating restore marker: %v", err)
+	}
+	checkOutput("after")
+}
+
+// TestOCISeccompKillProcess checks that an OCI seccomp profile can kill the
+// process that makes a syscall.
+func TestOCISeccompKillProcess(t *testing.T) {
+	app, err := testutil.FindFile("test/cmd/test_app/test_app")
+	if err != nil {
+		t.Fatal("error finding test_app:", err)
+	}
+
+	spec, conf := sleepSpecConf(t)
+	conf.OCISeccomp = true
+	spec.Linux = &specs.Linux{
+		Seccomp: &specs.LinuxSeccomp{
+			DefaultAction: specs.ActAllow,
+			Syscalls: []specs.LinuxSyscall{
+				{
+					Names:  []string{"getsid"},
+					Action: specs.ActKillProcess,
+				},
+			},
+		},
+	}
+
+	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("error setting up container: %v", err)
+	}
+	defer cleanup()
+
+	args := Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir,
+	}
+	cont, err := New(conf, args)
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	defer cont.Destroy()
+	if err := cont.Start(conf); err != nil {
+		t.Fatalf("error starting container: %v", err)
+	}
+
+	ws, err := execute(conf, cont, app, "syscall", "--syscall="+strconv.Itoa(unix.SYS_GETSID))
+	if err != nil {
+		t.Fatalf("error executing test_app: %v", err)
+	}
+	if !ws.Signaled() || ws.Signal() != unix.SIGSYS {
+		t.Errorf("test_app wait status: got %#x, want killed by SIGSYS", uint32(ws))
+	}
+}
+
 func TestWaitOnExitedSandbox(t *testing.T) {
 	for name, conf := range configs(t, false /* noOverlay */) {
 		t.Run(name, func(t *testing.T) {
@@ -4652,6 +4239,54 @@ func TestSignalCreated(t *testing.T) {
 	}
 }
 
+// TestStateNonLeaderExec verifies that a container whose init process
+// continuously execs from non-leader threads is never reported Stopped.
+// During such an execve the old thread group leader exits before the execing
+// thread is promoted in its place; the leader alone must not be used as a
+// liveness signal. A single transient "stopped" answer from `runsc state` is
+// treated as terminal by container shims, permanently wedging teardown.
+func TestStateNonLeaderExec(t *testing.T) {
+	app, err := testutil.FindFile("test/cmd/test_app/test_app")
+	if err != nil {
+		t.Fatal("error finding test_app:", err)
+	}
+	spec := testutil.NewSpecWithArgs(app, "exec-from-thread")
+	conf := testutil.TestConfig(t)
+	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("error setting up container: %v", err)
+	}
+	defer cleanup()
+
+	args := Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir,
+	}
+	c, err := New(conf, args)
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	defer c.Destroy()
+	if err := c.Start(conf); err != nil {
+		t.Fatalf("error starting container: %v", err)
+	}
+
+	// Poll state the same way `runsc state` does (Load + CheckStopped) while
+	// init re-execs from non-leader threads, and verify the container is
+	// never reported Stopped.
+	polls := 0
+	for start := time.Now(); time.Since(start) < 10*time.Second; polls++ {
+		cLoaded, err := Load(conf.RootDir, FullID{ContainerID: args.ID}, LoadOpts{})
+		if err != nil {
+			t.Fatalf("error loading container after %d polls: %v", polls, err)
+		}
+		if cLoaded.Status == Stopped {
+			t.Fatalf("container transiently reported Stopped after %d polls while init is alive", polls)
+		}
+	}
+}
+
 // TestDestroyStarting attempts to force a race between start and destroy.
 func TestDestroyStarting(t *testing.T) {
 	for i := 0; i < 10; i++ {
@@ -4699,21 +4334,69 @@ func TestDestroyStarting(t *testing.T) {
 }
 
 func TestCreateWorkingDir(t *testing.T) {
-	for name, conf := range configs(t, false /* noOverlay */) {
-		t.Run(name, func(t *testing.T) {
-			tmpDir, err := os.MkdirTemp(testutil.TmpDir(), "cwd-create")
-			if err != nil {
-				t.Fatalf("os.MkdirTemp() failed: %v", err)
-			}
-			dir := path.Join(tmpDir, "new/working/dir")
+	for _, tc := range []struct {
+		name    string
+		cwd     string
+		wantCwd string
+		pathLen int
+		wantErr string
+	}{
+		{name: "MissingDirectory", cwd: "new/working/dir", wantCwd: "new/working/dir"},
+		{name: "TrailingSlash", cwd: "new/working/dir/", wantCwd: "new/working/dir"},
+		{name: "RepeatedSeparators", cwd: "new//working///dir///", wantCwd: "new/working/dir"},
+		{name: "TrailingDot", cwd: "new/working/dir/.", wantCwd: "new/working/dir"},
+		{name: "DotDotAfterMissingComponent", cwd: "new/../wanted", wantCwd: "wanted"},
+		{name: "SymlinkDotDotExistingTarget", cwd: "link/../existing", wantCwd: "target/existing"},
+		{name: "SymlinkDotDotMissingTarget", cwd: "link/../missing/child", wantCwd: "target/missing/child"},
+		{name: "FileBeforeDotDot", cwd: "file/../wanted", wantErr: "not a directory"},
+		{name: "FileAfterDotDot", cwd: "new/../file", wantErr: "file exists"},
+		{name: "DanglingSymlink", cwd: "dangling", wantErr: "file exists"},
+		{name: "PathAtLimit", cwd: "new", wantCwd: "new", pathLen: linux.PATH_MAX - 1},
+		{name: "PathBeyondLimit", cwd: "new", pathLen: linux.PATH_MAX, wantErr: "file name too long"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for name, conf := range configs(t, false /* noOverlay */) {
+				t.Run(name, func(t *testing.T) {
+					tmpDir, err := os.MkdirTemp(testutil.TmpDir(), "cwd-create")
+					if err != nil {
+						t.Fatalf("os.MkdirTemp() failed: %v", err)
+					}
+					t.Cleanup(func() { _ = os.RemoveAll(tmpDir) })
+					for _, dir := range []string{"target/child", "target/existing"} {
+						if err := os.MkdirAll(filepath.Join(tmpDir, dir), 0755); err != nil {
+							t.Fatal(err)
+						}
+					}
+					// Files at the lexical targets make incorrect path cleaning fail.
+					for _, file := range []string{"file", "existing", "missing"} {
+						if err := os.WriteFile(filepath.Join(tmpDir, file), nil, 0644); err != nil {
+							t.Fatal(err)
+						}
+					}
+					for link, target := range map[string]string{"link": "target/child", "dangling": "absent"} {
+						if err := os.Symlink(target, filepath.Join(tmpDir, link)); err != nil {
+							t.Fatal(err)
+						}
+					}
 
-			// touch will fail if the directory doesn't exist.
-			spec := testutil.NewSpecWithArgs("/bin/touch", path.Join(dir, "file"))
-			spec.Process.Cwd = dir
-			spec.Root.Readonly = true
-
-			if err := run(spec, conf); err != nil {
-				t.Fatalf("Error running container: %v", err)
+					spec := testutil.NewSpecWithArgs("/bin/sh", "-c", `test "$(pwd -P)" = "$1"`, "sh", filepath.Join(tmpDir, tc.wantCwd))
+					spec.Process.Cwd = tmpDir + "/" + tc.cwd
+					if tc.pathLen != 0 {
+						spec.Process.Cwd += strings.Repeat("/.", (tc.pathLen-len(spec.Process.Cwd))/2)
+						if len(spec.Process.Cwd) < tc.pathLen {
+							spec.Process.Cwd += "/"
+						}
+					}
+					spec.Root.Readonly = true
+					err = run(spec, conf)
+					if tc.wantErr != "" {
+						if err == nil || !strings.Contains(err.Error(), "failed to create process working directory") || !strings.Contains(err.Error(), tc.wantErr) {
+							t.Fatalf("run() = %v, want working-directory creation error containing %q", err, tc.wantErr)
+						}
+					} else if err != nil {
+						t.Fatalf("run() failed: %v", err)
+					}
+				})
 			}
 		})
 	}
@@ -5019,7 +4702,7 @@ func TestPGIDField(t *testing.T) {
 		t.Fatalf("error starting container: %v", err)
 	}
 
-	expectedPL := []*control.Process{
+	expectedPL := []*controlapi.Process{
 		newProcessBuilder().PID(1).PPID(0).PGID(1).Cmd("sleep").Process(),
 	}
 	if err := waitForProcessList(c, expectedPL); err != nil {
@@ -5145,6 +4828,60 @@ func TestRlimitsExec(t *testing.T) {
 	}
 	if want := "100\n"; string(got) != want {
 		t.Errorf("ulimit result, got: %q, want: %q", got, want)
+	}
+}
+
+// TestSpecMemoryLimitWithoutCgroup checks that `/proc/meminfo` reports the
+// memory limit of the spec when the sandbox has no cgroup.
+func TestSpecMemoryLimitWithoutCgroup(t *testing.T) {
+	const memLimit = 512 << 20
+	hostMem, err := hostos.TotalSystemMemory()
+	if err != nil {
+		t.Fatalf("cannot get host memory: %v", err)
+	}
+	if hostMem <= memLimit {
+		t.Skipf("host memory (%d bytes) is not above the limit (%d bytes)", hostMem, memLimit)
+	}
+
+	spec, conf := sleepSpecConf(t)
+	spec.Linux = &specs.Linux{
+		Resources: &specs.LinuxResources{
+			Memory: &specs.LinuxMemory{Limit: int64Ptr(memLimit)},
+		},
+	}
+	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("error setting up container: %v", err)
+	}
+	defer cleanup()
+
+	args := Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir,
+	}
+	cont, err := New(conf, args)
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	defer cont.Destroy()
+	if cont.Sandbox.CgroupJSON.Cgroup != nil {
+		t.Fatalf("sandbox has a cgroup")
+	}
+	if err := cont.Start(conf); err != nil {
+		t.Fatalf("error starting container: %v", err)
+	}
+
+	out, err := executeCombinedOutput(conf, cont, nil, "/bin/grep", "MemTotal:", "/proc/meminfo")
+	if err != nil {
+		t.Fatalf("cannot read /proc/meminfo: %v, output: %s", err, out)
+	}
+	var memTotalKB uint64
+	if _, err := fmt.Sscanf(string(out), "MemTotal: %d kB", &memTotalKB); err != nil {
+		t.Fatalf("cannot parse %q: %v", out, err)
+	}
+	if got, want := memTotalKB, uint64(memLimit/1024); got != want {
+		t.Errorf("MemTotal is %d kB, expected %d kB", got, want)
 	}
 }
 
@@ -5278,7 +5015,7 @@ func TestUsageFD(t *testing.T) {
 	}
 	defer cont2.Destroy()
 
-	if err := cont2.Restore(conf, dir, false /* direct */, false /* background */, nil /* networkArgs */); err != nil {
+	if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
 		t.Fatalf("error restoring container: %v", err)
 	}
 
@@ -5332,6 +5069,39 @@ func TestProfile(t *testing.T) {
 	}
 }
 
+// TestGCTrace checks that --gctrace writes Sentry GC trace lines to
+// --panic-log.
+func TestGCTrace(t *testing.T) {
+	spec := testutil.NewSpecWithArgs("/bin/bash", "-c", "true")
+	conf := testutil.TestConfig(t)
+	conf.GCTrace = 1
+	conf.PanicLog = filepath.Join(t.TempDir(), "panic.log")
+
+	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("SetupContainer() failed: %v", err)
+	}
+	defer cleanup()
+
+	args := Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir,
+		Attached:  true,
+	}
+	if _, err := Run(conf, args); err != nil {
+		t.Fatalf("Run() failed: %v", err)
+	}
+
+	got, err := os.ReadFile(conf.PanicLog)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) failed: %v", conf.PanicLog, err)
+	}
+	if !strings.Contains(string(got), "gc 1 @") {
+		t.Errorf("os.ReadFile(%q) missing initial gc 1 trace line:\n%s", conf.PanicLog, got)
+	}
+}
+
 // TestProfileLive checks that live CPU and Heap profiling on a running sandbox.
 func TestProfileLive(t *testing.T) {
 	spec, conf := sleepSpecConf(t)
@@ -5356,7 +5126,7 @@ func TestProfileLive(t *testing.T) {
 		t.Fatalf("error starting container: %v", err)
 	}
 
-	// Test live CPU profiling.
+	// Test live CPU profiling (runsc profile cpu).
 	cpuFile, err := os.Create(filepath.Join(t.TempDir(), "live_cpu.pprof"))
 	if err != nil {
 		t.Fatalf("creating cpu file: %v", err)
@@ -5374,7 +5144,7 @@ func TestProfileLive(t *testing.T) {
 		t.Errorf("live CPU profile file is empty")
 	}
 
-	// Test live Heap profiling.
+	// Test live Heap profiling (runsc profile heap).
 	heapFile, err := os.Create(filepath.Join(t.TempDir(), "live_heap.pprof"))
 	if err != nil {
 		t.Fatalf("creating heap file: %v", err)
@@ -5390,6 +5160,78 @@ func TestProfileLive(t *testing.T) {
 	}
 	if fi.Size() == 0 {
 		t.Errorf("live Heap profile file is empty")
+	}
+
+	// Test live Goroutine profiling (runsc profile goroutine).
+	goroutineFile, err := os.Create(filepath.Join(t.TempDir(), "live_goroutine.txt"))
+	if err != nil {
+		t.Fatalf("creating goroutine file: %v", err)
+	}
+	defer goroutineFile.Close()
+
+	if err := cont.Sandbox.GoroutineProfile(goroutineFile); err != nil {
+		t.Fatalf("GoroutineProfile: %v", err)
+	}
+	fi, err = goroutineFile.Stat()
+	if err != nil {
+		t.Fatalf("stat goroutine file: %v", err)
+	}
+	if fi.Size() == 0 {
+		t.Errorf("live Goroutine profile file is empty")
+	}
+
+	// Test live Block profiling (runsc profile block).
+	blockFile, err := os.Create(filepath.Join(t.TempDir(), "live_block.pprof"))
+	if err != nil {
+		t.Fatalf("creating block file: %v", err)
+	}
+	defer blockFile.Close()
+
+	if err := cont.Sandbox.BlockProfile(blockFile, 500*time.Millisecond); err != nil {
+		t.Fatalf("BlockProfile: %v", err)
+	}
+	fi, err = blockFile.Stat()
+	if err != nil {
+		t.Fatalf("stat block file: %v", err)
+	}
+	if fi.Size() == 0 {
+		t.Errorf("live Block profile file is empty")
+	}
+
+	// Test live Mutex profiling (runsc profile mutex).
+	mutexFile, err := os.Create(filepath.Join(t.TempDir(), "live_mutex.pprof"))
+	if err != nil {
+		t.Fatalf("creating mutex file: %v", err)
+	}
+	defer mutexFile.Close()
+
+	if err := cont.Sandbox.MutexProfile(mutexFile, 500*time.Millisecond); err != nil {
+		t.Fatalf("MutexProfile: %v", err)
+	}
+	fi, err = mutexFile.Stat()
+	if err != nil {
+		t.Fatalf("stat mutex file: %v", err)
+	}
+	if fi.Size() == 0 {
+		t.Errorf("live Mutex profile file is empty")
+	}
+
+	// Test live Trace profiling (runsc profile trace).
+	traceFile, err := os.Create(filepath.Join(t.TempDir(), "live_trace.out"))
+	if err != nil {
+		t.Fatalf("creating trace file: %v", err)
+	}
+	defer traceFile.Close()
+
+	if err := cont.Sandbox.Trace(traceFile, 500*time.Millisecond); err != nil {
+		t.Fatalf("Trace: %v", err)
+	}
+	fi, err = traceFile.Stat()
+	if err != nil {
+		t.Fatalf("stat trace file: %v", err)
+	}
+	if fi.Size() == 0 {
+		t.Errorf("live Trace profile file is empty")
 	}
 }
 
@@ -5416,7 +5258,7 @@ func TestSaveSystemdCgroup(t *testing.T) {
 	defer cont.Destroy()
 
 	cont.CompatCgroup = cgroup.CgroupJSON{Cgroup: cgroup.CreateMockSystemdCgroup()}
-	if err := cont.Saver.lock(BlockAcquire); err != nil {
+	if err := cont.Saver.lock(); err != nil {
 		t.Fatalf("cannot lock container metadata file: %v", err)
 	}
 	if err := cont.saveLocked(); err != nil {
@@ -5524,7 +5366,57 @@ func TestFDPassingRun(t *testing.T) {
 		t.Fatalf("error creating pipes: %v", err)
 	}
 	defer cleanup()
+	testFDPassingRun(t, guestRead, hostWrite, hostRead, guestWrite)
+}
 
+// TestFDPassingRunOpenFlags passes FDs that have open flags which pipes from
+// pipe(2) do not have.
+func TestFDPassingRunOpenFlags(t *testing.T) {
+	const guestFlags = unix.O_DSYNC | unix.O_NOFOLLOW | unix.O_NOATIME | unix.O_SYNC
+	dir := t.TempDir()
+	guestRead, hostWrite, err := openFIFO(filepath.Join(dir, "host-to-guest"), guestFlags, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guestRead.Close()
+	defer hostWrite.Close()
+	hostRead, guestWrite, err := openFIFO(filepath.Join(dir, "guest-to-host"), 0, guestFlags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hostRead.Close()
+	defer guestWrite.Close()
+	testFDPassingRun(t, guestRead, hostWrite, hostRead, guestWrite)
+}
+
+// openFIFO creates a FIFO at `path` and returns its read end and write end.
+// Both ends are in blocking mode.
+func openFIFO(path string, readFlags, writeFlags int) (*os.File, *os.File, error) {
+	if err := unix.Mkfifo(path, 0600); err != nil {
+		return nil, nil, fmt.Errorf("cannot create FIFO: %w", err)
+	}
+	r, err := unix.Open(path, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC|readFlags, 0)
+	if err != nil {
+		return nil, nil, fmt.Errorf("cannot open read end of FIFO: %w", err)
+	}
+	read := os.NewFile(uintptr(r), path)
+	w, err := unix.Open(path, unix.O_WRONLY|unix.O_CLOEXEC|writeFlags, 0)
+	if err != nil {
+		read.Close()
+		return nil, nil, fmt.Errorf("cannot open write end of FIFO: %w", err)
+	}
+	write := os.NewFile(uintptr(w), path)
+	if err := unix.SetNonblock(r, false); err != nil {
+		read.Close()
+		write.Close()
+		return nil, nil, fmt.Errorf("cannot make read end of FIFO blocking: %w", err)
+	}
+	return read, write, nil
+}
+
+// testFDPassingRun starts a container with `guestRead` and `guestWrite`
+// passed to it, and checks that the container copies data between them.
+func testFDPassingRun(t *testing.T, guestRead, hostWrite, hostRead, guestWrite *os.File) {
 	// In the guest, read from the host and write the result back to the host.
 	conf := testutil.TestConfig(t)
 	cmd := fmt.Sprintf("cat /proc/self/fd/%d > /proc/self/fd/%d", int(guestRead.Fd()), int(guestWrite.Fd()))
@@ -5606,9 +5498,9 @@ func TestFDPassingExec(t *testing.T) {
 
 	// Prepare executing a command in the running container.
 	cmd := fmt.Sprintf("cat /proc/self/fd/%d > /proc/self/fd/%d", int(guestRead.Fd()), int(guestWrite.Fd()))
-	execArgs := &control.ExecArgs{
+	execArgs := &controlapi.ExecArgs{
 		Argv: []string{"/bin/bash", "-c", cmd},
-		FilePayload: control.NewFilePayload(map[int]*os.File{
+		FilePayload: controlapi.NewFilePayload(map[int]*os.File{
 			int(guestRead.Fd()):  guestRead,
 			int(guestWrite.Fd()): guestWrite,
 		}, nil),
@@ -5882,6 +5774,8 @@ find $dir -type l -o -type f | sort | xargs cat | md5sum`), 0755); err != nil {
 			name:    "image4",
 			options: "-E force-inode-compact -E noinline_data",
 		},
+		{name: "chunk-blockmap", options: "--chunksize=8192 -E force-inode-blockmap,force-inode-compact"},
+		{name: "chunk-indexes", options: "--chunksize=8192 -E force-chunk-indexes,force-inode-extended"},
 	}
 
 	var resultImages []erofsImageInfo
@@ -5939,7 +5833,7 @@ func TestMountEROFS(t *testing.T) {
 		t.Fatalf("error starting container: %v", err)
 	}
 
-	// When running this test inside a user namespace without host root mapped, like bazel is wont to
+	// When running this test inside a user namespace without host root mapped, as bazel tends to
 	// do, /bin/umount appears as a setuid binary owned by (host) overflow-uid inside the container,
 	// and thus would rob the execing process of its exalted (sandbox) root EUID. So we make a copy.
 	copiedUmount := filepath.Join(testutil.TmpDir(), "umount")
@@ -6030,8 +5924,8 @@ func TestMountEROFSConfig(t *testing.T) {
 }
 
 // createRootfsEROFS creates a rootfs directory and an EROFS rootfs image in
-// the directory dir.
-func createRootfsEROFS(dir string) (string, string, error) {
+// the directory dir, passing options to mkfs.erofs.
+func createRootfsEROFS(dir string, options ...string) (string, string, error) {
 	// Create a rootfs directory with busybox in root.
 	rootfsDir := filepath.Join(dir, "rootfs")
 	if err := os.Mkdir(rootfsDir, 0755); err != nil {
@@ -6041,7 +5935,7 @@ func createRootfsEROFS(dir string) (string, string, error) {
 	if err != nil {
 		return "", "", fmt.Errorf("busybox is not available: %v", err)
 	}
-	if err := testutil.Copy(busybox, filepath.Join(rootfsDir, "busybox")); err != nil {
+	if err := copyLoadedELF(busybox, filepath.Join(rootfsDir, "busybox")); err != nil {
 		return "", "", fmt.Errorf("failed to copy busybox: %v", err)
 	}
 
@@ -6056,11 +5950,31 @@ func createRootfsEROFS(dir string) (string, string, error) {
 
 	// Build the EROFS rootfs image.
 	rootfsImage := filepath.Join(dir, "rootfs.img")
-	if err := createImageEROFS(rootfsImage, rootfsDir, "-E noinline_data"); err != nil {
+	if err := createImageEROFS(rootfsImage, rootfsDir, options...); err != nil {
 		return "", "", fmt.Errorf("error creating EROFS image: %v", err)
 	}
 
 	return rootfsDir, rootfsImage, nil
+}
+
+// copyLoadedELF copies src to dst up to the end of its last loaded segment.
+func copyLoadedELF(src, dst string) error {
+	f, err := elf.Open(src)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	var end uint64
+	for _, prog := range f.Progs {
+		if prog.Type == elf.PT_LOAD {
+			end = max(end, prog.Off+prog.Filesz)
+		}
+	}
+	data, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(dst, data[:end], 0755)
 }
 
 // TestRootfsEROFS starts a container using an EROFS image as the rootfs and checks that
@@ -6086,13 +6000,14 @@ func TestRootfsEROFS(t *testing.T) {
 	if spec.Annotations == nil {
 		spec.Annotations = make(map[string]string)
 	}
-	spec.Annotations[boot.RootfsPrefix+"type"] = erofs.Name
-	spec.Annotations[boot.RootfsPrefix+"source"] = rootfsImage
+	spec.Annotations[sentryapi.RootfsPrefix+"type"] = erofs.Name
+	spec.Annotations[sentryapi.RootfsPrefix+"source"] = rootfsImage
 	// Disable the overlay, as we want to be sure that rootfs will always be
 	// shown as EROFS in mountinfo.
-	spec.Annotations[boot.RootfsPrefix+"overlay"] = config.NoOverlay.String()
+	spec.Annotations[sentryapi.RootfsPrefix+"overlay"] = config.NoOverlay.String()
 
 	conf := testutil.TestConfig(t)
+	conf.Overlay2.Set("all:self")
 	mountDir, err := os.MkdirTemp(testutil.TmpDir(), "mount_dir")
 	if err != nil {
 		t.Fatalf("os.MkdirTemp() failed: %v", err)
@@ -6103,7 +6018,7 @@ func TestRootfsEROFS(t *testing.T) {
 		// Case 1: EROFS rootfs without any other gofer mount.
 		nil,
 
-		// Case 2: EROFS rootfs with a LISAFS backed gofer mount.
+		// Case 2: EROFS rootfs with a lisafs mount that needs a filestore.
 		{
 			{
 				Type:        "bind",
@@ -6145,48 +6060,6 @@ func TestRootfsEROFS(t *testing.T) {
 		if ws.ExitStatus() != 0 {
 			t.Errorf("got exit status %v want %v", ws.ExitStatus(), 0)
 		}
-	}
-}
-
-// TestCheckpointRestoreEROFS does the checkpoint/restore test on each platform using
-// an EROFS image as the rootfs.
-func TestCheckpointRestoreEROFS(t *testing.T) {
-	// Skip this test if mkfs.erofs or busybox are not available.
-	skipIfNotAvailable(t, "mkfs.erofs", "busybox")
-
-	testDir, err := os.MkdirTemp(testutil.TmpDir(), "erofs_checkpoint_restore_test_")
-	if err != nil {
-		t.Fatalf("os.MkdirTemp() failed: %v", err)
-	}
-	defer os.RemoveAll(testDir)
-
-	rootfsDir, rootfsImage, err := createRootfsEROFS(testDir)
-	if err != nil {
-		t.Fatalf("failed to create EROFS rootfs image: %v", err)
-	}
-
-	// Skip overlay because test requires writing to host file.
-	for name, conf := range configs(t, true /* noOverlay */) {
-		t.Run(name, func(t *testing.T) {
-			testCheckpointRestore(t, conf, statefile.CompressionLevelDefault, func(script string) *specs.Spec {
-				spec := testutil.NewSpecWithArgs("/busybox", "sh", "-c", script)
-				spec.Root = &specs.Root{
-					Path:     rootfsDir,
-					Readonly: false,
-				}
-				if spec.Annotations == nil {
-					spec.Annotations = make(map[string]string)
-				}
-				spec.Annotations[boot.RootfsPrefix+"type"] = erofs.Name
-				spec.Annotations[boot.RootfsPrefix+"source"] = rootfsImage
-				// EROFS does not support creating synthetic directories yet, so let's add
-				// a writeable and savable overlay for rootfs, which allows the sentry to
-				// create the mount point for the bind mount of the temporary directory shared
-				// between host and test container.
-				spec.Annotations[boot.RootfsPrefix+"overlay"] = config.MemoryOverlay.String()
-				return spec
-			})
-		})
 	}
 }
 
@@ -6477,6 +6350,14 @@ func TestSpecValidation(t *testing.T) {
 			wantErr: "\"Annotations\" does not match across checkpoint restore",
 		},
 		{
+			name: "ProductNameAnnotationFail",
+			mutate: func(spec, restoreSpec *specs.Spec, _, _ string) {
+				spec.Annotations = map[string]string{specutils.AnnotationProductName: "checkpoint product"}
+				restoreSpec.Annotations = map[string]string{specutils.AnnotationProductName: "restore product"}
+			},
+			wantErr: "\"Annotations\" does not match across checkpoint restore",
+		},
+		{
 			name: "InternalAnnotationsSuccess",
 			mutate: func(spec, restoreSpec *specs.Spec, _, _ string) {
 				spec.Annotations = make(map[string]string)
@@ -6610,7 +6491,7 @@ func TestSpecValidation(t *testing.T) {
 			}
 			defer cont2.Destroy()
 
-			err = cont2.Restore(conf, dir, false /* direct */, false /* background */, nil /* networkArgs */)
+			err = cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */)
 			if err == nil {
 				if test.wantErr == "" {
 					return
@@ -6653,7 +6534,7 @@ func snapshotRootfsUpperLayer(conf *config.Config, spec *specs.Spec) (string, er
 		return "", fmt.Errorf("error starting container: %v", err)
 	}
 	// Exec the command in the container.
-	execArgs := &control.ExecArgs{
+	execArgs := &controlapi.ExecArgs{
 		Filename: app,
 		Argv:     []string{app, "fsTreeCreate", "--depth=3", "--file-per-level=2", "--file-size=1470", "--create-symlink", "--add-empty-files"},
 	}
@@ -7038,6 +6919,123 @@ func TestTarRootfsUpperLayerACL(t *testing.T) {
 	}
 }
 
+// TestTarRootfsUpperLayerSparse verifies that sparse regular files in the
+// overlay's tmpfs upper layer are serialized sparsely and restored without
+// materializing holes.
+func TestTarRootfsUpperLayerSparse(t *testing.T) {
+	conf := testutil.TestConfig(t)
+	conf.Overlay2.Set("root:memory")
+
+	spec, _ := sleepSpecConf(t)
+	spec.Root.Readonly = false
+
+	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("error setting up container: %v", err)
+	}
+	defer cleanup()
+
+	args := Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir,
+	}
+	cont, err := New(conf, args)
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	defer cont.Destroy()
+	if err := cont.Start(conf); err != nil {
+		t.Fatalf("error starting container: %v", err)
+	}
+
+	const (
+		sparsePath = "/sparse-test.bin"
+		sparseSize = 64 << 20 // 64 MiB
+	)
+	// Create a 64 MiB sparse file with a small write at 1 MiB.
+	cmd := fmt.Sprintf("dd if=/dev/zero of=%s bs=1 count=0 seek=%d && printf 'SPARSE_OK' | dd of=%s bs=1 seek=1048576 conv=notrunc", sparsePath, sparseSize, sparsePath)
+	if out, err := executeCombinedOutput(conf, cont, nil, "/bin/sh", "-c", cmd); err != nil {
+		t.Fatalf("error creating sparse file: %v, output: %s", err, out)
+	}
+
+	tarFile, err := os.CreateTemp(testutil.TmpDir(), "tarfile-sparse-*.tar")
+	if err != nil {
+		t.Fatalf("error creating temp file: %v", err)
+	}
+	defer os.Remove(tarFile.Name())
+	defer tarFile.Close()
+	if err := cont.TarRootfsUpperLayer(tarFile); err != nil {
+		t.Fatalf("error serializing rootfs upper layer to tar: %v", err)
+	}
+
+	st, err := os.Stat(tarFile.Name())
+	if err != nil {
+		t.Fatalf("error stating tar file: %v", err)
+	}
+	if st.Size() >= 4<<20 {
+		t.Fatalf("sparse tar archive size = %d bytes, want < 4 MiB for 64 MiB sparse file", st.Size())
+	}
+
+	if out, err := exec.Command("tar", "-tvf", tarFile.Name()).CombinedOutput(); err != nil {
+		t.Fatalf("tar -tvf failed: %v, output: %s", err, out)
+	} else if !strings.Contains(string(out), fmt.Sprintf(" %d ", sparseSize)) {
+		t.Errorf("tar -tvf output does not report logical size %d: %s", sparseSize, out)
+	}
+
+	// Restore into a new container and verify size and contents.
+	spec.Annotations[specutils.AnnotationRootfsUpperTar] = tarFile.Name()
+	conf.AllowRootfsTarAnnotation = true
+	_, bundleDir2, cleanup2, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("error setting up restored container: %v", err)
+	}
+	defer cleanup2()
+
+	args2 := Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir2,
+	}
+	newCont, err := New(conf, args2)
+	if err != nil {
+		t.Fatalf("error creating restored container: %v", err)
+	}
+	defer newCont.Destroy()
+	if err := newCont.Start(conf); err != nil {
+		t.Fatalf("error starting restored container: %v", err)
+	}
+
+	out, err := executeCombinedOutput(conf, newCont, nil, "/bin/sh", "-c",
+		fmt.Sprintf("stat -c %%s %s && dd if=%s bs=1 skip=1048576 count=9 2>/dev/null", sparsePath, sparsePath))
+	if err != nil {
+		t.Fatalf("error verifying restored sparse file: %v, output: %s", err, out)
+	}
+	wantOut := fmt.Sprintf("%d\nSPARSE_OK", sparseSize)
+	if strings.TrimSpace(string(out)) != wantOut {
+		t.Errorf("restored sparse file check = %q, want %q", string(out), wantOut)
+	}
+
+	// Verify that re-archiving the restored container stays sparse (confirming
+	// restore did not materialize the holes).
+	tarFile2, err := os.CreateTemp(testutil.TmpDir(), "tarfile-sparse-2-*.tar")
+	if err != nil {
+		t.Fatalf("error creating temp file: %v", err)
+	}
+	defer os.Remove(tarFile2.Name())
+	defer tarFile2.Close()
+	if err := newCont.TarRootfsUpperLayer(tarFile2); err != nil {
+		t.Fatalf("error re-serializing restored rootfs upper layer: %v", err)
+	}
+	st2, err := os.Stat(tarFile2.Name())
+	if err != nil {
+		t.Fatalf("error stating second tar file: %v", err)
+	}
+	if st2.Size() >= 4<<20 {
+		t.Errorf("re-archived sparse tar size = %d bytes, want < 4 MiB", st2.Size())
+	}
+}
+
 func TestSpecValidationIgnore(t *testing.T) {
 	conf := testutil.TestConfig(t)
 	if err := conf.RestoreSpecValidation.Set("ignore"); err != nil {
@@ -7139,67 +7137,121 @@ func TestSpecValidationForCapabilities(t *testing.T) {
 	}
 }
 
-func TestCheckpointResume(t *testing.T) {
-	for name, conf := range configs(t, true /* noOverlay */) {
-		t.Run(name, func(t *testing.T) {
-			dir, err := os.MkdirTemp(testutil.TmpDir(), "checkpoint-test")
-			if err != nil {
-				t.Fatalf("os.MkdirTemp failed: %v", err)
-			}
-			defer os.RemoveAll(dir)
-			if err := os.Chmod(dir, 0777); err != nil {
-				t.Fatalf("error chmoding file: %q, %v", dir, err)
-			}
-
-			outputPath := filepath.Join(dir, "output")
-			outputFile, err := createWriteableOutputFile(outputPath)
-			if err != nil {
-				t.Fatalf("error creating output file: %v", err)
-			}
-			defer outputFile.Close()
-
-			script := fmt.Sprintf("i=0; while true; do echo $i >> %q; sleep 1; i=$((i+1)); done", outputPath)
-			spec := testutil.NewSpecWithArgs("bash", "-c", script)
-			_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
-			if err != nil {
-				t.Fatalf("error setting up container: %v", err)
-			}
-			defer cleanup()
-
-			// Create and start the container.
-			args := Args{
-				ID:        testutil.RandomContainerID(),
-				Spec:      spec,
-				BundleDir: bundleDir,
-			}
-			cont, err := New(conf, args)
-			if err != nil {
-				t.Fatalf("error creating container: %v", err)
-			}
-			if err := cont.Start(conf); err != nil {
-				t.Fatalf("error starting container: %v", err)
-			}
-
-			// Wait until application has ran.
-			if err := waitForFileNotEmpty(outputFile); err != nil {
-				t.Fatalf("Failed to wait for output file: %v", err)
-			}
-
-			// Checkpoint running container; save state into new file.
-			if err := cont.Checkpoint(conf, dir, sandbox.CheckpointOpts{Resume: true}); err != nil {
-				t.Fatalf("error checkpointing container to empty file: %v", err)
-			}
-
-			if !cont.Sandbox.Checkpointed {
-				t.Fatalf("sandbox returned wrong value for Sandbox.Checkpointed, got: false, want: true")
-			}
-
-			if cont.Sandbox.Restored {
-				t.Fatalf("sandbox returned wrong value for Sandbox.Restored, got: true, want: false")
-			}
-			cont.Destroy()
-		})
+// TestSaveRestoreExecReconfigure checkpoints a sandbox twice with a
+// save/restore binary configured, and then checkpoints it again after a
+// restore. The hook configuration is stored in the kernel and outlives both a
+// single checkpoint and a restore, so every checkpoint must be able to
+// reconfigure it.
+func TestSaveRestoreExecReconfigure(t *testing.T) {
+	dir, err := os.MkdirTemp(testutil.TmpDir(), "checkpoint-test")
+	if err != nil {
+		t.Fatalf("os.MkdirTemp failed: %v", err)
 	}
+	defer os.RemoveAll(dir)
+	if err := os.Chmod(dir, 0777); err != nil {
+		t.Fatalf("error chmoding dir: %q, %v", dir, err)
+	}
+
+	// The hook records the mode it was invoked with so that the test can tell
+	// whether it ran on every checkpoint.
+	hookLog := filepath.Join(dir, "hook.log")
+	hookPath := filepath.Join(dir, "hook.sh")
+	hook := fmt.Sprintf("#!/bin/sh\necho ${GVISOR_SAVE_RESTORE_AUTO_EXEC_MODE} >> %q\n", hookLog)
+	if err := os.WriteFile(hookPath, []byte(hook), 0777); err != nil {
+		t.Fatalf("error writing hook: %v", err)
+	}
+	checkpointOpts := sandbox.CheckpointOpts{
+		Resume:                 true,
+		SaveRestoreExecArgv:    hookPath,
+		SaveRestoreExecTimeout: controlapi.DefaultSaveRestoreExecTimeout,
+	}
+	imageDir := func(name string) string {
+		path := filepath.Join(dir, name)
+		if err := os.Mkdir(path, 0777); err != nil {
+			t.Fatalf("error creating image dir: %v", err)
+		}
+		return path
+	}
+	wantHookLog := func(want string) {
+		if err := testutil.Poll(func() error {
+			got, err := os.ReadFile(hookLog)
+			if err != nil {
+				return err
+			}
+			if string(got) != want {
+				return fmt.Errorf("save/restore binary invocations: got %q, want %q", got, want)
+			}
+			return nil
+		}, 30*time.Second); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	spec, conf := sleepSpecConf(t)
+	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("error setting up container: %v", err)
+	}
+	defer cleanup()
+
+	args := Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir,
+	}
+	cont, err := New(conf, args)
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	defer cont.Destroy()
+	if err := cont.Start(conf); err != nil {
+		t.Fatalf("error starting container: %v", err)
+	}
+
+	checkpointOpts.SaveRestoreExecContainerID = cont.ID
+	var lastImage string
+	for i := 0; i < 2; i++ {
+		lastImage = imageDir(fmt.Sprintf("image%d", i))
+		if err := cont.Checkpoint(conf, lastImage, checkpointOpts); err != nil {
+			t.Fatalf("checkpoint %d failed: %v", i+1, err)
+		}
+		// Wait for the resume hook before starting another checkpoint so that
+		// the save and resume hooks cannot run concurrently.
+		wantHookLog(strings.Repeat("save\nresume\n", i+1))
+	}
+	cont.Destroy()
+
+	// Restore the last checkpoint and checkpoint it once more. The restored
+	// kernel still holds the configuration from before the checkpoint.
+	spec2, _ := sleepSpecConf(t)
+	_, bundleDir2, cleanup2, err := testutil.SetupContainer(spec2, conf)
+	if err != nil {
+		t.Fatalf("error setting up container: %v", err)
+	}
+	defer cleanup2()
+
+	cont2, err := New(conf, Args{
+		ID:        args.ID,
+		Spec:      spec2,
+		BundleDir: bundleDir2,
+	})
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	defer cont2.Destroy()
+	if err := cont2.Restore(conf, lastImage, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+		t.Fatalf("error restoring: %v", err)
+	}
+	// Restore does not wait for its hook to finish. Wait before starting another
+	// checkpoint so that the save and restore hooks cannot run concurrently.
+	if err := cont2.WaitRestore(); err != nil {
+		t.Fatalf("error waiting for restore: %v", err)
+	}
+	checkpointOpts.SaveRestoreExecContainerID = cont2.ID
+	if err := cont2.Checkpoint(conf, imageDir("image-restored"), checkpointOpts); err != nil {
+		t.Fatalf("checkpoint after restore failed: %v", err)
+	}
+	wantHookLog("save\nresume\nsave\nresume\nrestore\nsave\nresume\n")
 }
 
 func TestMarkerFile(t *testing.T) {
@@ -7365,5 +7417,299 @@ func TestReadFile(t *testing.T) {
 	}
 	if string(content3) != "inux" {
 		t.Errorf("Got %q (%d bytes), want 'inux' (4 bytes)", string(content3), len(content3))
+	}
+}
+
+// TestBindAtCleanup verifies that when creating a host socket fails after
+// bind(2), the gofer removes the socket and is not killed by its seccomp
+// filters.
+func TestBindAtCleanup(t *testing.T) {
+	app, err := testutil.FindFile("test/cmd/test_app/test_app")
+	if err != nil {
+		t.Fatalf("error finding test_app: %v", err)
+	}
+	hostDir, err := os.MkdirTemp(testutil.TmpDir(), "bind-at")
+	if err != nil {
+		t.Fatalf("os.MkdirTemp() failed: %v", err)
+	}
+	defer os.RemoveAll(hostDir)
+	if err := os.Chmod(hostDir, 0777); err != nil {
+		t.Fatalf("os.Chmod(%q) failed: %v", hostDir, err)
+	}
+
+	spec, conf := sleepSpecConf(t)
+	conf.DebugLog = filepath.Join(t.TempDir(), "runsc.log.%TIMESTAMP%.%COMMAND%.txt")
+	conf.DirectFS = true
+	conf.HostUDS = config.HostUDSCreate
+	if err := conf.Overlay2.Set("none"); err != nil {
+		t.Fatalf("Overlay2.Set(none) failed: %v", err)
+	}
+	spec.Mounts = slices.DeleteFunc(spec.Mounts, func(m specs.Mount) bool {
+		return m.Destination == testutil.TmpDir() || m.Destination == "/tmp"
+	})
+	spec.Mounts = append(spec.Mounts, specs.Mount{
+		Destination: "/tmp",
+		Source:      hostDir,
+		Type:        "bind",
+	})
+	// Map only UID and GID 0 so that fchown(2) in the gofer fails for UID 1
+	// after bind(2) has created the socket on the host.
+	spec.Linux = &specs.Linux{
+		Namespaces: []specs.LinuxNamespace{
+			{Type: specs.UserNamespace},
+			{Type: specs.PIDNamespace},
+			{Type: specs.MountNamespace},
+		},
+		UIDMappings: []specs.LinuxIDMapping{{
+			ContainerID: 0,
+			HostID:      uint32(os.Getuid()),
+			Size:        1,
+		}},
+		GIDMappings: []specs.LinuxIDMapping{{
+			ContainerID: 0,
+			HostID:      uint32(os.Getgid()),
+			Size:        1,
+		}},
+	}
+
+	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("error setting up container: %v", err)
+	}
+	defer cleanup()
+
+	c, err := New(conf, Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir,
+	})
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	defer c.Destroy()
+	if err := c.Start(conf); err != nil {
+		t.Fatalf("error starting container: %v", err)
+	}
+
+	pattern := strings.NewReplacer("%TIMESTAMP%", "*", "%COMMAND%", "gofer").Replace(conf.DebugLog)
+	logs, err := filepath.Glob(pattern)
+	if err != nil {
+		t.Fatalf("filepath.Glob(%q) failed: %v", pattern, err)
+	}
+	if len(logs) != 1 {
+		t.Fatalf("got log files %v for %q, want 1 file", logs, pattern)
+	}
+	t.Cleanup(func() {
+		if !t.Failed() {
+			return
+		}
+		if goferLog, err := os.ReadFile(logs[0]); err == nil {
+			t.Logf("gofer log %q:\n%s", logs[0], goferLog)
+		}
+	})
+	data, err := os.ReadFile(logs[0])
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) failed: %v", logs[0], err)
+	}
+	if !bytes.Contains(data, []byte("HostFS=none ")) {
+		t.Fatalf("gofer log %q does not show HostFS=none", logs[0])
+	}
+
+	// Run twice on the same path: the second run fails with EADDRINUSE if
+	// the first run left the socket behind, and with EIO if the gofer died.
+	wantErr := fmt.Sprintf("BindAndListen(%q) failed: %v", "/tmp/sock", unix.EINVAL)
+	for i := range 2 {
+		execFile, err := os.Open(app)
+		if err != nil {
+			t.Fatalf("os.Open(%q) failed: %v", app, err)
+		}
+		r, w, err := os.Pipe()
+		if err != nil {
+			execFile.Close()
+			t.Fatalf("os.Pipe() failed: %v", err)
+		}
+		type readResult struct {
+			out []byte
+			err error
+		}
+		readCh := make(chan readResult, 1)
+		go func() {
+			out, err := io.ReadAll(r)
+			readCh <- readResult{out: out, err: err}
+		}()
+		execArgs := &controlapi.ExecArgs{
+			Argv: []string{app, "fd_receiver", "--socket=/tmp/sock"},
+			KUID: 1,
+			KGID: 1,
+			FilePayload: controlapi.NewFilePayload(map[int]*os.File{
+				0: os.Stdin, 1: w, 2: w,
+			}, execFile),
+		}
+		ws, execErr := c.executeSync(conf, execArgs)
+		execFile.Close()
+		w.Close()
+		res := <-readCh
+		r.Close()
+		out, readErr := res.out, res.err
+		if execErr != nil {
+			t.Fatalf("attempt %d: executeSync failed: %v", i, execErr)
+		}
+		if readErr != nil {
+			t.Fatalf("attempt %d: io.ReadAll() failed: %v", i, readErr)
+		}
+		if !ws.Exited() {
+			t.Fatalf("attempt %d: fd_receiver did not exit normally (waitStatus=%#x): %s", i, ws, out)
+		}
+		if ws.ExitStatus() == 0 {
+			t.Fatalf("attempt %d: fd_receiver succeeded unexpectedly: %s", i, out)
+		}
+		if !strings.Contains(string(out), wantErr) {
+			t.Fatalf("attempt %d: got output %q, want %q", i, out, wantErr)
+		}
+		if _, err := os.Lstat(filepath.Join(hostDir, "sock")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("attempt %d: os.Lstat(sock) = %v, want not exist", i, err)
+		}
+	}
+}
+
+func TestCreateGoferProcessEROFSFiles(t *testing.T) {
+	dir := t.TempDir()
+	image := func(name string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(name), 0644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	c := &Container{Spec: &specs.Spec{
+		Root: &specs.Root{Path: dir},
+		Annotations: map[string]string{
+			sentryapi.RootfsPrefix + "source":  image("root"),
+			sentryapi.RootfsPrefix + "type":    erofs.Name,
+			sentryapi.RootfsPrefix + "overlay": config.MemoryOverlay.String(),
+		},
+		Mounts: []specs.Mount{
+			{Type: erofs.Name, Source: image("a"), Destination: "/a"},
+			{Type: "proc", Destination: "/proc"},
+			{Type: erofs.Name, Source: image("b"), Destination: "/b"},
+		},
+	}}
+	files, _, _, _, err := c.createGoferProcess(testutil.TestConfig(t), nil, &sentryapi.PodMountHints{}, false, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("createGoferProcess() failed: %v", err)
+	}
+	t.Cleanup(func() {
+		for _, f := range files {
+			_ = f.Close()
+		}
+	})
+	var got []string
+	for _, f := range files {
+		data, err := io.ReadAll(f)
+		if err != nil {
+			t.Fatalf("reading %q: %v", f.Name(), err)
+		}
+		got = append(got, string(data))
+	}
+	if want := []string{"root", "a", "b"}; !slices.Equal(got, want) {
+		t.Errorf("createGoferProcess() returned files %q, want %q", got, want)
+	}
+}
+
+func TestInitGoferConfsError(t *testing.T) {
+	var ovl config.Overlay2
+	if err := ovl.Set("all:self"); err != nil {
+		t.Fatalf("Overlay2.Set() failed: %v", err)
+	}
+	missing := filepath.Join(t.TempDir(), "missing")
+	c := &Container{Spec: &specs.Spec{
+		Root: &specs.Root{Path: t.TempDir()},
+		Mounts: []specs.Mount{
+			{Type: "bind", Source: t.TempDir(), Destination: "/a"},
+			{Type: "bind", Source: missing, Destination: "/b"},
+		},
+	}}
+	if err := c.initGoferConfs(ovl, &sentryapi.PodMountHints{}, nil); err == nil {
+		t.Fatalf("initGoferConfs() succeeded with a missing mount source")
+	}
+	if c.GoferMountConfs != nil {
+		t.Errorf("GoferMountConfs = %v after an error, want nil", c.GoferMountConfs)
+	}
+	if err := os.Mkdir(missing, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.initGoferConfs(ovl, &sentryapi.PodMountHints{}, nil); err != nil {
+		t.Fatalf("initGoferConfs() failed: %v", err)
+	}
+	if got, want := len(c.GoferMountConfs), 3; got != want {
+		t.Errorf("got %d gofer mount configs, want %d", got, want)
+	}
+}
+
+func TestInitGoferConfsSuppressDirectFS(t *testing.T) {
+	podSpec := &specs.Spec{
+		Annotations: map[string]string{
+			sentryapi.MountPrefix + "m1.source":   "/host/suppressed",
+			sentryapi.MountPrefix + "m1.type":     "bind",
+			sentryapi.MountPrefix + "m1.share":    "shared",
+			sentryapi.MountPrefix + "m1.directfs": "off",
+			sentryapi.MountPrefix + "m2.source":   "/host/default",
+			sentryapi.MountPrefix + "m2.type":     "bind",
+			sentryapi.MountPrefix + "m2.share":    "shared",
+		},
+	}
+	podHints, err := sentryapi.NewPodMountHints(podSpec)
+	if err != nil {
+		t.Fatalf("NewPodMountHints: %v", err)
+	}
+
+	// Child container spec has rootfs.directfs=off, but does not repeat the
+	// pod-level mount annotations.
+	childSpec := &specs.Spec{
+		Root: &specs.Root{Path: "/rootfs", Readonly: true},
+		Annotations: map[string]string{
+			sentryapi.RootfsPrefix + "source":   "/rootfs",
+			sentryapi.RootfsPrefix + "type":     "bind",
+			sentryapi.RootfsPrefix + "directfs": "off",
+		},
+		Mounts: []specs.Mount{
+			{Type: "bind", Source: "/host/suppressed", Destination: "/mnt/suppressed"},
+			{Type: "bind", Source: "/host/default", Destination: "/mnt/default"},
+			{Type: "bind", Source: "/host/unannotated", Destination: "/mnt/unannotated"},
+		},
+	}
+	rootfsHint, err := sentryapi.NewRootfsHint(childSpec)
+	if err != nil {
+		t.Fatalf("NewRootfsHint: %v", err)
+	}
+
+	c := &Container{Spec: childSpec}
+	if err := c.initGoferConfs(config.Overlay2{}, podHints, rootfsHint); err != nil {
+		t.Fatalf("initGoferConfs: %v", err)
+	}
+	want := []bool{true, true, false, false}
+	if len(c.GoferMountConfs) != len(want) {
+		t.Fatalf("len(GoferMountConfs) = %d, want %d (%+v)", len(c.GoferMountConfs), len(want), c.GoferMountConfs)
+	}
+	for i, w := range want {
+		if got := c.GoferMountConfs[i].SuppressDirectFS; got != w {
+			t.Errorf("GoferMountConfs[%d].SuppressDirectFS = %t, want %t", i, got, w)
+		}
+	}
+}
+
+// TestSubcontainerCgroupIgnored checks that --ignore-cgroups skips the
+// subcontainer cgroup.
+func TestSubcontainerCgroupIgnored(t *testing.T) {
+	spec := testutil.NewSpecWithArgs("true")
+	spec.Annotations = map[string]string{
+		specutils.ContainerdContainerTypeAnnotation: specutils.ContainerdContainerTypeContainer,
+		specutils.ContainerdSandboxIDAnnotation:     "sandbox",
+	}
+	spec.Linux = &specs.Linux{CgroupsPath: "/" + testutil.RandomID("ignored")}
+	c := &Container{ID: "sub"}
+	cg, err := c.setupCgroupForSubcontainer(&config.Config{IgnoreCgroups: true}, spec)
+	if cg != nil || err != nil {
+		t.Errorf("setupCgroupForSubcontainer with --ignore-cgroups: got (%v, %v), want (nil, nil)", cg, err)
 	}
 }

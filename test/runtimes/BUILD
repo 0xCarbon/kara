@@ -29,8 +29,7 @@ runtime_test(
 )
 
 runtime_test(
-    name = "php8.3.7",
-    exclude_file = "exclude/php8.3.7.csv",
+    name = "php8.5.11",
     lang = "php",
     shard_count = more_shards,
 )
@@ -46,5 +45,8 @@ bzl_library(
     name = "defs_bzl",
     srcs = ["defs.bzl"],
     visibility = ["//visibility:private"],
-    deps = ["//tools:defs_bzl"],
+    deps = [
+        "//tools:defs_bzl",
+        "@bazel_skylib//rules:native_binary",
+    ],
 )

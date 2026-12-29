@@ -13,10 +13,15 @@
 // limitations under the License.
 
 #include <linux/capability.h>
+#include <sched.h>
 #include <signal.h>
+#include <stdlib.h>
 #include <sys/ipc.h>
 #include <sys/sem.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <cerrno>
@@ -533,8 +538,16 @@ TEST(SemaphoreTest, SemCtlValAll) {
 }
 
 TEST(SemaphoreTest, SemCtlGetPid) {
-  AutoSem sem(semget(IPC_PRIVATE, 1, 0600 | IPC_CREAT));
+  AutoSem sem(semget(IPC_PRIVATE, 2, 0600 | IPC_CREAT));
   ASSERT_THAT(sem.get(), SyscallSucceeds());
+
+  // Waiting for zero records the caller on semaphore 1, even though its
+  // value does not change. Semaphore 0 has not had an operator yet.
+  struct sembuf wait_for_zero = {
+      .sem_num = 1, .sem_op = 0, .sem_flg = IPC_NOWAIT};
+  ASSERT_THAT(semop(sem.get(), &wait_for_zero, 1), SyscallSucceeds());
+  EXPECT_THAT(semctl(sem.get(), 1, GETPID), SyscallSucceedsWithValue(getpid()));
+  EXPECT_THAT(semctl(sem.get(), 0, GETPID), SyscallSucceedsWithValue(0));
 
   ASSERT_THAT(semctl(sem.get(), 0, SETVAL, 1), SyscallSucceeds());
   EXPECT_THAT(semctl(sem.get(), 0, GETPID), SyscallSucceedsWithValue(getpid()));
@@ -1027,6 +1040,24 @@ TEST(SemaphoreTest, SemInfo) {
   // semaem range from 0 to a random number. Since the numbers are always
   // non-negative, the test will not check the results of semusz and semaem.
   EXPECT_EQ(info.semvmx, kSemVmx);
+}
+
+TEST(SemaphoreTest, RemoveWithoutPermission) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+
+  AutoSem sem(semget(IPC_PRIVATE, 1, 0600));
+  ASSERT_THAT(sem.get(), SyscallSucceeds());
+  const uid_t other_uid = geteuid() == 0 ? 1 : 0;
+  ScopedThread t([&] {
+    // Change only this thread's credentials so the owner can remove the set.
+    ASSERT_THAT(syscall(SYS_setresuid, -1, other_uid, -1), SyscallSucceeds());
+    ASSERT_NO_ERRNO(SetCapability(CAP_SYS_ADMIN, false));
+    EXPECT_THAT(semctl(sem.get(), 0, IPC_RMID), SyscallFailsWithErrno(EPERM));
+  });
+
+  struct semid_ds ds = {};
+  EXPECT_THAT(semctl(sem.get(), 0, IPC_STAT, &ds), SyscallSucceeds());
+  // AutoSem's destructor checks that removal by the owner still succeeds.
 }
 
 TEST(SempahoreTest, RemoveNonExistentSemaphore) {

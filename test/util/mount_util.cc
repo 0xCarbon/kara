@@ -15,19 +15,27 @@
 #include "test/util/mount_util.h"
 
 #include <sys/syscall.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 #include <cerrno>
+#include <cstdint>
+#include <iostream>
+#include <ostream>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/strings/numbers.h"
+#include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/str_split.h"
 #include "absl/types/span.h"
+#include "test/util/fs_util.h"
+#include "test/util/logging.h"
 #include "test/util/posix_error.h"
+#include "test/util/test_util.h"
 
 namespace gvisor {
 namespace testing {
@@ -193,6 +201,7 @@ MountOptionals() {
     opt.shared = 0;
     opt.master = 0;
     opt.propagate_from = 0;
+    opt.unbindable = false;
     std::vector<std::string_view> tags = absl::StrSplit(e.optional, ' ');
 
     for (std::string_view tag : tags) {
@@ -211,6 +220,10 @@ MountOptionals() {
 PosixError ParseOptionalTag(std::string_view tag, MountOptional* opt) {
   std::vector<absl::string_view> key_value =
       absl::StrSplit(absl::string_view(tag.data(), tag.size()), ':');
+  if (key_value.size() == 1 && key_value[0] == "unbindable") {
+    opt->unbindable = true;
+    return PosixError(0);
+  }
   if (key_value.size() != 2) return PosixError(0);
   if (key_value[0] == "shared") {
     if (!absl::SimpleAtoi(key_value[1], &opt->shared))

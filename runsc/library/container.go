@@ -22,9 +22,9 @@ import (
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 
-	"gvisor.dev/gvisor/pkg/sentry/control"
+	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/state/statefile"
-	"gvisor.dev/gvisor/runsc/boot"
+	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/compat"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/container"
@@ -207,7 +207,11 @@ func (c *Container) restore(opts RestoreOptions) error {
 			return err
 		}
 	}
-	if err := c.cont.RestoreWithOptions(c.rt.conf, container.RestoreOptions{ImagePath: opts.ImagePath, Direct: opts.Direct, Background: opts.Background, IngressFile: opts.IngressFile}); err != nil {
+	directIO := sandbox.DirectIOOff
+	if opts.Direct {
+		directIO = sandbox.DirectIOOn
+	}
+	if err := c.cont.RestoreWithOptions(c.rt.conf, container.RestoreOptions{ImagePath: opts.ImagePath, DirectIO: directIO, Background: opts.Background, IngressFile: opts.IngressFile}); err != nil {
 		return fmt.Errorf("library: restoring container %q from %q: %w", c.cont.ID, opts.ImagePath, err)
 	}
 	return nil
@@ -268,9 +272,9 @@ func (c *Container) SignalProcessGroup(sig unix.Signal, pgid int32) error {
 func (c *Container) State() specs.State { return c.cont.State() }
 
 // Execute runs a new process inside the container and returns its (guest)
-// PID. args follow control.ExecArgs (the `runsc exec` surface); FDs set
+// PID. args follow controlapi.ExecArgs (the `runsc exec` surface); FDs set
 // there are donated into the sandbox and consumed on success.
-func (c *Container) Execute(args *control.ExecArgs) (int32, error) {
+func (c *Container) Execute(args *controlapi.ExecArgs) (int32, error) {
 	if args == nil {
 		return 0, fmt.Errorf("library: Execute requires arguments")
 	}
@@ -291,7 +295,7 @@ func (c *Container) Execute(args *control.ExecArgs) (int32, error) {
 
 // Event returns a usage snapshot of the container (memory, CPU time, PIDs):
 // one `runsc events --stats` payload.
-func (c *Container) Event() (*boot.EventOut, error) {
+func (c *Container) Event() (*sentryapi.EventOut, error) {
 	ev, err := c.cont.Event()
 	if err != nil {
 		return nil, fmt.Errorf("library: reading events of container %q: %w", c.cont.ID, err)
@@ -302,7 +306,7 @@ func (c *Container) Event() (*boot.EventOut, error) {
 // PortForward starts forwarding a container port over the UDS (or local
 // port) carried in opts.FilePayload to the `runsc portforward` surface. The
 // donated files are consumed on success and retained by the caller on error.
-func (c *Container) PortForward(opts *boot.PortForwardOpts) error {
+func (c *Container) PortForward(opts *sentryapi.PortForwardOpts) error {
 	if opts == nil {
 		return fmt.Errorf("library: PortForward requires options")
 	}

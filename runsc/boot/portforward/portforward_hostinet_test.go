@@ -15,7 +15,9 @@
 package portforward
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"net"
 	"slices"
 	"strings"
@@ -24,13 +26,13 @@ import (
 	"time"
 
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
-	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 )
 
 func TestLocalHostSocket(t *testing.T) {
-	ctx := contexttest.Context(t)
+	ctx := context.Background()
 	clientData := append(
 		[]byte("do what must be done\n"),
 		[]byte("do not hesitate\n")...,
@@ -84,6 +86,7 @@ func TestLocalHostSocket(t *testing.T) {
 		if err != nil {
 			t.Fatalf("could not create local host socket: %v", err)
 		}
+		defer sock.Close(ctx)
 		for i := 0; i < len(clientData); {
 			n, err := sock.Write(ctx, clientData[i:], nil)
 			if err != nil {
@@ -113,12 +116,105 @@ func TestLocalHostSocket(t *testing.T) {
 	}
 }
 
+// TestLocalHostSocketPartialWrite checks that a write too large for the socket
+// buffers is completed without resending data that was already written.
+func TestLocalHostSocketPartialWrite(t *testing.T) {
+	ctx := context.Background()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen failed: %v", err)
+	}
+	defer l.Close()
+
+	sock, err := NewHostInetConn(uint16(l.Addr().(*net.TCPAddr).Port))
+	if err != nil {
+		t.Fatalf("could not create local host socket: %v", err)
+	}
+	defer sock.Close(ctx)
+
+	peer, err := l.Accept()
+	if err != nil {
+		t.Fatalf("could not accept connection: %v", err)
+	}
+	defer peer.Close()
+
+	// Use small buffers so that the write below can only make partial
+	// progress before the socket returns EAGAIN. Enable TCP_NODELAY to avoid
+	// Nagle + delayed-ACK stalls when sending sub-MSS chunks over loopback.
+	sockFD := sock.(*hostInetConn).fd.FD()
+	if err := unix.SetsockoptInt(sockFD, unix.IPPROTO_TCP, unix.TCP_NODELAY, 1); err != nil {
+		t.Fatalf("could not set TCP_NODELAY: %v", err)
+	}
+	if err := peer.(*net.TCPConn).SetNoDelay(true); err != nil {
+		t.Fatalf("could not set peer TCP_NODELAY: %v", err)
+	}
+	if err := unix.SetsockoptInt(sockFD, unix.SOL_SOCKET, unix.SO_SNDBUF, 65536); err != nil {
+		t.Fatalf("could not set SO_SNDBUF: %v", err)
+	}
+	if err := peer.(*net.TCPConn).SetReadBuffer(65536); err != nil {
+		t.Fatalf("could not set SO_RCVBUF: %v", err)
+	}
+
+	// Each byte depends on its offset, so resent data shows up as a mismatch.
+	want := make([]byte, 1<<20)
+	for i := range want {
+		want[i] = byte(i % 251)
+	}
+
+	var (
+		writeN   int
+		writeErr error
+	)
+	cancel := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		writeN, writeErr = sock.Write(ctx, want, cancel)
+	}()
+	defer func() {
+		close(cancel)
+		<-done
+	}()
+
+	// Give the writer time to fill the buffers and block.
+	time.Sleep(100 * time.Millisecond)
+
+	got := make([]byte, len(want))
+	peer.SetReadDeadline(time.Now().Add(30 * time.Second))
+	if _, err := io.ReadFull(peer, got); err != nil {
+		t.Fatalf("could not read data: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		i := 0
+		for i < len(got) && got[i] == want[i] {
+			i++
+		}
+		t.Fatalf("data mismatch at offset %d: got %d, want %d", i, got[i], want[i])
+	}
+
+	<-done
+	if writeErr != nil {
+		t.Fatalf("Write failed: %v", writeErr)
+	}
+	if writeN != len(want) {
+		t.Errorf("Write returned %d, want %d", writeN, len(want))
+	}
+
+	// Nothing should follow the payload.
+	peer.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	if n, _ := peer.Read(make([]byte, 1)); n != 0 {
+		t.Errorf("got %d unexpected trailing bytes", n)
+	}
+}
+
 type netConnMockEndpoint struct {
 	conn net.Conn
 	mu   sync.Mutex
 }
 
 // read implements portforwarderTestHarness.read.
+//
+// +checklocksexclude:nc.mu
 func (nc *netConnMockEndpoint) read(n int) ([]byte, error) {
 	nc.mu.Lock()
 	defer nc.mu.Unlock()
@@ -133,6 +229,8 @@ func (nc *netConnMockEndpoint) read(n int) ([]byte, error) {
 }
 
 // write implements portforwarderTestHarness write.
+//
+// +checklocksexclude:nc.mu
 func (nc *netConnMockEndpoint) write(buf []byte) (int, error) {
 	nc.mu.Lock()
 	defer nc.mu.Unlock()
@@ -186,10 +284,7 @@ func TestHostInetProxy(t *testing.T) {
 func doHostinetTest(t *testing.T, name string, requests map[string]string) {
 	ctx := context.Background()
 	appEndpoint := newMockApplicationFDImpl()
-	client, err := newMockFileDescription(ctx, appEndpoint)
-	if err != nil {
-		t.Fatalf("newMockFileDescription: %v", err)
-	}
+	client := newMockFileDescriptionConn(t, ctx, appEndpoint)
 
 	l, err := net.Listen("tcp", ":0")
 	if err != nil {
@@ -202,9 +297,10 @@ func doHostinetTest(t *testing.T, name string, requests map[string]string) {
 		t.Fatalf("could not create local host socket: %v", err)
 	}
 
-	proxy := NewProxy(ProxyPair{To: sock, From: &fileDescriptionConn{file: client}}, name)
+	proxy := NewProxy(ProxyPair{To: sock, From: client}, name)
 
 	proxy.Start(ctx)
+	defer proxy.Close()
 
 	shim, err := l.Accept()
 	if err != nil {

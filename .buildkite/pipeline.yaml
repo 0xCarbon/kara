@@ -26,26 +26,37 @@ _templates:
   docker: &docker
     env:
       BUILDKITE_PIPELINE_INSTALL_RUNTIME: true
-  benchmarks: &benchmarks
+  benchmarks_env: &benchmarks_env
+    # BENCHMARKS_OFFICIAL is set from hooks/pre-command, based
+    # on whether this is executing on the master branch.
+    BENCHMARKS_DATASET: buildkite
+    BENCHMARKS_PROJECT: gvisor-benchmarks
+    BENCHMARKS_TABLE: benchmarks
+    BENCHMARKS_UPLOAD: true
+    BENCHMARKS_PLATFORMS: "kvm systrap"
+  benchmarks_base: &benchmarks_base
     timeout_in_minutes: 120
     retry:
-      automatic: false
+      automatic:
+        - exit_status: -1
+          limit: 2
     soft_fail: true
     if: build.branch == "master"
-    env:
-      # BENCHMARKS_OFFICIAL is set from hooks/pre-command, based
-      # on whether this is executing on the master branch.
-      BENCHMARKS_DATASET: buildkite
-      BENCHMARKS_PROJECT: gvisor-benchmarks
-      BENCHMARKS_TABLE: benchmarks
-      BENCHMARKS_UPLOAD: true
-      BENCHMARKS_PLATFORMS: "kvm systrap"
-      BUILDKITE_PIPELINE_INSTALL_RUNTIME: true
     agents:
       <<: *kvm_agents
       <<: *platform_specific_agents
       arch: "amd64"
       queue: "default"
+  benchmarks: &benchmarks
+    <<: *benchmarks_base
+    env:
+      <<: *benchmarks_env
+      BUILDKITE_PIPELINE_INSTALL_RUNTIME: true
+  benchmarks_nodocker: &benchmarks_nodocker
+    <<: *benchmarks_base
+    env:
+      <<: *benchmarks_env
+      BUILDKITE_PIPELINE_INSTALL_RUNTIME: false
   netstack_test: &netstack_test
     env:
       PACKAGES: >
@@ -68,15 +79,20 @@ env:
   # Optional filter for syscall tests.
   SYSCALL_TEST_FILTERS: ''
 
+priority: ${PRIORITY:-0}
 steps:
-  # Run basic smoke tests before preceding to other tests.
+  # PR builds run first-pass.yaml in a separate pipeline.
+  # For branch builds, make sure we run them here too.
   - <<: *common
-    <<: *source_test
-    label: ":fire: Smoke tests (AMD64)"
-    command: make smoke-tests
+    label: ":buildkite: Upload first-pass steps"
+    if: build.pull_request.id == null
+    command: buildkite-agent pipeline upload .buildkite/first-pass.yaml
     agents:
-      arch: "amd64"
       queue: "default"
+
+  # Run ARM64 smoke tests alongside the other tests. Ideally, this would run
+  # in first-pass.yaml with the AMD64 smoke tests, but ARM64 agent capacity is
+  # severely limited.
   - <<: *common
     <<: *source_test
     label: ":fire: Smoke tests (ARM64)"
@@ -84,14 +100,15 @@ steps:
     agents:
       arch: "arm64"
       queue: "arm64"
+
   - <<: *common
     <<: *source_test
-    env:
-      GLIBC_TUNABLES: glibc.pthread.rseq=0
-    label: ":fire: Smoke race tests"
-    command: make smoke-race-tests
+    label: ":soap: Lint (C++, ARM64)"
+    command: make lint-cc
     agents:
-      queue: "default"
+      arch: "arm64"
+      queue: "arm64"
+
   - <<: *common
     <<: *source_test
     label: ":speedboat: Compile runsc-plugin-stack (AMD64)"
@@ -117,6 +134,25 @@ steps:
     commands:
       - "make build TARGETS=//pkg/..."
       - "make build OPTIONS='--build_tag_filters=-network_plugins' TARGETS='//runsc/...'"
+    agents:
+      arch: "arm64"
+      queue: "arm64"
+
+  # Build the coverage-instrumented binaries (which are tagged `manual`).
+  - <<: *common
+    <<: *source_test
+    label: ":world_map: Build coverage binaries (AMD64)"
+    commands:
+      - "make build TARGETS='//runsc:runsc_coverage //runsc:runsc_race_coverage //runsc/cmd/sentry:gvisor_sentry_coverage //runsc/cmd/sentry:gvisor_sentry_race_coverage'"
+    agents:
+      arch: "amd64"
+      queue: "default"
+
+  - <<: *common
+    <<: *source_test
+    label: ":world_map: Build coverage binaries (ARM64)"
+    commands:
+      - "make build TARGETS='//runsc:runsc_coverage //runsc:runsc_race_coverage //runsc/cmd/sentry:gvisor_sentry_coverage //runsc/cmd/sentry:gvisor_sentry_race_coverage'"
     agents:
       arch: "arm64"
       queue: "arm64"
@@ -217,6 +253,7 @@ steps:
     retry:
       <<: *retry_settings
     label: ":screwdriver: GPU Tests"
+    parallelism: 2
     commands:
       - make sudo TARGETS=//tools/gpu:main ARGS="install --latest"
       - make gpu-all-tests
@@ -233,6 +270,7 @@ steps:
   - <<: *common
     <<: *gpu_test
     label: ":female_supervillain: COS GPU Tests"
+    parallelism: 2
     commands:
       - make cos-gpu-all-tests
     agents:
@@ -264,8 +302,7 @@ steps:
     <<: *source_test
     label: ":ship: Release tests"
     commands:
-      - make BAZEL_OPTIONS=--config=x86_64 artifacts/x86_64
-      - make BAZEL_OPTIONS=--config=aarch64 artifacts/aarch64
+      - make artifacts-all
       - make release
     agents:
       arch: "amd64"
@@ -276,6 +313,8 @@ steps:
   - <<: *common
     label: ":package: Staged binaries consistency check"
     if: build.env("STAGED_BINARIES") != null
+    env:
+      DOCKER_BUILD: "false"
     commands:
       - make staged-binaries-check
     agents:
@@ -316,27 +355,7 @@ steps:
       arch: "arm64"
       queue: "arm64"
 
-  - <<: *common
-    <<: *source_test
-    label: ":scroll: Governance file sync check"
-    command: make governance-check
-    agents:
-      arch: "amd64"
-
-  - <<: *common
-    <<: *source_test
-    label: ":scales: Dependency license check"
-    command: make license-check
-    agents:
-      arch: "amd64"
-
   # Basic unit tests.
-  - <<: *common
-    <<: *source_test
-    label: ":golang: Nogo tests"
-    command: make nogo-tests
-    agents:
-      queue: "default"
   - <<: *common
     <<: *source_test
     label: ":test_tube: Unit tests (cgroupv1)"
@@ -347,10 +366,9 @@ steps:
       queue: "cgroupv1"
   - <<: *common
     <<: *source_test
-    label: ":test_tube: Unit tests (cgroupv2)"
-    command: make unit-tests
+    label: ":lock: Unit tests (lockdep, AMD64)"
+    command: make BAZEL_OPTIONS=--config=lockdep unit-tests
     agents:
-      cgroup: "v2"
       arch: "amd64"
       queue: "default"
   - <<: *common
@@ -370,43 +388,56 @@ steps:
       cgroup: "v1"
       arch: "amd64"
       queue: "cgroupv1"
-  - <<: *common
-    <<: *docker
-    # This variant is not really a source test, but we annotate it as such to
-    # avoid running binary-only tests for all variants of cgroups. It is
-    # sufficient to run cgroupv2 variants only for source changes.
-    <<: *source_test
-    label: ":test_tube: Container tests (cgroupv2)"
-    command: make container-tests
-    agents:
-      <<: *kvm_agents
-      cgroup: "v2"
-      arch: "amd64"
-      queue: "default"
 
   # All system call tests.
   - <<: *common
-    label: ":toolbox: System call tests (AMD64)"
-    command: make BAZEL_OPTIONS=--test_tag_filters=-allsave,-runsc_slimvm syscall-tests
+    <<: *source_test
+    label: ":lock: System call tests (lockdep, AMD64)"
+    command: make BAZEL_OPTIONS=--config=lockdep OPTIONS=--config=syscalls-amd64-lockdep syscall-tests
     parallelism: 20
     agents:
-      <<: *platform_specific_agents
-      <<: *kvm_agents
       arch: "amd64"
       queue: "default"
   - <<: *common
     <<: *source_test
     label: ":muscle: System call tests (ARM64)"
-    command: make BAZEL_OPTIONS=--test_tag_filters=-allsave,runsc_ptrace,runsc_systrap syscall-tests
+    command: make OPTIONS=--config=syscalls-arm64 syscall-tests
     parallelism: 10
     agents:
       arch: "arm64"
       queue: "arm64"
+  - <<: *common
+    <<: *source_test_continuous
+    label: ":muscle: System call tests (ARM64 64K)"
+    command: make OPTIONS=--config=syscalls-arm64-64k syscall-tests
+    parallelism: 10
+    agents:
+      arch: "arm64"
+      queue: "arm64-64k"
+  # Against Linux release candidates on AMD64.
+  - <<: *common
+    <<: *source_test_continuous
+    label: ":linux: System call tests on release-candidate Linux (AMD64)"
+    command: make OPTIONS=--config=syscalls-amd64 syscall-tests
+    parallelism: 20
+    agents:
+      arch: "amd64"
+      queue: "rckernel"
+  # Against Linux release candidates on ARM64.
+  # TODO(b/546611123): Test kvm platform on arm64 against rc kernels.
+  - <<: *common
+    <<: *source_test_continuous
+    label: ":linux: System call tests on release-candidate Linux (ARM64)"
+    command: make OPTIONS=--config=syscalls-arm64 syscall-tests
+    parallelism: 10
+    agents:
+      arch: "arm64"
+      queue: "rckernel-arm64"
   # With Save Restore on AMD64.
   - <<: *common
     <<: *source_test_continuous
     label: ":muscle: System call save restore tests (AMD64)"
-    command: make BAZEL_OPTIONS=--test_tag_filters=save_restore syscall-tests
+    command: make TARGETS=//test/syscalls:save_restore syscall-tests
     parallelism: 20
     agents:
       arch: "amd64"
@@ -415,7 +446,7 @@ steps:
   - <<: *common
     <<: *source_test_continuous
     label: ":muscle: System call save resume tests (ARM64)"
-    command: make BAZEL_OPTIONS=--test_tag_filters=save_resume syscall-tests
+    command: make TARGETS=//test/syscalls:save_resume syscall-tests
     parallelism: 10
     agents:
       arch: "arm64"
@@ -447,7 +478,9 @@ steps:
       queue: "cgroupv1"
   - <<: *common
     <<: *docker
-    # See above: not truly a source test.
+    # This variant is not really a source test, but we annotate it as such to
+    # avoid running binary-only tests for all variants of cgroups. It is
+    # sufficient to run cgroupv2 variants only for source changes.
     <<: *source_test
     label: ":docker: Docker tests (cgroupv2)"
     parallelism: 8
@@ -520,13 +553,6 @@ steps:
       arch: "amd64"
       queue: "default"
   - <<: *common
-    <<: *source_test
-    label: ":coffee: Do tests"
-    command: make do-tests
-    agents:
-      arch: "amd64"
-      queue: "default"
-  - <<: *common
     <<: *docker
     <<: *source_test
     label: ":person_in_lotus_position: KVM tests"
@@ -570,8 +596,8 @@ steps:
   - <<: *common
     <<: *docker
     <<: *source_test
-    label: ":docker: Containerd 1.7.31 tests"
-    command: make containerd-test-1.7.31
+    label: ":docker: Containerd 2.0.14 tests"
+    command: make containerd-test-2.0.14
     agents:
       <<: *ubuntu_agents
       <<: *containerd_agents
@@ -579,8 +605,8 @@ steps:
   - <<: *common
     <<: *docker
     <<: *source_test
-    label: ":docker: Containerd 2.0.8 tests"
-    command: make containerd-test-2.0.8
+    label: ":docker: Containerd 2.3.7 tests"
+    command: make containerd-test-2.3.7
     agents:
       <<: *ubuntu_agents
       <<: *containerd_agents
@@ -588,17 +614,8 @@ steps:
   - <<: *common
     <<: *docker
     <<: *source_test
-    label: ":docker: Containerd 2.1.7 tests"
-    command: make containerd-test-2.1.7
-    agents:
-      <<: *ubuntu_agents
-      <<: *containerd_agents
-      queue: "default"
-  - <<: *common
-    <<: *docker
-    <<: *source_test
-    label: ":docker: Containerd 2.2.3 tests"
-    command: make containerd-test-2.2.3
+    label: ":docker: Containerd 2.4.2 tests"
+    command: make containerd-test-2.4.2
     agents:
       <<: *ubuntu_agents
       <<: *containerd_agents
@@ -611,6 +628,17 @@ steps:
       - sudo RUNTIME_ARGS=--directfs=true ./test/podman/run.sh
     agents:
       <<: *ubuntu_agents
+      cgroup: "v2"
+      queue: "default"
+  # TODO: b/568426030 - Enable Moby tests on ARM64.
+  - <<: *common
+    <<: *docker
+    <<: *source_test
+    label: ":docker: Moby tests"
+    command: make moby-tests
+    agents:
+      <<: *ubuntu_agents
+      arch: "amd64"
       cgroup: "v2"
       queue: "default"
 
@@ -672,7 +700,7 @@ steps:
   - <<: *common
     <<: *docker
     label: ":php: PHP runtime tests"
-    command: make php8.3.7-runtime-tests RUNTIME_ARGS=--directfs
+    command: make php8.5.11-runtime-tests RUNTIME_ARGS=--directfs
     parallelism: 2
     agents:
       <<: *platform_specific_agents
@@ -719,7 +747,6 @@ steps:
 
   # Bwrap tests.
   - <<: *common
-    <<: *docker
     <<: *source_test
     label: ":package: bwrap tests (AMD64)"
     command: make bwrap-tests
@@ -727,7 +754,6 @@ steps:
       arch: "amd64"
       queue: "default"
   - <<: *common
-    <<: *docker
     <<: *source_test
     label: ":package: bwrap tests (ARM64)"
     command: make bwrap-tests
@@ -739,7 +765,7 @@ steps:
   - <<: *common
     <<: *docker
     label: ":php: PHP runtime tests (goferfs)"
-    command: make php8.3.7-runtime-tests RUNTIME_ARGS=--directfs=false
+    command: make php8.5.11-runtime-tests RUNTIME_ARGS=--directfs=false
     parallelism: 2
     if: build.branch == "master"
     agents:
@@ -811,66 +837,78 @@ steps:
   # Run all benchmarks.
   - <<: *benchmarks
     label: ":bazel: ABSL build benchmarks"
-    command: make -i benchmark-platforms BENCHMARKS_FILTER="ABSL/page_cache.clean" BENCHMARKS_SUITE=absl BENCHMARKS_TARGETS=test/benchmarks/fs:bazel_test BENCHMARKS_OPTIONS=-test.benchtime=1ns
+    command: make benchmark-platforms BENCHMARKS_FILTER="ABSL/page_cache.clean" BENCHMARKS_SUITE=absl BENCHMARKS_TARGETS=test/benchmarks/fs:bazel_test BENCHMARKS_OPTIONS=-test.benchtime=1ns
   - <<: *benchmarks
     label: ":exploding_death_star: gRPC build benchmarks"
-    command: make -i benchmark-platforms BENCHMARKS_FILTER="GRPC/page_cache.clean/filesystem.bind" BENCHMARKS_SUITE=grpc-build BENCHMARKS_TARGETS=test/benchmarks/fs:bazel_test BENCHMARKS_OPTIONS=-test.benchtime=1ns
+    command: make benchmark-platforms BENCHMARKS_FILTER="GRPC/page_cache.clean/filesystem.bind" BENCHMARKS_SUITE=grpc-build BENCHMARKS_TARGETS=test/benchmarks/fs:bazel_test BENCHMARKS_OPTIONS=-test.benchtime=1ns
   - <<: *benchmarks
     label: ":metal: FFMPEG benchmarks"
-    command: make -i benchmark-platforms BENCHMARKS_SUITE=ffmpeg BENCHMARKS_TARGETS=test/benchmarks/media:ffmpeg_test BENCHMARKS_OPTIONS=-test.benchtime=1ns
+    command: make benchmark-platforms BENCHMARKS_SUITE=ffmpeg BENCHMARKS_TARGETS=test/benchmarks/media:ffmpeg_test BENCHMARKS_OPTIONS=-test.benchtime=1ns
   # For fio, running with --test.benchtime=Xs scales the written/read
   # bytes to several GB. This is not a problem for root/bind/volume mounts,
   # but for tmpfs mounts, the size can grow to more memory than the machine
   # has available. Fix the runs to 1GB written/read for the benchmark.
   - <<: *benchmarks
     label: ":floppy_disk: FIO benchmarks (write :nest_with_eggs:)"
-    command: make -i benchmark-platforms BENCHMARKS_SUITE=fio BENCHMARKS_TARGETS=test/benchmarks/fs:fio_test BENCHMARKS_FILTER='BenchmarkFioWrite' BENCHMARKS_OPTIONS=--test.benchtime=1000x
+    command: make benchmark-platforms BENCHMARKS_SUITE=fio BENCHMARKS_TARGETS=test/benchmarks/fs:fio_test BENCHMARKS_FILTER='BenchmarkFioWrite' BENCHMARKS_OPTIONS=--test.benchtime=1000x
   # For rand(read|write) fio benchmarks, running 15s does not overwhelm the system for tmpfs mounts.
   - <<: *benchmarks
     label: ":cd: FIO benchmarks (read :nest_with_eggs:)"
-    command: make -i benchmark-platforms BENCHMARKS_SUITE=fio BENCHMARKS_TARGETS=test/benchmarks/fs:fio_test BENCHMARKS_FILTER='BenchmarkFioRead' BENCHMARKS_OPTIONS=--test.benchtime=1000x
+    command: make benchmark-platforms BENCHMARKS_SUITE=fio BENCHMARKS_TARGETS=test/benchmarks/fs:fio_test BENCHMARKS_FILTER='BenchmarkFioRead' BENCHMARKS_OPTIONS=--test.benchtime=1000x
   - <<: *benchmarks
     label: ":floppy_disk: FIO benchmarks (randwrte :empty_nest:)"
-    command: make -i benchmark-platforms BENCHMARKS_SUITE=fio BENCHMARKS_TARGETS=test/benchmarks/fs:fio_test BENCHMARKS_FILTER='BenchmarkFioRandWrite' BENCHMARKS_OPTIONS=--test.benchtime=1000x
+    command: make benchmark-platforms BENCHMARKS_SUITE=fio BENCHMARKS_TARGETS=test/benchmarks/fs:fio_test BENCHMARKS_FILTER='BenchmarkFioRandWrite' BENCHMARKS_OPTIONS=--test.benchtime=1000x
   - <<: *benchmarks
     label: ":cd: FIO benchmarks (randread :empty_nest:)"
-    command: make -i benchmark-platforms BENCHMARKS_SUITE=fio BENCHMARKS_TARGETS=test/benchmarks/fs:fio_test BENCHMARKS_FILTER='BenchmarkFioRandRead' BENCHMARKS_OPTIONS=--test.benchtime=1000x
+    command: make benchmark-platforms BENCHMARKS_SUITE=fio BENCHMARKS_TARGETS=test/benchmarks/fs:fio_test BENCHMARKS_FILTER='BenchmarkFioRandRead' BENCHMARKS_OPTIONS=--test.benchtime=1000x
   - <<: *benchmarks
     label: ":cd: Ruby CI/CD benchmarks"
-    command: make -i benchmark-platforms BENCHMARKS_SUITE=fio BENCHMARKS_TARGETS=test/benchmarks/fs:rubydev_test BENCHMARKS_OPTIONS=-test.benchtime=1ns
+    command: make benchmark-platforms BENCHMARKS_SUITE=rubydev BENCHMARKS_TARGETS=test/benchmarks/fs:rubydev_test BENCHMARKS_OPTIONS=-test.benchtime=1ns
   - <<: *benchmarks
     label: ":globe_with_meridians: HTTPD benchmarks"
-    command: make -i benchmark-platforms BENCHMARKS_FILTER="Continuous" BENCHMARKS_SUITE=httpd BENCHMARKS_TARGETS=test/benchmarks/network:httpd_test
+    command: make benchmark-platforms BENCHMARKS_FILTER="Continuous" BENCHMARKS_SUITE=httpd BENCHMARKS_TARGETS=test/benchmarks/network:httpd_test
   - <<: *benchmarks
     label: ":piedpiper: iperf benchmarks"
-    command: make -i benchmark-platforms BENCHMARKS_SUITE=iperf BENCHMARKS_TARGETS=test/benchmarks/network:iperf_test BENCHMARKS_FILTER=BenchmarkIperfOneConnection
+    command: make benchmark-platforms BENCHMARKS_SUITE=iperf BENCHMARKS_TARGETS=test/benchmarks/network:iperf_test BENCHMARKS_FILTER=BenchmarkIperfOneConnection
   - <<: *benchmarks
     label: ":nginx: nginx benchmarks"
-    command: make -i benchmark-platforms BENCHMARKS_FILTER="Continuous" BENCHMARKS_SUITE=nginx BENCHMARKS_TARGETS=test/benchmarks/network:nginx_test
+    command: make benchmark-platforms BENCHMARKS_FILTER="Continuous" BENCHMARKS_SUITE=nginx BENCHMARKS_TARGETS=test/benchmarks/network:nginx_test
   - <<: *benchmarks
     label: ":node: node benchmarks"
-    command: make -i benchmark-platforms BENCHMARKS_SUITE=node BENCHMARKS_TARGETS=test/benchmarks/network:node_test
+    command: make benchmark-platforms BENCHMARKS_SUITE=node BENCHMARKS_TARGETS=test/benchmarks/network:node_test
   - <<: *benchmarks
     label: ":redis: Redis benchmarks"
-    command: make -i benchmark-platforms BENCHMARKS_SUITE=redis BENCHMARKS_TARGETS=test/benchmarks/database:redis_test BENCHMARKS_FILTER=BenchmarkRedis/operation
+    command: make benchmark-platforms BENCHMARKS_SUITE=redis BENCHMARKS_TARGETS=test/benchmarks/database:redis_test BENCHMARKS_FILTER=BenchmarkRedis/operation
   - <<: *benchmarks
     label: ":ruby: Ruby benchmarks"
-    command: make -i benchmark-platforms BENCHMARKS_SUITE=ruby BENCHMARKS_TARGETS=test/benchmarks/network:ruby_test
+    command: make benchmark-platforms BENCHMARKS_SUITE=ruby BENCHMARKS_TARGETS=test/benchmarks/network:ruby_test
   - <<: *benchmarks
     label: ":gorilla: Usage benchmarks"
-    command: make -i benchmark-platforms  BENCHMARKS_SUITE=usage BENCHMARKS_TARGETS=test/benchmarks/base:usage_test
+    command: make benchmark-platforms  BENCHMARKS_SUITE=usage BENCHMARKS_TARGETS=test/benchmarks/base:usage_test
   - <<: *benchmarks
     label: ":speedboat: Startup benchmarks"
-    command: make -i benchmark-platforms BENCHMARKS_SUITE=startup BENCHMARKS_TARGETS=test/benchmarks/base:startup_test
+    command: make benchmark-platforms BENCHMARKS_SUITE=startup BENCHMARKS_TARGETS=test/benchmarks/base:startup_test BENCHMARKS_OPTIONS=-test.benchtime=30x
+  - <<: *benchmarks_nodocker
+    label: ":stopwatch: OCI Lifecycle benchmarks"
+    command: make benchmark-platforms-nodocker BENCHMARKS_OPTIONS=-test.benchtime=30x BENCHMARKS_SUITE=oci_lifecycle BENCHMARKS_TARGETS=runsc/container:lifecycle_benchmark_test
+  - <<: *benchmarks_nodocker
+    label: ":stopwatch: Boot Lifecycle benchmarks"
+    command: make benchmark-platforms-nodocker BENCHMARKS_OPTIONS=-test.benchtime=30x BENCHMARKS_SUITE=boot_lifecycle BENCHMARKS_TARGETS=runsc/container:boot_benchmark_test
+  - <<: *benchmarks_nodocker
+    label: ":stopwatch: Shim Lifecycle benchmarks"
+    command: make benchmark-platforms-nodocker BENCHMARKS_OPTIONS=-test.benchtime=30x BENCHMARKS_SUITE=shim_lifecycle BENCHMARKS_TARGETS=shim/tests:lifecycle_benchmark_test
+  - <<: *benchmarks_nodocker
+    label: ":stopwatch: Sandboxexec benchmarks"
+    command: make benchmark-nodocker BENCHMARKS_OPTIONS=-test.benchtime=30x BENCHMARKS_SUITE=sandboxexec BENCHMARKS_TARGETS=sandboxexec/sandbox:sandbox_benchmark_test
   - <<: *benchmarks
     label: ":computer: sysbench benchmarks"
-    command: make -i benchmark-platforms BENCHMARKS_SUITE=sysbench BENCHMARKS_TARGETS=test/benchmarks/base:sysbench_test
+    command: make benchmark-platforms BENCHMARKS_SUITE=sysbench BENCHMARKS_TARGETS=test/benchmarks/base:sysbench_test
   - <<: *benchmarks
     label: ":tensorflow: TensorFlow benchmarks"
-    command: make -i benchmark-platforms BENCHMARKS_SUITE=tensorflow BENCHMARKS_TARGETS=test/benchmarks/ml:tensorflow_test BENCHMARKS_FILTER=BenchmarkTensorflowDashboard
+    command: make benchmark-platforms BENCHMARKS_SUITE=tensorflow BENCHMARKS_TARGETS=test/benchmarks/ml:tensorflow_test BENCHMARKS_FILTER=BenchmarkTensorflowDashboard
   - <<: *benchmarks
     label: ":gear: Syscall benchmarks"
-    command: make -i benchmark-platforms BENCHMARKS_SUITE=syscall BENCHMARKS_TARGETS=test/benchmarks/base:syscallbench_test
+    command: make benchmark-platforms BENCHMARKS_SUITE=syscall BENCHMARKS_TARGETS=test/benchmarks/base:syscallbench_test
   - <<: *benchmarks
     label: ":thread: hackbench benchmarks"
-    command: make -i benchmark-platforms BENCHMARKS_SUITE=hackbench BENCHMARKS_TARGETS=test/benchmarks/base:hackbench_test
+    command: make benchmark-platforms BENCHMARKS_SUITE=hackbench BENCHMARKS_TARGETS=test/benchmarks/base:hackbench_test

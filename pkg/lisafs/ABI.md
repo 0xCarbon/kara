@@ -1,16 +1,14 @@
 # LISAFS Wire Protocol ABI — Version 1 (frozen)
 
 This document is the byte-level contract of the LISAFS protocol implemented by
-`pkg/lisafs` (client) and served by `runsc/fsgofer` and third-party gofers
-(the reference external consumer is Oca's hand-rolled server in
-`oca/gofer/lisafs_wire.go`). It is **machine-checked**: `abi_conformance_test.go`
+`pkg/lisafs` (client) and served by `runsc/gofer/fs` and third-party gofers. It is **machine-checked**: `abi_conformance_test.go`
 pins every size and offset asserted below and replays golden bytes produced by
 the real `go_marshal` code in `testdata/golden/`. If this document and the code
 disagree, the code is wrong *or the ABI was broken* — either way CI must fail.
 
 ## Versioning policy
 
-* `LISAFSWireABI = 1`. Version 1 is frozen at MIDs 0–33 (the table below).
+* `LISAFSWireABI = 1`. Version 1 covers MIDs 0–34 (the table below).
 * MIDs **0–255 are reserved**. New messages may only be **appended** with the
   next free MID; existing MIDs must never be renumbered, reused, or removed.
 * Existing message layouts must never change — including padding bytes, which
@@ -37,6 +35,7 @@ disagree, the code is wrong *or the ABI was broken* — either way CI must fail.
 * `SizedString` = `u16 length + raw bytes` (not NUL terminated, not u32).
 * `StringArray` = `u16 count + count × SizedString`.
 * `FdArray` = `u16 count + count × u64 FDID`.
+* `GIDArray` = `u32 count + count × u32 GID` (`u32` count because a process may hold up to `NGROUPS_MAX = 65536` supplementary groups).
 * Dynamic trailing buffers (e.g. `PWriteReq.Buf`) follow their length field
   with **no trailing padding** (`PWriteReq` = `u64 Offset + u64 FD +
   u32 NumBytes + NumBytes bytes`, size `20 + len(Buf)`; contrast the fixed
@@ -178,6 +177,7 @@ e.g. `SetStatResp.FailureMask` reports per-field failures instead of failing).
 |  31 | `Accept` | Accept is analogous to accept4(2). |
 |  32 | `ConnectWithCreds`| ConnectWithCreds is analogous to connect(2) but it asks the server to connect with the provided effective uid/gid. |
 |  33 | `RenameAt2`| RenameAt2 is loosely analogous to renameat2(2). |
+|  34 | `ConnectWithGroups`| ConnectWithGroups is analogous to connect(2) but it asks the server to connect with the provided effective uid/gid and supplementary groups. |
 
 <!-- END GENERATED MID TABLE -->
 
@@ -244,6 +244,7 @@ the wire). Dynamic fields are marked `dyn`.
 | 31 | Accept | `u64 FD` → `dyn SizedString PeerAddr` (+ donated socket FD via fdchannel) |
 | 32 | ConnectWithCreds | `ConnectReq` + `u32 UID` + `u32 GID` (24 B) → `EmptyMessage` |
 | 33 | RenameAt2 | `RenameAtReq` + `u32 Flags` → `EmptyMessage` |
+| 34 | ConnectWithGroups | `ConnectWithCredsReq` + `dyn GIDArray Groups` → `EmptyMessage` (+ donated socket FD) |
 
 Dirent64 entries (variable size): `u64 Ino`@0, `u32 DevMinor`@8, `u32 DevMajor`@12,
 `u64 Off`@16, `u8 Type`@24, `pad`@25 (alignment to `u16`), `u16 NameLen`@26,

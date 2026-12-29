@@ -110,6 +110,13 @@ type regularFile struct {
 	// Readers that do not require consistency (like Stat) may read the
 	// value atomically without holding either lock.
 	size atomicbitops.Uint64
+
+	// pages is the number of pages allocated in data. It must be equal to the
+	// number of pages reported by data.Span().
+	//
+	// +checkatomic
+	// +checklocks:dataMu
+	pages atomicbitops.Uint64
 }
 
 // newRegularFile creates a new regular file.
@@ -120,6 +127,7 @@ func (fs *filesystem) newRegularFile(kuid auth.KUID, kgid auth.KGID, mode linux.
 	file := &regularFile{
 		memoryUsageKind: fs.usage,
 		seals:           linux.F_SEAL_SEAL,
+		huge:            fs.huge,
 	}
 	err := file.inode.init(file, fs, kuid, kgid, linux.S_IFREG|mode, parentDir)
 	if err != nil {
@@ -143,7 +151,7 @@ func newUnlinkedRegularFileDescription(ctx context.Context, creds *auth.Credenti
 		panic("tmpfs.newUnlinkedRegularFileDescription() called with non-tmpfs mount")
 	}
 
-	inode, err := fs.newRegularFile(creds.EffectiveKUID, creds.EffectiveKGID, 0777, nil /* parentDir */)
+	inode, err := fs.newRegularFile(creds.FilesystemKUID, creds.FilesystemKGID, 0777, nil /* parentDir */)
 	if err != nil {
 		return nil, err
 	}
@@ -190,6 +198,7 @@ func NewMemfd(ctx context.Context, creds *auth.Credentials, mount *vfs.Mount, al
 	}
 	rf := fd.inode().impl.(*regularFile)
 	rf.memfd = true
+	rf.huge = true
 	if allowSeals {
 		rf.seals = 0
 	}
@@ -266,6 +275,7 @@ func (rf *regularFile) truncateNoTimeUpdateLocked(newSize uint64) error {
 	// and can remove them.
 	rf.dataMu.Lock()
 	decPages := rf.data.Truncate(newSize, rf.inode.fs.mf)
+	rf.subPagesLocked(decPages)
 	rf.dataMu.Unlock()
 	rf.inode.fs.unaccountPages(decPages)
 	return nil
@@ -288,7 +298,7 @@ func (rf *regularFile) AddMapping(ctx context.Context, ms memmap.MappingSpace, a
 		pagesBefore := rf.writableMappingPages
 
 		// ar is guaranteed to be page aligned per memmap.Mappable.
-		rf.writableMappingPages += uint64(ar.Length() / hostarch.PageSize)
+		rf.writableMappingPages += uint64(ar.Length() >> hostarch.PageShift)
 
 		if rf.writableMappingPages < pagesBefore {
 			panic(fmt.Sprintf("Overflow while mapping potentially writable pages pointing to a tmpfs file. Before %v, after %v", pagesBefore, rf.writableMappingPages))
@@ -309,7 +319,7 @@ func (rf *regularFile) RemoveMapping(ctx context.Context, ms memmap.MappingSpace
 		pagesBefore := rf.writableMappingPages
 
 		// ar is guaranteed to be page aligned per memmap.Mappable.
-		rf.writableMappingPages -= uint64(ar.Length() / hostarch.PageSize)
+		rf.writableMappingPages -= uint64(ar.Length() >> hostarch.PageShift)
 
 		if rf.writableMappingPages > pagesBefore {
 			panic(fmt.Sprintf("Underflow while unmapping potentially writable pages pointing to a tmpfs file. Before %v, after %v", pagesBefore, rf.writableMappingPages))
@@ -327,11 +337,26 @@ func (rf *regularFile) Translate(ctx context.Context, required, optional memmap.
 	memCgID := pgalloc.MemoryCgroupIDFromContext(ctx)
 	mayHuge := rf.huge && rf.inode.fs.mf.HugepagesEnabled()
 
+	// Constrain allocation to required, rounded to the nearest
+	// faultAroundAlignment.
+	faultAroundAlignment := uint64(64 << 10) // 64 KB, matches Linux's default fault_around_pages
+	if mayHuge && !rf.memfd {
+		faultAroundAlignment = uint64(hostarch.HugePageSize)
+	}
+	faultAroundMask := faultAroundAlignment - 1
+	fillRange := memmap.MappableRange{
+		Start: required.Start &^ faultAroundMask,
+		End:   required.End,
+	}
+	if fillEnd := (required.End + faultAroundMask) &^ faultAroundMask; fillRange.End < fillEnd { // no overflow
+		fillRange.End = fillEnd
+	}
+
 	rf.dataMu.Lock()
 	defer rf.dataMu.Unlock()
 
-	// Constrain translations to f.attr.Size (rounded up) to prevent
-	// translation to pages that may be concurrently truncated.
+	// Constrain both allocation and translation to f.attr.Size (rounded up) to
+	// avoid pages that may be concurrently truncated.
 	pgend := offsetPageEnd(int64(rf.size.RacyLoad()))
 	var beyondEOF bool
 	if required.End > pgend {
@@ -341,17 +366,39 @@ func (rf *regularFile) Translate(ctx context.Context, required, optional memmap.
 		beyondEOF = true
 		required.End = pgend
 	}
+	if fillRange.End > pgend {
+		fillRange.End = pgend
+	}
 	if optional.End > pgend {
 		optional.End = pgend
 	}
+	// Memfds are often small, sparse or mapped in parts. Do not fault around
+	// them beyond optional, except to fill the whole huge page at each end of
+	// required if it lies within optional (and thus within the file) and has
+	// no allocated pages, so that it can be hugepage-backed.
+	if mayHuge && rf.memfd {
+		fillRange = fillRange.Intersect(optional)
+		canFillHuge := func(start uint64) bool {
+			hr := memmap.MappableRange{start, start + uint64(hostarch.HugePageSize)}
+			return optional.IsSupersetOf(hr) && rf.data.IsEmptyRange(hr)
+		}
+		if end, ok := hostarch.HugePageRoundUp(required.End); ok {
+			start := hostarch.HugePageRoundDown(required.Start)
+			if last := end - uint64(hostarch.HugePageSize); last == start {
+				if (start < fillRange.Start || end > fillRange.End) && canFillHuge(start) {
+					fillRange = memmap.MappableRange{start, end}
+				}
+			} else {
+				if start < fillRange.Start && canFillHuge(start) {
+					fillRange.Start = start
+				}
+				if end > fillRange.End && canFillHuge(last) {
+					fillRange.End = end
+				}
+			}
+		}
+	}
 
-	// fillRange bounds how far Translate allocates ("fills") ahead of the
-	// faulting page. It is kept small to bound speculative allocation against
-	// tmpfs size limits (see filesystem.accountPages): a fault that touches a
-	// hole must not commit an unbounded number of pages and prematurely exhaust
-	// the mount's size limit. This matches gofer.maxFillRange().
-	const maxFillBytes = 64 << 10 // 64 KiB
-	fillRange := maxOptionalRange(required, optional, maxFillBytes)
 	pagesToFill := rf.data.PagesToFill(required, fillRange)
 	if !rf.inode.fs.accountPages(pagesToFill) {
 		// If we can not accommodate pagesToFill pages, then retry with just
@@ -363,14 +410,24 @@ func (rf *regularFile) Translate(ctx context.Context, required, optional memmap.
 		}
 		fillRange = required
 	}
+	// The first access to any page of a huge page commits all of it, so when
+	// the fill is whole huge pages that each contain part of required, the
+	// application commits every page of the fill as soon as it touches it.
+	// Existing pages in the range make Fill() allocate small pages instead.
+	allocMode := pgalloc.AllocateUncommitted
+	if mayHuge && hostarch.IsHugePageAligned(fillRange.Start) && hostarch.IsHugePageAligned(fillRange.End) && pagesToFill<<hostarch.PageShift == fillRange.Length() {
+		allocMode = pgalloc.AllocateCallerIndirectCommit
+	}
 	pagesAlloced, cerr := rf.data.Fill(ctx, required, fillRange, rf.size.RacyLoad(), rf.inode.fs.mf, pgalloc.AllocOpts{
 		Kind:    rf.memoryUsageKind,
 		MemCgID: memCgID,
+		Mode:    allocMode,
 		Huge:    mayHuge,
 	}, nil)
 	// rf.data.Fill() may fail mid-way. We still want to account any pages that
 	// were allocated, irrespective of an error.
 	rf.inode.fs.adjustPageAcct(pagesToFill, pagesAlloced)
+	rf.addPagesLocked(pagesAlloced)
 
 	// translateRange bounds how far Translate extends the returned translation
 	// over pages that are *already* present, beyond the allocation-bounded
@@ -429,6 +486,11 @@ func maxOptionalRange(required, optional memmap.MappableRange, maxBytes uint64) 
 	return optional
 }
 
+// MayUseHugepages implements memmap.Mappable.MayUseHugepages.
+func (rf *regularFile) MayUseHugepages() bool {
+	return rf.huge && rf.inode.fs.mf.HugepagesEnabled()
+}
+
 // InvalidateUnsavable implements memmap.Mappable.InvalidateUnsavable.
 func (*regularFile) InvalidateUnsavable(context.Context) error {
 	return nil
@@ -477,7 +539,7 @@ func (fd *regularFileFD) Allocate(ctx context.Context, mode, offset, length uint
 			newSize = curPgEnd
 		}
 		required := memmap.MappableRange{Start: curPgStart, End: curPgEnd}
-		if err := f.allocateLocked(ctx, mode, newSize, required, memCgID); err != nil {
+		if err := f.allocateLocked(ctx, mode, newSize, end, required, memCgID); err != nil {
 			return err
 		}
 		// This loop can take a long time to process, so periodically check for
@@ -488,6 +550,7 @@ func (fd *regularFileFD) Allocate(ctx context.Context, mode, offset, length uint
 		// Advance curPgStart.
 		curPgStart = curPgEnd
 	}
+	f.inode.touchCMtimeLocked()
 	return nil
 }
 
@@ -495,9 +558,14 @@ func (fd *regularFileFD) Allocate(ctx context.Context, mode, offset, length uint
 // - rf.inode.mu is locked.
 // - required must be page-aligned.
 // - required.Start < newSize <= required.End.
-func (rf *regularFile) allocateLocked(ctx context.Context, mode, newSize uint64, required memmap.MappableRange, memCgID uint32) error {
+// - newSize <= end.
+func (rf *regularFile) allocateLocked(ctx context.Context, mode, newSize, end uint64, required memmap.MappableRange, memCgID uint32) error {
 	rf.dataMu.Lock()
 	defer rf.dataMu.Unlock()
+
+	if end > rf.size.RacyLoad() && rf.seals&linux.F_SEAL_GROW != 0 {
+		return linuxerr.EPERM
+	}
 
 	// We must allocate pages in the range specified by offset and length.
 	// Even if newSize <= oldSize, there might not be actual memory backing this
@@ -530,6 +598,7 @@ func (rf *regularFile) allocateLocked(ctx context.Context, mode, newSize uint64,
 	// f.data.Fill() may fail mid-way. We still want to account any pages that
 	// were allocated, irrespective of an error.
 	rf.inode.fs.adjustPageAcct(pagesToFill, pagesAlloced)
+	rf.addPagesLocked(pagesAlloced)
 	if err != nil && err != io.EOF {
 		return err
 	}
@@ -663,6 +732,22 @@ func (fd *regularFileFD) Seek(ctx context.Context, offset int64, whence int32) (
 		offset += fd.off
 	case linux.SEEK_END:
 		offset += int64(fd.inode().impl.(*regularFile).size.Load())
+	case linux.SEEK_DATA, linux.SEEK_HOLE:
+		rf := fd.inode().impl.(*regularFile)
+		var (
+			newOff int64
+			err    error
+		)
+		if whence == linux.SEEK_DATA {
+			newOff, err = rf.seekData(offset)
+		} else {
+			newOff, err = rf.seekHole(offset)
+		}
+		if err != nil {
+			return 0, err
+		}
+		fd.off = newOff
+		return newOff, nil
 	default:
 		return 0, linuxerr.EINVAL
 	}
@@ -671,6 +756,70 @@ func (fd *regularFileFD) Seek(ctx context.Context, offset int64, whence int32) (
 	}
 	fd.off = offset
 	return offset, nil
+}
+
+func (rf *regularFile) seekData(offset int64) (int64, error) {
+	if offset < 0 {
+		return 0, linuxerr.ENXIO
+	}
+	rf.dataMu.RLock()
+	defer rf.dataMu.RUnlock()
+	size := rf.size.RacyLoad()
+	uoff := uint64(offset)
+	if uoff >= size {
+		return 0, linuxerr.ENXIO
+	}
+	seg := rf.data.LowerBoundSegment(uoff)
+	if !seg.Ok() || seg.Start() >= size {
+		return 0, linuxerr.ENXIO
+	}
+	if seg.Start() > uoff {
+		return int64(seg.Start()), nil
+	}
+	return offset, nil
+}
+
+func (rf *regularFile) seekHole(offset int64) (int64, error) {
+	if offset < 0 {
+		return 0, linuxerr.ENXIO
+	}
+	rf.dataMu.RLock()
+	defer rf.dataMu.RUnlock()
+	size := rf.size.RacyLoad()
+	uoff := uint64(offset)
+	if uoff >= size {
+		return 0, linuxerr.ENXIO
+	}
+	seg, gap := rf.data.Find(uoff)
+	if gap.Ok() {
+		return offset, nil
+	}
+	for seg.Ok() && seg.End() < size {
+		next, nextGap := seg.NextNonEmpty()
+		if nextGap.Ok() {
+			return int64(nextGap.Start()), nil
+		}
+		seg = next
+	}
+	return int64(size), nil
+}
+
+// +checklocks:rf.dataMu
+func (rf *regularFile) addPagesLocked(n uint64) {
+	if n > 0 {
+		rf.pages.Store(rf.pages.RacyLoad() + n)
+	}
+}
+
+// +checklocks:rf.dataMu
+func (rf *regularFile) subPagesLocked(n uint64) {
+	if n > 0 {
+		cur := rf.pages.RacyLoad()
+		if cur < n {
+			panic(fmt.Sprintf("deallocating more pages than allocated: rf.pages = %d, n = %d", cur, n))
+		}
+		rf.pages.Store(cur - n)
+	}
 }
 
 // ConfigureMMap implements vfs.FileDescriptionImpl.ConfigureMMap.
@@ -847,12 +996,20 @@ func (rw *regularFileReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64,
 		mr := memmap.MappableRange{uint64(rw.off), uint64(end)}
 		switch {
 		case seg.Ok():
-			n, err := rw.writeToMF(seg.FileRangeOf(seg.Range().Intersect(mr)), srcs)
+			fr := seg.FileRangeOf(seg.Range().Intersect(mr))
+			n, err := rw.writeToMF(fr, srcs)
 			done += n
 			rw.off += uint64(n)
 			srcs = srcs.DropFirst64(n)
 			if err != nil {
 				retErr = err
+				goto exitLoop
+			}
+			if n < fr.Length() {
+				// A host write syscall can write less data than requested
+				// (for example, if the host filesystem becomes full). The
+				// remaining data is for the rest of seg, so do not continue
+				// to the next segment. Return the short write.
 				goto exitLoop
 			}
 
@@ -862,7 +1019,7 @@ func (rw *regularFileReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64,
 		case gap.Ok():
 			// Allocate memory for the write.
 			gapMR := gap.Range().Intersect(pgMR)
-			pagesToFill := gapMR.Length() / hostarch.PageSize
+			pagesToFill := gapMR.Length() >> hostarch.PageShift
 			pagesReserved := fs.accountPagesPartial(pagesToFill)
 			if pagesReserved == 0 {
 				if done == 0 {
@@ -872,7 +1029,7 @@ func (rw *regularFileReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64,
 				retErr = nil
 				goto exitLoop
 			}
-			gapMR.End = gapMR.Start + (hostarch.PageSize * pagesReserved)
+			gapMR.End = gapMR.Start + (uint64(hostarch.PageSize) * pagesReserved)
 			allocMode := pgalloc.AllocateAndWritePopulate
 			if fs.mf.IsDiskBacked() {
 				// Don't populate pages for disk-backed files. Benchmarking showed that
@@ -901,6 +1058,7 @@ func (rw *regularFileReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64,
 
 			// Write to that memory as usual.
 			seg, gap = rw.file.data.Insert(gap, gapMR, fr.Start), fsutil.FileRangeGapIterator{}
+			rw.file.addPagesLocked(pagesReserved)
 		default:
 			panic("unreachable")
 		}
@@ -915,31 +1073,60 @@ exitLoop:
 	return done, retErr
 }
 
+// hostWriteThreshold is the smallest contiguous write to a disk-backed
+// MemoryFile that is issued as a host write syscall rather than copied
+// through the internal mapping. Disk-backed pages are not pre-populated, so
+// copying faults them in one by one, while a single write syscall faults
+// them all at once. Below the threshold the syscall dominates: on platforms
+// where the sentry runs in guest mode (KVM) a host syscall costs a VM exit,
+// far more than a page fault, and rewrites of already-populated pages cost
+// nothing when copied.
+var hostWriteThreshold = 16 * uint64(hostarch.PageSize)
+
 func (rw *regularFileReadWriter) writeToMF(fr memmap.FileRange, srcs safemem.BlockSeq) (uint64, error) {
-	if rw.file.inode.fs.mf.IsDiskBacked() {
-		// Disk-backed files are not prepopulated. The safemem.CopySeq() approach
-		// used below incurs a lot of page faults without page prepopulation, which
-		// causes a lot of context switching. Use write(2) host syscall instead,
-		// which makes one context switch and faults all the pages that are touched
-		// during the write.
-		fd, err := rw.file.inode.fs.mf.DataFD(fr)
-		if err != nil {
-			return 0, err
-		}
-		return hostfd.Pwritev2(
-			int32(fd),                     // fd
-			srcs.TakeFirst64(fr.Length()), // srcs
-			int64(fr.Start),               // offset
-			0,                             // flags
-		)
+	mf := rw.file.inode.fs.mf
+	if mf.IsDiskBacked() && fr.Length() >= hostWriteThreshold {
+		return hostWriteToMF(mf, fr, srcs)
 	}
 	// Get internal mappings.
-	ims, err := rw.file.inode.fs.mf.MapInternal(fr, hostarch.Write)
+	ims, err := mf.MapInternal(fr, hostarch.Write)
 	if err != nil {
 		return 0, err
 	}
-	// Copy to internal mappings.
-	return safemem.CopySeq(ims, srcs)
+	if !mf.IsDiskBacked() {
+		// Copy to internal mappings.
+		return safemem.CopySeq(ims, srcs)
+	}
+	// When a page of a disk-backed MemoryFile is touched, the host may have
+	// to allocate disk space for it. If it cannot do this (for example,
+	// because the host filesystem is full), it raises SIGBUS. Thus, copy
+	// with safecopy. If the copy fails, write the remaining data with a host
+	// write syscall, which returns the host error (for example, ENOSPC).
+	n, err := safemem.CopySeqToUnsafe(ims, srcs)
+	if err == nil {
+		return n, nil
+	}
+	m, err := hostWriteToMF(mf, memmap.FileRange{Start: fr.Start + n, End: fr.End}, srcs.DropFirst64(n))
+	return n + m, err
+}
+
+// hostWriteToMF writes up to fr.Length() bytes from srcs to fr in mf with a
+// host write syscall.
+//
+// Preconditions:
+//   - fr.Length() != 0.
+//   - !srcs.IsEmpty().
+func hostWriteToMF(mf *pgalloc.MemoryFile, fr memmap.FileRange, srcs safemem.BlockSeq) (uint64, error) {
+	fd, err := mf.DataFD(fr)
+	if err != nil {
+		return 0, err
+	}
+	return hostfd.Pwritev2(
+		int32(fd),                     // fd
+		srcs.TakeFirst64(fr.Length()), // srcs
+		int64(fr.Start),               // offset
+		0,                             // flags
+	)
 }
 
 // GetSeals returns the current set of seals on a memfd inode.

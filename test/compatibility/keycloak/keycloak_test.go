@@ -15,7 +15,7 @@
 // Package keycloak is a gVisor compatibility test for Keycloak.
 //
 // The Keycloak version under test is pinned in
-// images/compatibility/keycloak/keycloak/Dockerfile.
+// MODULE.bazel.
 package keycloak
 
 import (
@@ -145,7 +145,7 @@ func token(t *testing.T, base, realm, clientID, username, password string) strin
 }
 
 func TestMain(m *testing.M) {
-	dockerutil.EnsureSupportedDockerVersion()
 	flag.Parse()
+	dockerutil.EnsureSupportedDockerVersion()
 	os.Exit(m.Run())
 }

@@ -1,8 +1,14 @@
-load("//tools:defs.bzl", "cc_flags_supplier", "cc_toolchain", "go_binary", "go_test")
+load("//runsc:sidecar.bzl", "freestanding_sidecar")
+load("//tools:defs.bzl", "go_binary", "go_test")
 
 package(
     default_applicable_licenses = ["//:license"],
     licenses = ["notice"],
+)
+
+exports_files(
+    ["prewarmer.c"],
+    visibility = ["//:__pkg__"],
 )
 
 # Tell build_cleaner not to create an unnecessary cc_library for prewarmer.c.
@@ -16,45 +22,18 @@ filegroup(
 # single-threaded C binary that fits in a single 4KiB page.
 # Do NOT rewrite it in Go; it must be single-threaded.
 # Read its comments as to why.
-genrule(
-    name = "gvisor-sentry-prewarmer",
-    srcs = ["prewarmer.c"],
-    outs = ["gvisor-sentry-prewarmer"],
-    cmd = "$(CC) $(CC_FLAGS) " +
-          "-Os " +
-          "-ffreestanding " +
-          "-fno-sanitize=all " +
-          "-fno-stack-protector " +
-          "-fno-asynchronous-unwind-tables " +
-          "-fno-unwind-tables " +
-          "-static " +
-          "-nostdlib " +
-          "-nostartfiles " +
-          "-Wl,--build-id=none " +
-          "-Wl,--gc-sections " +
-          "-Wl,-s " +
-          "-Wl,-n " +
-          "-o $(location gvisor-sentry-prewarmer) " +
-          "$(location prewarmer.c)",
-    executable = True,
-    features = ["-pie"],
-    toolchains = [
-        cc_toolchain,
-        ":no_pie_cc_flags",
-    ],
+freestanding_sidecar(
+    name = "prewarmer_binary",
+    src = "prewarmer.c",
+    out = "gvisor-sentry-prewarmer",
     visibility = ["//visibility:public"],
-)
-
-cc_flags_supplier(
-    name = "no_pie_cc_flags",
-    features = ["-pie"],
 )
 
 go_test(
     name = "prewarmer_single_page_test",
     size = "small",
     srcs = ["prewarmer_single_page_test.go"],
-    data = [":gvisor-sentry-prewarmer"],
+    data = [":prewarmer_binary"],
     deps = ["//pkg/test/testutil"],
 )
 
@@ -71,7 +50,7 @@ go_test(
     srcs = ["prewarmer_speedup_test.go"],
     data = [
         ":fdtable_expander",
-        ":gvisor-sentry-prewarmer",
+        ":prewarmer_binary",
         "//:release",
     ],
     deps = ["//pkg/test/testutil"],

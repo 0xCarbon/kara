@@ -20,6 +20,7 @@ import (
 
 	"github.com/google/subcommands"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/runsc/cmd/util"
 	"gvisor.dev/gvisor/runsc/compat"
 	"gvisor.dev/gvisor/runsc/config"
@@ -28,6 +29,8 @@ import (
 
 // CPUFeatures implements subcommands.Command for the "cpu-features" command.
 type CPUFeatures struct {
+	bitmask bool
+
 	// compatKey prints the canonical restore-compatibility key instead of
 	// the raw feature list.
 	compatKey bool
@@ -50,11 +53,12 @@ func (*CPUFeatures) Synopsis() string {
 
 // Usage implements subcommands.Command.Usage.
 func (*CPUFeatures) Usage() string {
-	return "cpu-features\n"
+	return "cpu-features [flags]\n"
 }
 
 // SetFlags implements subcommands.Command.SetFlags.
 func (c *CPUFeatures) SetFlags(f *flag.FlagSet) {
+	f.BoolVar(&c.bitmask, "bitmask", false, "outputs CPU features as comma-separated hex uint32 block bitmasks.")
 	f.BoolVar(&c.compatKey, "compat-key", false, "print the canonical restore-compatibility key (v1|build|platform|cpu-features-id|driver) instead of the feature list")
 	f.StringVar(&c.compatDriver, "compat-driver", "", "GPU driver component for --compat-key (e.g. the pinned NVIDIA driver branch); empty for CPU sandboxes")
 }
@@ -66,13 +70,19 @@ func (*CPUFeatures) FetchSpec(_ *config.Config, _ *flag.FlagSet) (string, *specs
 }
 
 // Execute implements subcommands.Command.Execute.
-func (c *CPUFeatures) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcommands.ExitStatus {
+func (c *CPUFeatures) Execute(_ context.Context, _ *flag.FlagSet, args ...any) subcommands.ExitStatus {
 	if c.compatKey {
 		conf, ok := args[0].(*config.Config)
 		if !ok {
 			util.Fatalf("missing config")
 		}
 		fmt.Println(compat.HostKey(conf.Platform, c.compatDriver).String())
+		return subcommands.ExitSuccess
+	}
+	if c.bitmask {
+		cpuid.Initialize()
+		hfs := cpuid.HostFeatureSet().Fixed()
+		fmt.Println(hfs.FeatureMaskString())
 		return subcommands.ExitSuccess
 	}
 	// The canonical feature list lives in one place so the compatibility

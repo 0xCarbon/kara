@@ -86,7 +86,7 @@ apps:
     category: "CI/CD & developer tooling"
     verdict: "partial"
     version: "4.9.3"
-    notes: "Rootless mode is supported with caveats; tracking progress in [#13944](https://github.com/google/gvisor/issues/13944)."
+    notes: "Rootless mode is supported with caveats; tracking progress in [#13944](https://github.com/gvisor/gvisor/issues/13944)."
 
   - name: "WordPress"
     category: "Applications & platforms"
@@ -102,8 +102,8 @@ apps:
 
   - name: "systemd"
     category: "System software"
-    verdict: "experimental"
-    version: "259.5"
+    verdict: "yes"
+    version: "261"
     notes: "Requires the `--in-sandbox-cgroup=v2` runsc flag."
     test_source: "test/e2e/systemd_test.go"
 

@@ -10,12 +10,19 @@ go_library(
         "collect.go",
         "snapshot.go",
     ],
+    importpath = "gvisor.dev/gvisor/pkg/rdma",
     visibility = ["//visibility:public"],
-    deps = ["//pkg/abi/linux"],
+    deps = [
+        "//pkg/abi/linux",
+        "@org_golang_x_sys//unix:go_default_library",
+    ],
 )
 
 go_test(
     name = "rdma_test",
-    srcs = ["snapshot_test.go"],
-    library = ":rdma",
+    srcs = [
+        "collect_test.go",
+        "snapshot_test.go",
+    ],
+    embed = [":rdma"],
 )

@@ -24,19 +24,18 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-
-	taskServer "gvisor.dev/gvisor/pkg/shim/v1/taskserver"
-	pb "gvisor.dev/gvisor/pkg/shim/v1/taskserver/task_server_go_proto"
+	"sync/atomic"
+	"time"
 
 	cgroups "github.com/containerd/cgroups/v3"
 	cgroup1 "github.com/containerd/cgroups/v3/cgroup1"
 	cgroupsv2 "github.com/containerd/cgroups/v3/cgroup2"
 	"github.com/containerd/containerd/api/events"
-	task "github.com/containerd/containerd/api/runtime/task/v2"
-	runctypes "github.com/containerd/containerd/api/types/runc/options"
+	task "github.com/containerd/containerd/api/runtime/task/v3"
 	tasktypes "github.com/containerd/containerd/api/types/task"
 	"github.com/containerd/containerd/v2/cmd/containerd-shim-runc-v2/process"
 	"github.com/containerd/containerd/v2/core/runtime"
+	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/containerd/containerd/v2/pkg/protobuf"
 	types "github.com/containerd/containerd/v2/pkg/protobuf/types"
 	"github.com/containerd/containerd/v2/pkg/shim"
@@ -46,12 +45,14 @@ import (
 	"github.com/containerd/errdefs"
 	errgrpc "github.com/containerd/errdefs/pkg/errgrpc"
 	"github.com/containerd/log"
-	typeurl "github.com/containerd/typeurl/v2"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"golang.org/x/sys/unix"
 
 	"gvisor.dev/gvisor/pkg/shim/v1/extension"
 	"gvisor.dev/gvisor/pkg/shim/v1/proc"
 	"gvisor.dev/gvisor/pkg/shim/v1/runsccmd"
+	taskServer "gvisor.dev/gvisor/pkg/shim/v1/taskserver"
+	pb "gvisor.dev/gvisor/pkg/shim/v1/taskserver/task_server_go_proto"
 	"gvisor.dev/gvisor/pkg/shim/v1/utils"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
@@ -74,20 +75,57 @@ const (
 	cgroupParentAnnotation = "dev.gvisor.spec.cgroup-parent"
 )
 
+// oomStatus is the outcome of an exit-time OOM check. The exit status and the
+// TaskOOM event ask different questions of it: whether a kill happened, and
+// whether it still needs announcing.
+type oomStatus int
+
+const (
+	// oomNotKilled means no OOM kill was found for the container.
+	oomNotKilled oomStatus = iota
+	// oomKilledPublished means the container was OOM-killed and the async
+	// watcher has already published a TaskOOM for that kill.
+	oomKilledPublished
+	// oomKilledUnpublished means the container was OOM-killed and no TaskOOM
+	// has been published for that kill yet.
+	oomKilledUnpublished
+)
+
+// killed reports whether an OOM kill was established, whether or not it has
+// already been announced.
+func (s oomStatus) killed() bool { return s != oomNotKilled }
+
+func (s oomStatus) String() string {
+	switch s {
+	case oomNotKilled:
+		return "not-killed"
+	case oomKilledPublished:
+		return "killed-published"
+	case oomKilledUnpublished:
+		return "killed-unpublished"
+	default:
+		return fmt.Sprintf("oomStatus(%d)", int(s))
+	}
+}
+
 type oomPoller interface {
 	io.Closer
 	// add adds `cg` cgroup to oom poller. `cg` is cgroups.Cgroup in v1 and
-	// `cgroupsv2.Manager` in v2
+	// `*cgroupV2` in v2
 	add(id string, cg any) error
 	// run monitors oom event and notifies the shim about them
 	run(ctx context.Context)
-	// isOOM synchronously checks if the container was OOM-killed by reading
-	// the cgroup's memory events. This is used at container exit time to
-	// ensure the TaskOOM event is published before TaskExit, even if the
-	// async notification has not yet arrived. This is a one-shot operation:
-	// the cgroup reference is consumed on the first call, and subsequent
-	// calls for the same id return false.
-	isOOM(id string) bool
+	// isOOM reports whether the container was OOM-killed and whether that
+	// kill still needs a TaskOOM, by reading the cgroup's memory events.
+	// Called at container exit, so that the exit status and the TaskOOM event
+	// do not depend on the async notification having arrived. The cgroup
+	// reference is consumed on the first call, so subsequent calls for the
+	// same id report nothing.
+	isOOM(id string) oomStatus
+	// remove stops monitoring the container with the given id and releases
+	// what add allocated for it. It is a no-op for an id that is not
+	// monitored.
+	remove(id string)
 }
 
 // runscService is the shim implementation of a remote shim over gRPC. It converts
@@ -117,13 +155,13 @@ type runscService struct {
 	oomPoller oomPoller
 
 	// containers maps container id to a container.
+	//
+	// +checklocks:mu
 	containers map[string]*Container
 
-	// root is the runsc root directory.
-	root string
-
-	// runtime is runsc runtime configured for sandbox.
-	runtime *runsccmd.Runsc
+	// versionCommand is the runsc executable configured for the sandbox.
+	// A nil pointer or empty command selects the default.
+	versionCommand atomic.Pointer[string]
 
 	shutdown shutdown.Service
 }
@@ -151,8 +189,6 @@ func NewTaskService(ctx context.Context, publisher shim.Publisher, sd shutdown.S
 		ec:         proc.ExitCh,
 		oomPoller:  ep,
 		shutdown:   sd,
-		root:       proc.RunscRoot,
-		runtime:    &runsccmd.Runsc{Root: proc.RunscRoot},
 	}
 	go s.processExits(ctx)
 	runsccmd.Monitor = &runsccmd.LogMonitor{Next: reaper.Default}
@@ -168,6 +204,8 @@ func NewTaskService(ctx context.Context, publisher shim.Publisher, sd shutdown.S
 }
 
 // getContainer returns the container by id.
+//
+// +checklocksexclude:s.mu
 func (s *runscService) getContainer(id string) (*Container, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -180,18 +218,49 @@ func (s *runscService) getContainer(id string) (*Container, error) {
 
 // Create creates a new initial process and container with the underlying OCI
 // runtime.
+//
+// +checklocksexclude:s.mu
 func (s *runscService) Create(ctx context.Context, r *task.CreateTaskRequest) (*task.CreateTaskResponse, error) {
 	return s.CreateWithFSRestore(ctx, &extension.CreateWithFSRestoreRequest{
 		Create: r,
 	})
 }
 
+// hasPodCgroupParent reports whether the sandbox's cgroup at cgPath is nested
+// directly under the pod cgroup.
+//
+// OCI does not specify the cgroup hierarchy; each container manager lays it
+// out as it likes. Only Kubernetes with the systemd cgroup driver is
+// recognized here; the exit-time OOM fallback is disabled for the rest.
+func hasPodCgroupParent(bundle, cgPath string) bool {
+	spec, err := utils.ReadSpec(bundle)
+	if err != nil {
+		log.L.Errorf("Failed to read spec from %q: %v", bundle, err)
+		return false
+	}
+	if specutils.SpecContainerType(spec) == specutils.ContainerTypeUnspecified {
+		// No CRI annotation, so not Kubernetes.
+		return false
+	}
+	if spec.Linux == nil {
+		return false
+	}
+	// runc reads a "slice:prefix:name" cgroups path as the systemd driver and
+	// anything else as a cgroupfs path.
+	fields := strings.Split(spec.Linux.CgroupsPath, ":")
+	if len(fields) != 3 {
+		return false
+	}
+	// The slice the spec asked for has to be the one the sandbox actually
+	// landed in, otherwise the parent of cgPath is some other cgroup.
+	return fields[0] == filepath.Base(filepath.Dir(cgPath))
+}
+
 // CreateWithFSRestore is the same as Create, but it additionally restores the
 // container's filesystem from a snapshot.
+//
+// +checklocksexclude:s.mu
 func (s *runscService) CreateWithFSRestore(ctx context.Context, rfs *extension.CreateWithFSRestoreRequest) (*task.CreateTaskResponse, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	c, err := NewContainer(ctx, s.platform, &ContainerConfig{
 		ID:                 rfs.Create.ID,
 		Bundle:             rfs.Create.Bundle,
@@ -208,15 +277,17 @@ func (s *runscService) CreateWithFSRestore(ctx context.Context, rfs *extension.C
 		return nil, err
 	}
 
+	s.mu.Lock()
 	s.containers[rfs.Create.ID] = c
+	s.mu.Unlock()
 
 	p, err := c.Process("")
 	if err != nil {
 		return nil, err
 	}
 	if initProcess, ok := p.(*proc.Init); ok && initProcess.Sandbox {
-		s.root = initProcess.Runtime().Root
-		s.runtime = initProcess.Runtime()
+		command := initProcess.Runtime().Command
+		s.versionCommand.Store(&command)
 	}
 
 	// Set up OOM notification on the sandbox's cgroup. This is done on
@@ -231,7 +302,11 @@ func (s *runscService) CreateWithFSRestore(ctx context.Context, rfs *extension.C
 			var cgPath string
 			cgPath, err = cgroupsv2.PidGroupPath(pid)
 			if err == nil {
-				cg, err = cgroupsv2.Load(cgPath)
+				var mgr *cgroupsv2.Manager
+				mgr, err = cgroupsv2.Load(cgPath)
+				if err == nil {
+					cg = &cgroupV2{mgr: mgr, path: cgPath, podParent: hasPodCgroupParent(rfs.Create.Bundle, cgPath)}
+				}
 			}
 		} else {
 			cg, err = cgroup1.Load(cgroup1.PidPath(pid))
@@ -251,6 +326,8 @@ func (s *runscService) CreateWithFSRestore(ctx context.Context, rfs *extension.C
 }
 
 // Start starts the container.
+//
+// +checklocksexclude:s.mu
 func (s *runscService) Start(ctx context.Context, r *task.StartRequest) (*task.StartResponse, error) {
 	c, err := s.getContainer(r.ID)
 	if err != nil {
@@ -279,6 +356,8 @@ func (s *runscService) Start(ctx context.Context, r *task.StartRequest) (*task.S
 }
 
 // Delete deletes the initial process and container.
+//
+// +checklocksexclude:s.mu
 func (s *runscService) Delete(ctx context.Context, r *task.DeleteRequest) (*task.DeleteResponse, error) {
 	c, err := s.getContainer(r.ID)
 	if err != nil {
@@ -296,6 +375,10 @@ func (s *runscService) Delete(ctx context.Context, r *task.DeleteRequest) (*task
 		hasCont := len(s.containers) > 0
 		s.mu.Unlock()
 
+		// The sandbox cgroup outlives the container when other containers of
+		// the pod remain, so OOM monitoring for it does not end by itself.
+		s.oomPoller.remove(r.ID)
+
 		if !hasCont && s.platform != nil {
 			s.platform.Close()
 		}
@@ -308,6 +391,8 @@ func (s *runscService) Delete(ctx context.Context, r *task.DeleteRequest) (*task
 }
 
 // Exec spawns an additional process inside the container.
+//
+// +checklocksexclude:s.mu
 func (s *runscService) Exec(ctx context.Context, r *task.ExecProcessRequest) (*types.Empty, error) {
 	c, err := s.getContainer(r.ID)
 	if err != nil {
@@ -330,6 +415,8 @@ func (s *runscService) Exec(ctx context.Context, r *task.ExecProcessRequest) (*t
 }
 
 // ResizePty resizes the terminal of a process.
+//
+// +checklocksexclude:s.mu
 func (s *runscService) ResizePty(ctx context.Context, r *task.ResizePtyRequest) (*types.Empty, error) {
 	c, err := s.getContainer(r.ID)
 	if err != nil {
@@ -342,6 +429,8 @@ func (s *runscService) ResizePty(ctx context.Context, r *task.ResizePtyRequest) 
 }
 
 // State returns runtime state information for the container.
+//
+// +checklocksexclude:s.mu
 func (s *runscService) State(ctx context.Context, r *task.StateRequest) (*task.StateResponse, error) {
 	c, err := s.getContainer(r.ID)
 	if err != nil {
@@ -386,6 +475,8 @@ func (s *runscService) State(ctx context.Context, r *task.StateRequest) (*task.S
 }
 
 // Pause the container.
+//
+// +checklocksexclude:s.mu
 func (s *runscService) Pause(ctx context.Context, r *task.PauseRequest) (*types.Empty, error) {
 	c, err := s.getContainer(r.ID)
 	if err != nil {
@@ -401,6 +492,8 @@ func (s *runscService) Pause(ctx context.Context, r *task.PauseRequest) (*types.
 }
 
 // Resume the container.
+//
+// +checklocksexclude:s.mu
 func (s *runscService) Resume(ctx context.Context, r *task.ResumeRequest) (*types.Empty, error) {
 	c, err := s.getContainer(r.ID)
 	if err != nil {
@@ -416,6 +509,8 @@ func (s *runscService) Resume(ctx context.Context, r *task.ResumeRequest) (*type
 }
 
 // Kill the container with the provided signal.
+//
+// +checklocksexclude:s.mu
 func (s *runscService) Kill(ctx context.Context, r *task.KillRequest) (*types.Empty, error) {
 	c, err := s.getContainer(r.ID)
 	if err != nil {
@@ -427,42 +522,28 @@ func (s *runscService) Kill(ctx context.Context, r *task.KillRequest) (*types.Em
 	return empty, nil
 }
 
-// Pids returns all pids inside the container.
+// Pids returns the host PID of the sandbox process that runs the container.
+// The PIDs that processes of the container have inside the sandbox are not
+// host PIDs.
+//
+// +checklocksexclude:s.mu
 func (s *runscService) Pids(ctx context.Context, r *task.PidsRequest) (*task.PidsResponse, error) {
 	c, err := s.getContainer(r.ID)
 	if err != nil {
 		return nil, err
 	}
-	pids, err := s.getContainerPids(ctx, c)
+	pid, err := s.getSandboxPid(ctx, c)
 	if err != nil {
 		return nil, errgrpc.ToGRPC(err)
 	}
-	var processes []*tasktypes.ProcessInfo
-	for _, pid := range pids {
-		pInfo := tasktypes.ProcessInfo{
-			Pid: pid,
-		}
-		for _, p := range c.ExecdProcesses() {
-			if p.Pid() == int(pid) {
-				d := &runctypes.ProcessDetails{
-					ExecID: p.ID(),
-				}
-				a, err := typeurl.MarshalAnyToProto(d)
-				if err != nil {
-					return nil, fmt.Errorf("failed to marshal process %d info: %w", pid, err)
-				}
-				pInfo.Info = a
-				break
-			}
-		}
-		processes = append(processes, &pInfo)
-	}
 	return &task.PidsResponse{
-		Processes: processes,
+		Processes: []*tasktypes.ProcessInfo{{Pid: pid}},
 	}, nil
 }
 
 // CloseIO closes the I/O context of the container.
+//
+// +checklocksexclude:s.mu
 func (s *runscService) CloseIO(ctx context.Context, r *task.CloseIORequest) (*types.Empty, error) {
 	c, err := s.getContainer(r.ID)
 	if err != nil {
@@ -480,6 +561,8 @@ func (s *runscService) Checkpoint(ctx context.Context, r *task.CheckpointTaskReq
 }
 
 // Restore restores the container.
+//
+// +checklocksexclude:s.mu
 func (s *runscService) Restore(ctx context.Context, r *extension.RestoreRequest) (*task.StartResponse, error) {
 	c, err := s.getContainer(r.Start.ID)
 	if err != nil {
@@ -495,6 +578,8 @@ func (s *runscService) Restore(ctx context.Context, r *extension.RestoreRequest)
 }
 
 // Connect returns shim information such as the shim's pid.
+//
+// +checklocksexclude:s.mu
 func (s *runscService) Connect(ctx context.Context, r *task.ConnectRequest) (*task.ConnectResponse, error) {
 	var pid int
 	if c, err := s.getContainer(r.ID); err == nil {
@@ -506,6 +591,7 @@ func (s *runscService) Connect(ctx context.Context, r *task.ConnectRequest) (*ta
 	}, nil
 }
 
+// +checklocksexclude:s.mu
 func (s *runscService) Shutdown(ctx context.Context, r *task.ShutdownRequest) (*types.Empty, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -517,6 +603,7 @@ func (s *runscService) Shutdown(ctx context.Context, r *task.ShutdownRequest) (*
 	return empty, nil
 }
 
+// +checklocksexclude:s.mu
 func (s *runscService) Stats(ctx context.Context, r *task.StatsRequest) (*task.StatsResponse, error) {
 	c, err := s.getContainer(r.ID)
 	if err != nil {
@@ -529,11 +616,13 @@ func (s *runscService) Stats(ctx context.Context, r *task.StatsRequest) (*task.S
 	// using the cgroups.Metrics structure so we're returning the same type
 	// as runc.
 	//
-	// [0]: https://github.com/google/gvisor/blob/277a0d5a1fbe8272d4729c01ee4c6e374d047ebc/runsc/boot/events.go#L61-L81
+	// [0]: https://github.com/gvisor/gvisor/blob/277a0d5a1fbe8272d4729c01ee4c6e374d047ebc/runsc/boot/events.go#L61-L81
 	return c.Stats(ctx)
 }
 
 // Update updates a running container.
+//
+// +checklocksexclude:s.mu
 func (s *runscService) Update(ctx context.Context, r *task.UpdateTaskRequest) (*types.Empty, error) {
 	c, err := s.getContainer(r.ID)
 	if err != nil {
@@ -546,6 +635,8 @@ func (s *runscService) Update(ctx context.Context, r *task.UpdateTaskRequest) (*
 }
 
 // Wait waits for the container to exit.
+//
+// +checklocksexclude:s.mu
 func (s *runscService) Wait(ctx context.Context, r *task.WaitRequest) (*task.WaitResponse, error) {
 	c, err := s.getContainer(r.ID)
 	if err != nil {
@@ -565,14 +656,39 @@ func (s *runscService) Wait(ctx context.Context, r *task.WaitRequest) (*task.Wai
 	return res, nil
 }
 
+// processExits dispatches process exit notifications.
+//
+// A single loop serves every container in the shim, which with shim grouping
+// is every container in the pod. Handling an init exit kills the container's
+// remaining processes, which can block for a long time: it waits for the
+// container's runtime lock, which a checkpoint, restore, or wedged delete may
+// hold, and then for `runsc kill`. Init exits are therefore handled on their
+// own goroutine, so that they do not delay the exits of other containers, such
+// as exec'd probe processes. Exec exits are cheap and are handled inline.
+//
+// Each container has a single init process, which exits once, so this does
+// not reorder the TaskOOM and TaskExit events of an init exit. Exec exits of
+// the same container may now be published before its init TaskExit, which
+// matches containerd's runc shim, where the init exit comes last.
 func (s *runscService) processExits(ctx context.Context) {
 	for e := range s.ec {
-		s.checkProcesses(ctx, e)
+		containerID, p := s.findProcess(e.ID)
+		if p == nil {
+			continue
+		}
+		if _, isInit := p.(*proc.Init); isInit {
+			go s.handleExit(ctx, e, containerID, p)
+			continue
+		}
+		s.handleExit(ctx, e, containerID, p)
 	}
 }
 
-func (s *runscService) checkProcesses(ctx context.Context, e proc.Exit) {
-	// Find the container whose process exited.
+// findProcess returns the process with the given ID and the ID of the
+// container it belongs to, or a nil process if there is none.
+//
+// +checklocksexclude:s.mu
+func (s *runscService) findProcess(id string) (string, process.Process) {
 	s.mu.Lock()
 	var (
 		containerID string
@@ -580,7 +696,7 @@ func (s *runscService) checkProcesses(ctx context.Context, e proc.Exit) {
 	)
 	for cid, c := range s.containers {
 		for _, p := range c.All() {
-			if p.ID() == e.ID {
+			if p.ID() == id {
 				containerID = cid
 				exitingP = p
 				break
@@ -591,18 +707,18 @@ func (s *runscService) checkProcesses(ctx context.Context, e proc.Exit) {
 		}
 	}
 	s.mu.Unlock()
-	if exitingP == nil {
-		return
-	}
-	p := exitingP
+	return containerID, exitingP
+}
 
+// handleExit records the exit of process p of container containerID and
+// publishes the corresponding events.
+func (s *runscService) handleExit(ctx context.Context, e proc.Exit, containerID string, p process.Process) {
 	ip, isInit := p.(*proc.Init)
 	if isInit {
 		// Ensure all children are killed.
 		log.L.Debugf("Container init process exited, killing all container processes")
 		ip.KillAll(ctx)
 	}
-	p.SetExited(e.Status)
 	// On init process exit, synchronously check the cgroup for OOM kills
 	// before publishing the exit event. The async OOM notification via
 	// EventChan (cgroups v2) can lose the race against the container exit
@@ -611,7 +727,20 @@ func (s *runscService) checkProcesses(ctx context.Context, e proc.Exit) {
 	// exec processes share the sandbox cgroup and would produce spurious
 	// events.
 	// Use the per-container id for TaskOOM routing.
-	if isInit && s.oomPoller.isOOM(containerID) {
+	oom := oomNotKilled
+	if isInit {
+		oom = s.oomPoller.isOOM(containerID)
+	}
+	// When the memcg kill lands on the sentry itself, `runsc wait` cannot
+	// recover the real signal status and the shim substitutes the generic
+	// InternalErrorCode. Since the cgroup confirms an OOM kill, report the
+	// status tooling expects for SIGKILL (137). A real status reported by
+	// runsc is never overridden.
+	if oom.killed() && e.Status == proc.InternalErrorCode {
+		e.Status = 128 + int(unix.SIGKILL)
+	}
+	p.SetExited(e.Status)
+	if oom == oomKilledUnpublished {
 		s.send(&events.TaskOOM{ContainerID: containerID})
 	}
 	s.send(&events.TaskExit{
@@ -627,6 +756,7 @@ func (s *runscService) send(event any) {
 	s.events <- event
 }
 
+// +checklocksexclude:s.mu
 func (s *runscService) allProcessesForAllContainers() (o []process.Process) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -638,40 +768,51 @@ func (s *runscService) allProcessesForAllContainers() (o []process.Process) {
 	return o
 }
 
-func (s *runscService) getContainerPids(ctx context.Context, c *Container) ([]uint32, error) {
+// getSandboxPid returns the host PID of the sandbox process that runs the
+// container.
+func (s *runscService) getSandboxPid(ctx context.Context, c *Container) (uint32, error) {
 	p, err := c.Process("")
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
-	ps, err := p.(*proc.Init).Runtime().Ps(ctx, c.ID)
+	initProc := p.(*proc.Init)
+	// `runsc ps` fails when `runsc`'s state does not have the container as
+	// running or paused, or when the sandbox process is gone, which is the
+	// property we want here.
+	err = initProc.RuntimeCall(ctx, func(ctx context.Context, runtime *runsccmd.Runsc) error {
+		return runtime.Ps(ctx, c.ID)
+	})
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
-	pids := make([]uint32, 0, len(ps))
-	for _, pid := range ps {
-		pids = append(pids, uint32(pid))
+	pid := initProc.Pid()
+	if pid <= 0 {
+		return 0, fmt.Errorf("container %q has no sandbox process", c.ID)
 	}
-	return pids, nil
+	return uint32(pid), nil
 }
 
-// publishFailureIsFatal reports whether a failure to publish an event is fatal.
-// An empty TTRPC_ADDRESS means no event sink is configured (as under CRI-O), so
-// the publisher can never connect and publish errors are expected.
-func publishFailureIsFatal() bool {
-	return os.Getenv("TTRPC_ADDRESS") != ""
-}
-
+// forward publishes events until s.events is closed on shutdown, then closes
+// the publisher. This matches the runc shim.
+//
+// A publish error is logged rather than fatal. The publisher has already queued
+// the event for retry, and it fails for transient reasons such as containerd
+// restarting, or permanently when no event sink is configured (as under CRI-O).
+// Exiting the shim instead would take down every container it serves, which is
+// the whole pod with shim grouping.
 func (s *runscService) forward(ctx context.Context, publisher shim.Publisher) {
-	isFatal := publishFailureIsFatal()
+	// Detach from the shim context, which is done once shutdown completes, so
+	// that events still queued at that point don't fail immediately. This is
+	// best effort: the shim exits as soon as shutdown completes.
+	ns, _ := namespaces.Namespace(ctx)
+	ctx = namespaces.WithNamespace(context.Background(), ns)
 	for e := range s.events {
-		if err := publisher.Publish(ctx, getTopic(e), e); err != nil {
-			if isFatal {
-				// Should not happen when an event sink is configured.
-				panic(fmt.Errorf("post event: %w", err))
-			}
-			log.L.Warningf("Failed to post event (no containerd event sink): %v", err)
+		topic := getTopic(e)
+		if err := publisher.Publish(ctx, topic, e); err != nil {
+			log.L.WithError(err).Warningf("Failed to post event, topic: %q", topic)
 		}
 	}
+	publisher.Close()
 }
 
 func getTopic(e any) string {
@@ -733,6 +874,12 @@ func newInit(workDir, namespace string, platform stdio.Platform, r *proc.CreateC
 	p.IoGID = int(options.IoGID)
 	p.Sandbox = specutils.SpecContainerType(spec) == specutils.ContainerTypeSandbox
 	p.UserLog = utils.UserLogPath(spec)
+	if uid, err := utils.PodUID(spec, r.Bundle); err == nil {
+		p.K8sPodUID = uid
+	}
+	// Enable FUSE connection abort on teardown if the annotation is set on the
+	// spec or the pod sandbox spec.
+	p.FuseAbort = utils.FuseAbortOnTeardown(spec, r.Bundle)
 	p.Monitor = reaper.Default
 	return p, nil
 }
@@ -793,6 +940,8 @@ func NewGvisorTaskServer(s extension.TaskServiceExt) *GvisorTaskServer {
 }
 
 // Checkpoint implements taskServer.GvisorTaskServiceExt.
+//
+// +checklocksexclude:g.s.mu
 func (g *GvisorTaskServer) Checkpoint(ctx context.Context, req *pb.CheckpointRequest) (*pb.CheckpointResponse, error) {
 	c, err := g.s.getContainer(req.GetId())
 	if err != nil {
@@ -806,9 +955,6 @@ func (g *GvisorTaskServer) Checkpoint(ctx context.Context, req *pb.CheckpointReq
 	if !ok {
 		return nil, fmt.Errorf("process is not init process")
 	}
-
-	// Set debug options on the runtime for this execution
-	runsc := setDebug(initProc.Runtime(), req.GetDebug())
 
 	opts := &runsccmd.CheckpointOpts{
 		ImagePath:                 req.GetImagePath(),
@@ -824,20 +970,22 @@ func (g *GvisorTaskServer) Checkpoint(ctx context.Context, req *pb.CheckpointReq
 		FSPath:                    req.GetFsPath(),
 	}
 
-	if req.GetFsCheckpoint() {
-		if err := runsc.FSCheckpoint(ctx, c.ID, opts); err != nil {
-			return nil, err
+	if err := initProc.Checkpoint(ctx, func(ctx context.Context, runtime *runsccmd.Runsc) error {
+		runtime = setDebug(runtime, req.GetDebug())
+		if req.GetFsCheckpoint() {
+			return runtime.FSCheckpoint(ctx, c.ID, opts)
 		}
-	} else {
-		if err := runsc.Checkpoint(ctx, c.ID, opts); err != nil {
-			return nil, err
-		}
+		return runtime.Checkpoint(ctx, c.ID, opts)
+	}); err != nil {
+		return nil, err
 	}
 
 	return &pb.CheckpointResponse{}, nil
 }
 
 // Wait implements taskServer.GvisorTaskServiceExt.
+//
+// +checklocksexclude:g.s.mu
 func (g *GvisorTaskServer) Wait(ctx context.Context, req *pb.WaitRequest) (*pb.WaitResponse, error) {
 	c, err := g.s.getContainer(req.GetId())
 	if err != nil {
@@ -879,12 +1027,16 @@ func (g *GvisorTaskServer) Wait(ctx context.Context, req *pb.WaitRequest) (*pb.W
 }
 
 // State implements taskServer.GvisorTaskServiceExt.
+//
+// +checklocksexclude:g.s.mu
 func (g *GvisorTaskServer) State(ctx context.Context, req *pb.StateRequest) (*pb.StateResponse, error) {
 	if c, err := g.s.getContainer(req.GetId()); err == nil {
 		if p, err := c.Process(""); err == nil {
 			if initProc, ok := p.(*proc.Init); ok {
-				runsc := setDebug(initProc.Runtime(), req.GetDebug())
-				if _, err := runsc.State(ctx, c.ID); err != nil {
+				if err := initProc.RuntimeCall(ctx, func(ctx context.Context, runtime *runsccmd.Runsc) error {
+					_, err := setDebug(runtime, req.GetDebug()).State(ctx, c.ID)
+					return err
+				}); err != nil {
 					log.L.Debugf("State with debug failed: %v", err)
 				}
 			}
@@ -921,10 +1073,14 @@ func (g *GvisorTaskServer) State(ctx context.Context, req *pb.StateRequest) (*pb
 
 // Version implements taskServer.GvisorTaskServiceExt.
 func (g *GvisorTaskServer) Version(ctx context.Context, req *pb.VersionRequest) (*pb.VersionResponse, error) {
-	cmd := exec.Command("runsc", "-version")
-	if g.s.runtime.Command != "" {
-		cmd = exec.Command(g.s.runtime.Command, "-version")
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	command := runsccmd.DefaultCommand
+	if configured := g.s.versionCommand.Load(); configured != nil && *configured != "" {
+		command = *configured
 	}
+	cmd := exec.CommandContext(ctx, command, "-version")
+	cmd.WaitDelay = 5 * time.Second
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get runsc version: %w, output: %s", err, string(out))

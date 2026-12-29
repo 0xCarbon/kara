@@ -45,6 +45,9 @@ PosixError DumpLinks(const FileDescriptor& fd, uint32_t seq,
 PosixErrorOr<std::vector<Link>> DumpLinks();
 PosixErrorOr<std::vector<Link>> DumpLinks(const FileDescriptor& fd);
 
+// Returns the named link on the system. ENOENT if not found.
+PosixErrorOr<Link> GetLinkByName(const std::string& name);
+
 // Returns the loopback link on the system. ENOENT if not found.
 PosixErrorOr<Link> LoopbackLink();
 
@@ -85,6 +88,13 @@ PosixError AddUnicastRoute(int interface, int family, int prefixlen,
 // DelRoute removes a route to the given dst subnet via the given interface.
 PosixError DelUnicastRoute(int interface, int family, int prefixlen,
                            const void* dst, int dstlen);
+
+// ReplaceUnicastRouteViaGateway replaces the route to the given dst subnet via
+// the given interface with one through the on-link gateway gw, using the same
+// metric as AddUnicastRoute.
+PosixError ReplaceUnicastRouteViaGateway(int interface, int family,
+                                         int prefixlen, const void* dst,
+                                         const void* gw, int addrlen);
 
 // AddExclusiveLookupInTableRule adds a PBR rule that performs a route lookup
 // against the given table, for all packets destined to the given subnet.

@@ -32,9 +32,12 @@ import (
 // application thread's stack pointer.
 //
 // Preconditions: mm.as != nil.
+//
+// +checklocksexclude:mm.mappingMu
+// +checklocksexclude:mm.activeMu
 func (mm *MemoryManager) HandleUserFault(ctx context.Context, addr hostarch.Addr, at hostarch.AccessType, sp hostarch.Addr) error {
 	addr = hostarch.UntaggedUserAddr(addr)
-	ar, ok := addr.RoundDown().ToRange(hostarch.PageSize)
+	ar, ok := addr.RoundDown().ToRange(uint64(hostarch.PageSize))
 	if !ok {
 		return linuxerr.EFAULT
 	}
@@ -72,6 +75,9 @@ func (mm *MemoryManager) HandleUserFault(ctx context.Context, addr hostarch.Addr
 }
 
 // MMap establishes a memory mapping.
+//
+// +checklocksexclude:mm.mappingMu
+// +checklocksexclude:mm.activeMu
 func (mm *MemoryManager) MMap(ctx context.Context, opts memmap.MMapOpts) (hostarch.Addr, error) {
 	if opts.Length == 0 {
 		return 0, linuxerr.EINVAL
@@ -155,7 +161,7 @@ func (mm *MemoryManager) MMap(ctx context.Context, opts memmap.MMapOpts) (hostar
 		// Get pmas and map as requested.
 		mm.populateVMAAndUnlock(ctx, vseg, ar, opts.PlatformEffect)
 
-	case opts.Mappable == nil && length <= hostarch.HugePageSize:
+	case opts.Mappable == nil && length <= hostarch.Addr(hostarch.HugePageSize):
 		// NOTE(b/63077076, b/63360184): Get pmas and map eagerly in the hope
 		// that doing so will save on future page faults. We only do this for
 		// anonymous mappings, since otherwise the cost of
@@ -174,9 +180,10 @@ func (mm *MemoryManager) MMap(ctx context.Context, opts memmap.MMapOpts) (hostar
 // populateVMA obtains pmas for addresses in ar in the given vma, and maps them
 // into mm.as if it is active.
 //
-// Preconditions:
-//   - mm.mappingMu must be locked.
-//   - vseg.Range().IsSupersetOf(ar).
+// Preconditions: vseg.Range().IsSupersetOf(ar).
+//
+// +checklocksread:mm.mappingMu
+// +checklocksexclude:mm.activeMu
 func (mm *MemoryManager) populateVMA(ctx context.Context, vseg vmaIterator, ar hostarch.AddrRange, platformEffect memmap.MMapPlatformEffect) error {
 	if !vseg.ValuePtr().effectivePerms.Any() {
 		// mm.mapASLocked() will no-op due to platform.AddressSpace.MapFile()
@@ -221,6 +228,7 @@ func (mm *MemoryManager) populateVMA(ctx context.Context, vseg vmaIterator, ar h
 //
 // Postconditions: mm.mappingMu will be unlocked.
 // +checklocksrelease:mm.mappingMu
+// +checklocksexclude:mm.activeMu
 func (mm *MemoryManager) populateVMAAndUnlock(ctx context.Context, vseg vmaIterator, ar hostarch.AddrRange, platformEffect memmap.MMapPlatformEffect) {
 	if !vseg.ValuePtr().effectivePerms.Any() {
 		// Linux doesn't populate inaccessible pages. See
@@ -258,6 +266,9 @@ func (mm *MemoryManager) populateVMAAndUnlock(ctx context.Context, vseg vmaItera
 }
 
 // MapStack allocates the initial process stack.
+//
+// +checklocksexclude:mm.mappingMu
+// +checklocksexclude:mm.activeMu
 func (mm *MemoryManager) MapStack(ctx context.Context) (hostarch.AddrRange, error) {
 	// maxStackSize is the maximum supported process stack size in bytes.
 	//
@@ -269,8 +280,9 @@ func (mm *MemoryManager) MapStack(ctx context.Context) (hostarch.AddrRange, erro
 	r, ok := hostarch.Addr(stackSize.Cur).RoundUp()
 	sz := uint64(r)
 	if !ok {
-		// RLIM_INFINITY rounds up to 0.
-		sz = linux.DefaultStackSoftLimit
+		// RLIM_INFINITY rounds up to 0. On Linux, an unlimited stack can grow
+		// until it reaches another mapping, so use the largest supported size.
+		sz = maxStackSize
 	} else if sz > maxStackSize {
 		ctx.Warningf("Capping stack size from RLIMIT_STACK of %v down to %v.", sz, maxStackSize)
 		sz = maxStackSize
@@ -307,6 +319,9 @@ func (mm *MemoryManager) MapStack(ctx context.Context) (hostarch.AddrRange, erro
 }
 
 // MUnmap implements the semantics of Linux's munmap(2).
+//
+// +checklocksexclude:mm.mappingMu
+// +checklocksexclude:mm.activeMu
 func (mm *MemoryManager) MUnmap(ctx context.Context, addr hostarch.Addr, length uint64) error {
 	addr = hostarch.UntaggedUserAddr(addr)
 	if addr != addr.RoundDown() {
@@ -325,6 +340,11 @@ func (mm *MemoryManager) MUnmap(ctx context.Context, addr hostarch.Addr, length 
 	}
 
 	mm.mappingMu.Lock()
+	// Sealed vmas may not be unmapped.
+	if mm.isSealedLocked(ar) {
+		mm.mappingMu.Unlock()
+		return linuxerr.EPERM
+	}
 	_, droppedIDs := mm.unmapLocked(ctx, ar, nil /* droppedIDs */)
 	mm.mappingMu.Unlock()
 
@@ -362,6 +382,9 @@ const (
 )
 
 // MRemap implements the semantics of Linux's mremap(2).
+//
+// +checklocksexclude:mm.mappingMu
+// +checklocksexclude:mm.activeMu
 func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldSize uint64, newSize uint64, opts MRemapOpts) (hostarch.Addr, error) {
 	oldAddr = hostarch.UntaggedUserAddr(oldAddr)
 
@@ -400,6 +423,17 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 	vseg := mm.vmas.FindSegment(oldAddr)
 	if !vseg.Ok() {
 		return 0, linuxerr.EFAULT
+	}
+
+	// Sealed vmas may not be resized, moved, or copied. oldSize can be 0, so
+	// check the vmas starting at oldAddr.
+	if vseg.ValuePtr().sealed || mm.isSealedLocked(hostarch.AddrRange{Start: oldAddr, End: oldEnd}) {
+		return 0, linuxerr.EPERM
+	}
+
+	// Only shared mappings can be copied.
+	if oldSize == 0 && vseg.ValuePtr().private {
+		return 0, linuxerr.EINVAL
 	}
 
 	if vma := vseg.ValuePtr(); newSize > oldSize && vma.mappable != nil {
@@ -458,10 +492,13 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 		}
 		// "Grow" the existing vma by creating a new mergeable one.
 		vma := vseg.ValuePtr()
+		dontfork := vma.dontfork
+		dontdump := vma.dontdump
 		var newOffset uint64
 		if vma.mappable != nil {
 			newOffset = vseg.mappableRange().End
 		}
+		mlockMode := vma.mlockMode
 		var vseg vmaIterator
 		var ar hostarch.AddrRange
 		var err error
@@ -477,12 +514,21 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 			Private:         vma.private,
 			GrowsDown:       vma.growsDown,
 			Stack:           vma.isStack,
+			EagerForkCopy:   vma.eagerForkCopy,
 			MLockMode:       vma.mlockMode,
 			Name:            vma.name,
 			NameMut:         vma.nameMut,
 		}, droppedIDs)
 		if err == nil {
-			if vma.mlockMode == memmap.MLockEager {
+			if dontfork || dontdump {
+				// Insert may have merged this range into the next vma.
+				vseg = mm.vmas.Isolate(vseg, ar)
+				grown := vseg.ValuePtr()
+				grown.dontfork = dontfork
+				grown.dontdump = dontdump
+				vseg = mm.vmas.Unisolate(vseg)
+			}
+			if mlockMode == memmap.MLockEager {
 				mm.populateVMA(ctx, vseg, ar, memmap.PlatformEffectCommit)
 			}
 			return oldAddr, nil
@@ -498,7 +544,13 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 	var newAR hostarch.AddrRange
 	switch opts.Move {
 	case MRemapMayMove:
-		newAddr, err := mm.findAvailableLocked(newSize, findAvailableOpts{})
+		vma := vseg.ValuePtr()
+		newAddr, err := mm.findAvailableLocked(newSize, findAvailableOpts{
+			Mappable:  vma.mappable,
+			Offset:    vma.off + uint64(oldAddr-vseg.Start()),
+			GrowsDown: vma.growsDown,
+			Stack:     vma.isStack,
+		})
 		if err != nil {
 			return 0, err
 		}
@@ -519,13 +571,22 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 		}
 
 		// Check that the new region is valid.
+		vma := vseg.ValuePtr()
 		_, err := mm.findAvailableLocked(newSize, findAvailableOpts{
-			Addr:  newAddr,
-			Fixed: true,
-			Unmap: true,
+			Mappable:  vma.mappable,
+			Offset:    vma.off + uint64(oldAddr-vseg.Start()),
+			Addr:      newAddr,
+			Fixed:     true,
+			Unmap:     true,
+			GrowsDown: vma.growsDown,
+			Stack:     vma.isStack,
 		})
 		if err != nil {
 			return 0, err
+		}
+		// Sealed areas cannot be moved to.
+		if mm.isSealedLocked(newAR) {
+			return 0, linuxerr.EPERM
 		}
 
 		// Unmap any mappings at the destination.
@@ -547,8 +608,11 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 
 	oldAR := hostarch.AddrRange{oldAddr, oldEnd}
 
-	// Check that oldEnd maps to the same vma as oldAddr.
-	if vseg.End() < oldEnd {
+	// Check that a vma still exists at oldAddr and that oldEnd maps to it. An
+	// empty source range (oldSize == 0) doesn't overlap newAR, so unmapping
+	// the destination may have removed the source vma; Linux's
+	// mm/mremap.c:mremap_to() returns EFAULT when vma_lookup() then fails.
+	if !vseg.Ok() || vseg.End() < oldEnd {
 		return 0, linuxerr.EFAULT
 	}
 
@@ -637,6 +701,9 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 }
 
 // MProtect implements the semantics of Linux's mprotect(2).
+//
+// +checklocksexclude:mm.mappingMu
+// +checklocksexclude:mm.activeMu
 func (mm *MemoryManager) MProtect(addr hostarch.Addr, length uint64, realPerms hostarch.AccessType, growsDown bool) error {
 	addr = hostarch.UntaggedUserAddr(addr)
 	if addr.RoundDown() != addr {
@@ -678,6 +745,10 @@ func (mm *MemoryManager) MProtect(addr hostarch.Addr, length uint64, realPerms h
 		if ar.Start < vseg.Start() {
 			return linuxerr.ENOMEM
 		}
+	}
+	// Sealed areas cannot have their permissions changed.
+	if mm.isSealedLocked(ar) {
+		return linuxerr.EPERM
 	}
 
 	mm.activeMu.Lock()
@@ -742,6 +813,8 @@ func (mm *MemoryManager) MProtect(addr hostarch.Addr, length uint64, realPerms h
 }
 
 // BrkSetup sets mm's brk address to addr and its brk size to 0.
+//
+// +checklocksexclude:mm.mappingMu
 func (mm *MemoryManager) BrkSetup(ctx context.Context, addr hostarch.Addr) {
 	var droppedIDs []memmap.MappingIdentity
 	mm.mappingMu.Lock()
@@ -758,6 +831,9 @@ func (mm *MemoryManager) BrkSetup(ctx context.Context, addr hostarch.Addr) {
 
 // Brk implements the semantics of Linux's brk(2), except that it returns an
 // error on failure.
+//
+// +checklocksexclude:mm.mappingMu
+// +checklocksexclude:mm.activeMu
 func (mm *MemoryManager) Brk(ctx context.Context, addr hostarch.Addr) (hostarch.Addr, error) {
 	mm.mappingMu.Lock()
 	// Can't defer mm.mappingMu.Unlock(); see below.
@@ -842,6 +918,9 @@ func (mm *MemoryManager) Brk(ctx context.Context, addr hostarch.Addr) (hostarch.
 
 // MLock implements the semantics of Linux's mlock()/mlock2()/munlock(),
 // depending on mode.
+//
+// +checklocksexclude:mm.mappingMu
+// +checklocksexclude:mm.activeMu
 func (mm *MemoryManager) MLock(ctx context.Context, addr hostarch.Addr, length uint64, mode memmap.MLockMode) error {
 	addr = hostarch.UntaggedUserAddr(addr)
 	// Linux allows this to overflow.
@@ -964,6 +1043,9 @@ type MLockAllOpts struct {
 
 // MLockAll implements the semantics of Linux's mlockall()/munlockall(),
 // depending on opts.
+//
+// +checklocksexclude:mm.mappingMu
+// +checklocksexclude:mm.activeMu
 func (mm *MemoryManager) MLockAll(ctx context.Context, opts MLockAllOpts) error {
 	if !opts.Current && !opts.Future {
 		return linuxerr.EINVAL
@@ -1033,6 +1115,8 @@ func (mm *MemoryManager) MLockAll(ctx context.Context, opts MLockAllOpts) error 
 }
 
 // NumaPolicy implements the semantics of Linux's get_mempolicy(MPOL_F_ADDR).
+//
+// +checklocksexclude:mm.mappingMu
 func (mm *MemoryManager) NumaPolicy(addr hostarch.Addr) (linux.NumaPolicy, uint64, error) {
 	mm.mappingMu.RLock()
 	defer mm.mappingMu.RUnlock()
@@ -1045,6 +1129,8 @@ func (mm *MemoryManager) NumaPolicy(addr hostarch.Addr) (linux.NumaPolicy, uint6
 }
 
 // SetNumaPolicy implements the semantics of Linux's mbind().
+//
+// +checklocksexclude:mm.mappingMu
 func (mm *MemoryManager) SetNumaPolicy(addr hostarch.Addr, length uint64, policy linux.NumaPolicy, nodemask uint64) error {
 	if !addr.IsPageAligned() {
 		return linuxerr.EINVAL
@@ -1113,6 +1199,9 @@ func madviseAddrRange(addr hostarch.Addr, length uint64) (hostarch.AddrRange, er
 }
 
 // Decommit implements the semantics of Linux's madvise(MADV_DONTNEED).
+//
+// +checklocksexclude:mm.mappingMu
+// +checklocksexclude:mm.activeMu
 func (mm *MemoryManager) Decommit(addr hostarch.Addr, length uint64) error {
 	addr = hostarch.UntaggedUserAddr(addr)
 	ar, err := madviseAddrRange(addr, length)
@@ -1125,6 +1214,10 @@ func (mm *MemoryManager) Decommit(addr hostarch.Addr, length uint64) error {
 
 	mm.mappingMu.RLock()
 	defer mm.mappingMu.RUnlock()
+	// Sealed vmas may not be decommitted.
+	if mm.isSealedLocked(ar) {
+		return linuxerr.EPERM
+	}
 	mm.activeMu.Lock()
 	defer mm.activeMu.Unlock()
 
@@ -1166,7 +1259,7 @@ func (mm *MemoryManager) Decommit(addr hostarch.Addr, length uint64) error {
 				psegAR := pseg.Range().Intersect(vsegAR)
 				if !psegAR.IsHugePageAligned() {
 					firstHugeStart := psegAR.Start.HugeRoundDown()
-					firstHugeEnd := firstHugeStart + hostarch.HugePageSize
+					firstHugeEnd := firstHugeStart + hostarch.Addr(hostarch.HugePageSize)
 					lastWholeHugeEnd := psegAR.End.HugeRoundDown()
 					if firstHugeStart != psegAR.Start {
 						// psegAR.Start is not hugepage-aligned.
@@ -1260,6 +1353,15 @@ func (mm *MemoryManager) Decommit(addr hostarch.Addr, length uint64) error {
 // address range that are not mapped, the Linux version of madvise() ignores
 // them and applies the call to the rest (but returns ENOMEM from the system
 // call, as it should)."
+//
+// - If any vma in the range is sealed, madviseMutateVMAs returns EPERM without
+// calling f.
+//
+// f runs synchronously under mappingMu. It must preserve the iterator's
+// validity and must not reacquire mappingMu. checklocks cannot carry the
+// held lock state or iterator ownership through the function value.
+//
+// +checklocksexclude:mm.mappingMu
 func (mm *MemoryManager) madviseMutateVMAs(addr hostarch.Addr, length uint64, f func(vseg vmaIterator) error) error {
 	ar, err := madviseAddrRange(addr, length)
 	if err != nil {
@@ -1271,6 +1373,10 @@ func (mm *MemoryManager) madviseMutateVMAs(addr hostarch.Addr, length uint64, f 
 
 	mm.mappingMu.Lock()
 	defer mm.mappingMu.Unlock()
+	// Sealed vmas may not be modified.
+	if mm.isSealedLocked(ar) {
+		return linuxerr.EPERM
+	}
 	vseg := mm.vmas.LowerBoundSegmentSplitBefore(ar.Start)
 	if !vseg.Ok() {
 		return linuxerr.ENOMEM
@@ -1307,6 +1413,8 @@ func (mm *MemoryManager) madviseMutateVMAs(addr hostarch.Addr, length uint64, f 
 // SetDontFork implements the semantics of madvise MADV_DONTFORK.
 //
 // Preconditions: addr and length are page-aligned.
+//
+// +checklocksexclude:mm.mappingMu
 func (mm *MemoryManager) SetDontFork(addr hostarch.Addr, length uint64, dontfork bool) error {
 	addr = hostarch.UntaggedUserAddr(addr)
 	return mm.madviseMutateVMAs(addr, length, func(vseg vmaIterator) error {
@@ -1315,8 +1423,24 @@ func (mm *MemoryManager) SetDontFork(addr hostarch.Addr, length uint64, dontfork
 	})
 }
 
+// SetDontDump implements the semantics of madvise MADV_DONTDUMP and
+// MADV_DODUMP.
+//
+// TODO(b/72045799): Core dumps are not implemented; this only affects smaps.
+//
+// +checklocksexclude:mm.mappingMu
+func (mm *MemoryManager) SetDontDump(addr hostarch.Addr, length uint64, dontdump bool) error {
+	addr = hostarch.UntaggedUserAddr(addr)
+	return mm.madviseMutateVMAs(addr, length, func(vseg vmaIterator) error {
+		vseg.ValuePtr().dontdump = dontdump
+		return nil
+	})
+}
+
 // SetVMAAnonName implements the semantics of Linux's
 // prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME).
+//
+// +checklocksexclude:mm.mappingMu
 func (mm *MemoryManager) SetVMAAnonName(addr hostarch.Addr, length uint64, name string, nameIsNil bool) error {
 	// Check that name contains only valid characters; compare Linux
 	// kernel/sys.c:is_valid_name_char(). `for ... := range string`
@@ -1359,6 +1483,8 @@ type MSyncOpts struct {
 }
 
 // MSync implements the semantics of Linux's msync().
+//
+// +checklocksexclude:mm.mappingMu
 func (mm *MemoryManager) MSync(ctx context.Context, addr hostarch.Addr, length uint64, opts MSyncOpts) error {
 	addr = hostarch.UntaggedUserAddr(addr)
 	if addr != addr.RoundDown() {
@@ -1436,6 +1562,8 @@ func (mm *MemoryManager) MSync(ctx context.Context, addr hostarch.Addr, length u
 }
 
 // GetSharedFutexKey is used by kernel.Task.GetSharedKey.
+//
+// +checklocksexclude:mm.mappingMu
 func (mm *MemoryManager) GetSharedFutexKey(ctx context.Context, addr hostarch.Addr) (futex.Key, error) {
 	ar, ok := addr.ToRange(4) // sizeof(int32).
 	if !ok {
@@ -1470,6 +1598,8 @@ func (mm *MemoryManager) GetSharedFutexKey(ctx context.Context, addr hostarch.Ad
 
 // VirtualMemorySize returns the combined length in bytes of all mappings in
 // mm.
+//
+// +checklocksexclude:mm.mappingMu
 func (mm *MemoryManager) VirtualMemorySize() uint64 {
 	mm.mappingMu.RLock()
 	defer mm.mappingMu.RUnlock()
@@ -1478,6 +1608,8 @@ func (mm *MemoryManager) VirtualMemorySize() uint64 {
 
 // VirtualMemorySizeRange returns the combined length in bytes of all mappings
 // in ar in mm.
+//
+// +checklocksexclude:mm.mappingMu
 func (mm *MemoryManager) VirtualMemorySizeRange(ar hostarch.AddrRange) uint64 {
 	mm.mappingMu.RLock()
 	defer mm.mappingMu.RUnlock()
@@ -1485,6 +1617,8 @@ func (mm *MemoryManager) VirtualMemorySizeRange(ar hostarch.AddrRange) uint64 {
 }
 
 // ResidentSetSize returns the value advertised as mm's RSS in bytes.
+//
+// +checklocksexclude:mm.activeMu
 func (mm *MemoryManager) ResidentSetSize() uint64 {
 	mm.activeMu.RLock()
 	defer mm.activeMu.RUnlock()
@@ -1492,6 +1626,8 @@ func (mm *MemoryManager) ResidentSetSize() uint64 {
 }
 
 // MaxResidentSetSize returns the value advertised as mm's max RSS in bytes.
+//
+// +checklocksexclude:mm.activeMu
 func (mm *MemoryManager) MaxResidentSetSize() uint64 {
 	mm.activeMu.RLock()
 	defer mm.activeMu.RUnlock()
@@ -1499,6 +1635,8 @@ func (mm *MemoryManager) MaxResidentSetSize() uint64 {
 }
 
 // VirtualDataSize returns the size of private data segments in mm.
+//
+// +checklocksexclude:mm.mappingMu
 func (mm *MemoryManager) VirtualDataSize() uint64 {
 	mm.mappingMu.RLock()
 	defer mm.mappingMu.RUnlock()
@@ -1530,6 +1668,8 @@ func (mm *MemoryManager) IsMembarrierRSeqEnabled() bool {
 }
 
 // FindVMAByName finds a vma with the specified name and returns its start address and offset.
+//
+// +checklocksexclude:mm.mappingMu
 func (mm *MemoryManager) FindVMAByName(ar hostarch.AddrRange, name string) (hostarch.Addr, uint64, error) {
 	mm.mappingMu.RLock()
 	defer mm.mappingMu.RUnlock()
@@ -1552,6 +1692,8 @@ func (mm *MemoryManager) FindVMAByName(ar hostarch.AddrRange, name string) (host
 // error if addr is not mapped. The RDMA proxy uses it to bound a
 // driver-private DMA buffer (work queue / doorbell) whose backing region the
 // guest describes by start address only, with no explicit length.
+//
+// +checklocksexclude:mm.mappingMu
 func (mm *MemoryManager) FindVMARange(addr hostarch.Addr) (hostarch.AddrRange, error) {
 	mm.mappingMu.RLock()
 	defer mm.mappingMu.RUnlock()

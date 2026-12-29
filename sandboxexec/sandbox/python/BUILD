@@ -1,5 +1,5 @@
-# Placeholder: load py_library
-# Placeholder: load py_test
+load("@rules_python//python:py_library.bzl", "py_library")
+load("//tools:defs.bzl", "py_test")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -16,11 +16,18 @@ py_library(
     visibility = ["//:__subpackages__"],
 )
 
+exports_files(
+    ["gvisor/sandbox.py"],
+    visibility = ["//:__subpackages__"],
+)
+
 py_test(
     name = "sandbox_py_test",
     srcs = ["tests/sandbox_test.py"],
     data = ["//:release"],
     main = "tests/sandbox_test.py",
+    # runsc creates namespaces and cgroups for its sandboxes.
+    privileged = True,
     tags = ["nogotsan"],
     deps = [
         ":sandbox_py",

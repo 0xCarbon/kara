@@ -7,7 +7,17 @@ package(
 
 go_library(
     name = "root",
-    srcs = ["root.go"],
+    testonly = True,
+    srcs = [
+        "containerd_harness.go",
+        "root.go",
+    ],
+    deps = [
+        "//pkg/test/dockerutil",
+        "//pkg/test/testutil",
+        "//runsc/flag",
+        "@com_github_docker_docker//api/types/mount:go_default_library",
+    ],
 )
 
 go_test(
@@ -16,8 +26,6 @@ go_test(
     srcs = [
         "cgroup_test.go",
         "chroot_test.go",
-        "crictl_sandbox_test.go",
-        "crictl_test.go",
         "main_test.go",
         "oom_score_adj_test.go",
         "runsc_test.go",
@@ -26,10 +34,54 @@ go_test(
     data = [
         "//:release",
     ],
-    library = ":root",
+    embed = [":root"],
+    local = True,
     pure = True,
     tags = [
-        "local",
+        "manual",
+    ],
+    visibility = ["//:sandbox"],
+    deps = [
+        "//pkg/cleanup",
+        "//pkg/oomscore",
+        "//pkg/test/dockerutil",
+        "//pkg/test/sandboxposture",
+        "//pkg/test/testutil",
+        "//runsc/boot/sentryapi",
+        "//runsc/cgroup",
+        "//runsc/config",
+        "//runsc/container",
+        "//runsc/flag",
+        "//runsc/sandbox",
+        "//runsc/specutils",
+        "@com_github_cenkalti_backoff//:go_default_library",
+        "@com_github_cilium_ebpf//:go_default_library",
+        "@com_github_cilium_ebpf//asm:go_default_library",
+        "@com_github_cilium_ebpf//link:go_default_library",
+        "@com_github_docker_docker//api/types/container:go_default_library",
+        "@com_github_docker_docker//api/types/mount:go_default_library",
+        "@com_github_moby_sys_capability//:go_default_library",
+        "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
+        "@org_golang_x_sys//unix:go_default_library",
+    ],
+)
+
+go_test(
+    name = "crictl_test",
+    size = "large",
+    srcs = [
+        "crictl_emptydir_test.go",
+        "crictl_main_test.go",
+        "crictl_sandbox_test.go",
+        "crictl_test.go",
+    ],
+    data = [
+        "//:release",
+    ],
+    embed = [":root"],
+    local = True,
+    pure = True,
+    tags = [
         "manual",
     ],
     visibility = ["//:sandbox"],
@@ -39,15 +91,10 @@ go_test(
         "//pkg/test/dockerutil",
         "//pkg/test/sandboxposture",
         "//pkg/test/testutil",
-        "//runsc/cgroup",
         "//runsc/config",
-        "//runsc/container",
         "//runsc/flag",
         "//runsc/specutils",
-        "@com_github_cenkalti_backoff//:go_default_library",
-        "@com_github_docker_docker//api/types/container:go_default_library",
         "@com_github_moby_sys_capability//:go_default_library",
-        "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )
@@ -55,15 +102,16 @@ go_test(
 go_test(
     name = "portforward_test",
     srcs = ["portforward_test.go"],
+    local = True,
     pure = True,
     tags = [
-        "local",
         "manual",
     ],
     visibility = ["//:sandbox"],
     deps = [
         "//pkg/cleanup",
         "//pkg/test/dockerutil",
+        "//pkg/test/testutil",
         "//runsc/config",
         "//runsc/flag",
         "//runsc/specutils",

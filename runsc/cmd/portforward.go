@@ -31,7 +31,7 @@ import (
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/urpc"
-	"gvisor.dev/gvisor/runsc/boot"
+	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/cmd/util"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/container"
@@ -86,7 +86,7 @@ func (p *PortForward) SetFlags(f *flag.FlagSet) {
 
 // FetchSpec implements util.SubCommand.FetchSpec.
 func (p *PortForward) FetchSpec(conf *config.Config, f *flag.FlagSet) (string, *specs.Spec, error) {
-	c, err := p.loadContainer(conf, f, container.LoadOpts{})
+	c, err := p.loadContainer(conf, f, container.LoadOpts{ReadOnly: true})
 	if err != nil {
 		return "", nil, fmt.Errorf("loading container: %w", err)
 	}
@@ -104,7 +104,7 @@ func (p *PortForward) Execute(ctx context.Context, f *flag.FlagSet, args ...any)
 
 	portStr := f.Arg(1)
 
-	c, err := p.loadContainer(conf, f, container.LoadOpts{})
+	c, err := p.loadContainer(conf, f, container.LoadOpts{ReadOnly: true})
 	if err != nil {
 		util.Fatalf("loading container: %v", err)
 	}
@@ -135,6 +135,10 @@ func (p *PortForward) Execute(ctx context.Context, f *flag.FlagSet, args ...any)
 	}
 
 	// Start port forwarding with the local port.
+	l, err := net.Listen("tcp", ":"+strconv.Itoa(localPort))
+	if err != nil {
+		return util.Errorf("port forwarding: %v", err)
+	}
 	var wg sync.WaitGroup
 	ctx, cancel := context.WithCancel(ctx)
 	wg.Add(1)
@@ -143,7 +147,7 @@ func (p *PortForward) Execute(ctx context.Context, f *flag.FlagSet, args ...any)
 		defer wg.Done()
 		// Print message to local user.
 		fmt.Printf("Forwarding local port %d to %d...\n", localPort, portNum)
-		if err := localForward(ctx, c, localPort, uint16(portNum)); err != nil {
+		if err := localForward(ctx, c, l, uint16(portNum)); err != nil {
 			log.Warningf("port forwarding: %v", err)
 		}
 	}(localPort, portNum)
@@ -170,12 +174,8 @@ func (p *PortForward) Execute(ctx context.Context, f *flag.FlagSet, args ...any)
 	return subcommands.ExitSuccess
 }
 
-// localForward starts port forwarding from the given local port.
-func localForward(ctx context.Context, c *container.Container, localPort int, containerPort uint16) error {
-	l, err := net.Listen("tcp", ":"+strconv.Itoa(localPort))
-	if err != nil {
-		return err
-	}
+// localForward forwards connections from l to containerPort and closes l on return.
+func localForward(ctx context.Context, c *container.Container, l net.Listener, containerPort uint16) error {
 	defer l.Close()
 
 	localConnChan := make(chan net.Conn, 1)
@@ -226,7 +226,7 @@ func (p *PortForward) doStream(ctx context.Context, port string, c *container.Co
 		return fmt.Errorf("invalid port string %q: %v", port, err)
 	}
 
-	if p.portNum < 0 || p.portNum > math.MaxUint16 {
+	if p.portNum <= 0 || p.portNum > math.MaxUint16 {
 		return fmt.Errorf("invalid port %d: %v", p.portNum, err)
 	}
 
@@ -236,7 +236,7 @@ func (p *PortForward) doStream(ctx context.Context, port string, c *container.Co
 	}
 	defer f.Close()
 
-	if err := c.PortForward(&boot.PortForwardOpts{
+	if err := c.PortForward(&sentryapi.PortForwardOpts{
 		Port:        uint16(p.portNum),
 		ContainerID: c.ID,
 		FilePayload: urpc.FilePayload{Files: []*os.File{f}},
@@ -273,7 +273,7 @@ func portCopy(ctx context.Context, c *container.Container, localConn net.Conn, p
 	// Request port forwarding from the sentry. This request will return
 	// immediately after port forwarding is started and connection state is
 	// handled via the UDS from then on.
-	if err := c.PortForward(&boot.PortForwardOpts{
+	if err := c.PortForward(&sentryapi.PortForwardOpts{
 		Port:        port,
 		FilePayload: urpc.FilePayload{Files: []*os.File{streamFile}},
 	}); err != nil {

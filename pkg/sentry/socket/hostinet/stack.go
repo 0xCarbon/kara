@@ -49,8 +49,7 @@ var defaultSendBufSize = inet.TCPBufferSize{
 }
 
 // Stack implements inet.Stack for host sockets. Most fields are derived from
-// the host network configuration. During restore, ReplaceConfig overwrites the
-// deserialized Stack with values from the destination host.
+// the host network configuration.
 //
 // +stateify savable
 type Stack struct {
@@ -59,12 +58,14 @@ type Stack struct {
 	tcpRecvBufSize  inet.TCPBufferSize
 	tcpSendBufSize  inet.TCPBufferSize
 	tcpSACKEnabled  bool
+	portRange       [2]uint16
 	allowRawSockets bool
 	configured      bool     `state:"nosave"`
 	netDevFile      *os.File `state:"nosave"`
 	netSNMPFile     *os.File `state:"nosave"`
 	// allowedSocketTypes is the list of allowed socket types
 	allowedSocketTypes []AllowedSocketType `state:"nosave"`
+	ipv6KeepAddrOnDown bool
 }
 
 // Destroy implements inet.Stack.Destroy.
@@ -108,6 +109,8 @@ func (s *Stack) Configure(allowRawSockets bool) error {
 		log.Warningf("Failed to read TCP send buffer size, using default values")
 	}
 
+	s.portRange = ReadPortRange()
+
 	// SACK is important for performance and even compatibility, assume it's
 	// enabled if we can't find the actual value.
 	s.tcpSACKEnabled = true
@@ -127,6 +130,18 @@ func (s *Stack) Configure(allowRawSockets bool) error {
 		log.Warningf("Failed to open /proc/net/snmp: %v", err)
 	} else {
 		s.netSNMPFile = f
+	}
+
+	// keep_addr_on_down is >0 when enabled, and 0 (system default) or <0 when
+	// disabled.
+	if contents, err := os.ReadFile("/proc/sys/net/ipv6/conf/all/keep_addr_on_down"); err == nil {
+		if ipv6KeepAddrOnDown, err := strconv.Atoi(strings.TrimSpace(string(contents))); err == nil {
+			s.ipv6KeepAddrOnDown = ipv6KeepAddrOnDown > 0
+		} else {
+			log.Warningf("Failed to parse IPv6 keep_addr_on_down, using default values (false)")
+		}
+	} else {
+		log.Warningf("Failed to read IPv6 keep_addr_on_down, using default values (false)")
 	}
 
 	s.allowedSocketTypes = AllowedSocketTypes
@@ -153,6 +168,42 @@ func readTCPBufferSizeFile(filename string) (inet.TCPBufferSize, error) {
 		Default: int(fields[1]),
 		Max:     int(fields[2]),
 	}, nil
+}
+
+// ReadPortRange reads the host network namespace's ephemeral port range.
+// It must run before installing seccomp filters. If the range cannot be read,
+// it uses the defaults set by Linux's inet_init_net():
+// https://github.com/torvalds/linux/blob/e5f0a698b/net/ipv4/af_inet.c#L1785-L1790
+func ReadPortRange() [2]uint16 {
+	ports, err := readPortRangeFile("/proc/sys/net/ipv4/ip_local_port_range")
+	if err != nil {
+		log.Warningf("Failed to read host ephemeral port range, using default values: %v", err)
+		return [2]uint16{32768, 60999}
+	}
+	return ports
+}
+
+func readPortRangeFile(filename string) ([2]uint16, error) {
+	contents, err := os.ReadFile(filename)
+	if err != nil {
+		return [2]uint16{}, err
+	}
+	fields := strings.Fields(string(contents))
+	if len(fields) != 2 {
+		return [2]uint16{}, fmt.Errorf("invalid port range in %s: %q", filename, contents)
+	}
+	var ports [2]uint16
+	for i, field := range fields {
+		port, err := strconv.ParseUint(field, 10, 16)
+		if err != nil {
+			return [2]uint16{}, fmt.Errorf("invalid port range in %s: %w", filename, err)
+		}
+		ports[i] = uint16(port)
+	}
+	if ports[0] > ports[1] {
+		return [2]uint16{}, fmt.Errorf("invalid port range in %s: %q", filename, contents)
+	}
+	return ports, nil
 }
 
 // Interfaces implements inet.Stack.Interfaces.
@@ -252,18 +303,28 @@ func (s *Stack) SetInterface(ctx context.Context, msg *nlmsg.Message) *syserr.Er
 }
 
 // AddInterfaceAddr implements inet.Stack.AddInterfaceAddr.
-func (*Stack) AddInterfaceAddr(idx int32, addr inet.InterfaceAddr) error {
+func (*Stack) AddInterfaceAddr(_ context.Context, idx int32, addr inet.InterfaceAddr) error {
 	return addInterfaceAddr(idx, addr)
 }
 
 // RemoveInterfaceAddr implements inet.Stack.RemoveInterfaceAddr.
-func (*Stack) RemoveInterfaceAddr(idx int32, addr inet.InterfaceAddr) error {
+func (*Stack) RemoveInterfaceAddr(_ context.Context, idx int32, addr inet.InterfaceAddr) error {
 	return removeInterfaceAddr(idx, addr)
 }
 
 // SupportsIPv6 implements inet.Stack.SupportsIPv6.
 func (s *Stack) SupportsIPv6() bool {
 	return s.supportsIPv6
+}
+
+// IPv6KeepAddrOnDown implements inet.Stack.IPv6KeepAddrOnDown.
+func (s *Stack) IPv6KeepAddrOnDown() bool {
+	return s.ipv6KeepAddrOnDown
+}
+
+// SetIPv6KeepAddrOnDown implements inet.Stack.SetIPv6KeepAddrOnDown.
+func (*Stack) SetIPv6KeepAddrOnDown(bool) error {
+	return linuxerr.EACCES
 }
 
 // TCPReceiveBufferSize implements inet.Stack.TCPReceiveBufferSize.
@@ -405,6 +466,11 @@ func (s *Stack) RouteTable() []inet.Route {
 	return append([]inet.Route(nil), routes...)
 }
 
+// MulticastGroups implements inet.Stack.MulticastGroups.
+func (*Stack) MulticastGroups(int) map[int32][]inet.MulticastGroup {
+	return nil
+}
+
 // NewRoute implements inet.Stack.NewRoute.
 func (*Stack) NewRoute(ctx context.Context, msg *nlmsg.Message) *syserr.Error {
 	if err := doRouteRequest(linux.RTM_NEWROUTE, msg); err != nil {
@@ -429,8 +495,7 @@ func (*Stack) Restore() {
 	restoreListeners()
 }
 
-// ResetConfig implements inet.Stack.ResetConfig. It takes ownership of
-// the freshly configured stack's host state, including its proc net files.
+// ResetConfig implements inet.Stack.ResetConfig.
 func (s *Stack) ResetConfig() {
 	s.allowedSocketTypes = AllowedSocketTypes
 	if s.allowRawSockets {
@@ -439,9 +504,9 @@ func (s *Stack) ResetConfig() {
 	s.configured = true
 }
 
-// SetFiles sets the host proc net files for the stack.
+// SetHostConfig sets the destination host configuration after restore.
 // It takes ownership of the files.
-func (s *Stack) SetFiles(netDev, netSNMP *os.File) {
+func (s *Stack) SetHostConfig(netDev, netSNMP *os.File, ports [2]uint16) {
 	if s.netDevFile != nil {
 		s.netDevFile.Close()
 	}
@@ -450,6 +515,7 @@ func (s *Stack) SetFiles(netDev, netSNMP *os.File) {
 		s.netSNMPFile.Close()
 	}
 	s.netSNMPFile = netSNMP
+	s.portRange = ports
 }
 
 // Resume implements inet.Stack.Resume.
@@ -464,15 +530,27 @@ func (*Stack) CleanupEndpoints() []stack.TransportEndpoint { return nil }
 // RestoreCleanupEndpoints implements inet.Stack.RestoreCleanupEndpoints.
 func (*Stack) RestoreCleanupEndpoints([]stack.TransportEndpoint) {}
 
+// Forwarding implements inet.Stack.Forwarding.
+func (*Stack) Forwarding(tcpip.NetworkProtocolNumber) bool { return false }
+
 // SetForwarding implements inet.Stack.SetForwarding.
 func (*Stack) SetForwarding(tcpip.NetworkProtocolNumber, bool) error {
 	return linuxerr.EACCES
 }
 
+// GetAllowExternalLoopbackTraffic implements inet.Stack.GetAllowExternalLoopbackTraffic.
+func (*Stack) GetAllowExternalLoopbackTraffic(tcpip.NetworkProtocolNumber) (bool, error) {
+	return false, nil
+}
+
+// SetAllowExternalLoopbackTraffic implements inet.Stack.SetAllowExternalLoopbackTraffic.
+func (*Stack) SetAllowExternalLoopbackTraffic(tcpip.NetworkProtocolNumber, bool) error {
+	return linuxerr.EACCES
+}
+
 // PortRange implements inet.Stack.PortRange.
-func (*Stack) PortRange() (uint16, uint16) {
-	// Use the default Linux values per net/ipv4/af_inet.c:inet_init_net().
-	return 32768, 60999
+func (s *Stack) PortRange() (uint16, uint16) {
+	return s.portRange[0], s.portRange[1]
 }
 
 // SetPortRange implements inet.Stack.SetPortRange.

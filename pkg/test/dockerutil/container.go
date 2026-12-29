@@ -21,7 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
+	"net/netip"
 	"os"
 	"path"
 	"path/filepath"
@@ -32,7 +32,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/checkpoint"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/mount"
@@ -56,7 +55,6 @@ type Container struct {
 	id       string
 	mounts   []mount.Mount
 	links    []string
-	copyErr  error
 	cleanups []func()
 
 	// profile is the profiling hook associated with this container.
@@ -96,6 +94,10 @@ type RunOpts struct {
 	// Privileged enables privileged mode.
 	Privileged bool
 
+	Init bool
+
+	CgroupnsMode string
+
 	// Sets network mode for the container. See container.NetworkMode for types. Several options will
 	// not work w/ gVisor. For example, you can't set the "sandbox" network option for gVisor using
 	// this handle.
@@ -133,7 +135,14 @@ type RunOpts struct {
 	Annotations map[string]string
 }
 
+// shardedTests holds the names of the tests that passed testutil.ShouldRun
+// on this shard. The keys are test names; the values are empty structs.
+var shardedTests sync.Map
+
 func ensureShouldRun(logger testutil.Logger) {
+	if nameShardingDisabled.Load() {
+		return
+	}
 	// Only apply sharding to test loggers (*testing.T / *testing.B) that support Skipf.
 	// Non-test loggers (like testutil.DefaultLogger used by test/runtimes/runner/lib/lib.go)
 	// launch shared containers and manage their own sharding, so they must not be skipped or panicked.
@@ -143,9 +152,24 @@ func ensureShouldRun(logger testutil.Logger) {
 	if !ok {
 		return
 	}
-	if !testutil.ShouldRun(logger.Name()) {
-		s.Skipf("Skipping test %q for shard %d of %d", logger.Name(), testutil.Partition(), testutil.TotalPartitions())
+	name := logger.Name()
+	// A subtest that makes its first container after its parent or another
+	// ancestor made one on this shard runs on this shard. The other shards
+	// skip that ancestor. A parallel subtest that starts before its ancestor
+	// makes a container can run on two shards: the shard of the ancestor and
+	// the shard of its own name.
+	for i := 0; i < len(name); i++ {
+		if name[i] != '/' {
+			continue
+		}
+		if _, ok := shardedTests.Load(name[:i]); ok {
+			return
+		}
 	}
+	if !testutil.ShouldRun(name) {
+		s.Skipf("Skipping test %q for shard %d of %d", name, testutil.Partition(), testutil.TotalPartitions())
+	}
+	shardedTests.Store(name, struct{}{})
 }
 
 func makeContainer(ctx context.Context, logger testutil.Logger, runtime string) *Container {
@@ -342,7 +366,7 @@ func (c *Container) config(ctx context.Context, r RunOpts, args []string) (*cont
 		if len(entrypoint) == 0 || len(args) == 0 {
 			// Need to look up the image's default entrypoint/args so we can prepend to them.
 			// If we don't, then we will end up overwriting them.
-			imageInfo, _, err := c.client.ImageInspectWithRaw(ctx, image)
+			imageInfo, err := c.client.ImageInspect(ctx, image)
 			if err != nil {
 				return nil, fmt.Errorf("cannot inspect image %q: %w", image, err)
 			}
@@ -373,7 +397,7 @@ func (c *Container) config(ctx context.Context, r RunOpts, args []string) (*cont
 func (c *Container) hostConfig(r RunOpts) *container.HostConfig {
 	c.mounts = append(c.mounts, r.Mounts...)
 
-	return &container.HostConfig{
+	hc := &container.HostConfig{
 		Runtime:         c.runtime,
 		Mounts:          c.mounts,
 		Tmpfs:           r.Tmpfs,
@@ -385,6 +409,7 @@ func (c *Container) hostConfig(r RunOpts) *container.HostConfig {
 		SecurityOpt:     r.SecurityOpts,
 		ReadonlyRootfs:  r.ReadOnly,
 		NetworkMode:     container.NetworkMode(r.NetworkMode),
+		CgroupnsMode:    container.CgroupnsMode(r.CgroupnsMode),
 		Resources: container.Resources{
 			Memory:         int64(r.Memory), // In bytes.
 			CpusetCpus:     r.CpusetCpus,
@@ -393,6 +418,11 @@ func (c *Container) hostConfig(r RunOpts) *container.HostConfig {
 		},
 		Annotations: r.Annotations,
 	}
+	if r.Init {
+		init := true
+		hc.Init = &init
+	}
+	return hc
 }
 
 // Start is analogous to 'docker start'.
@@ -493,6 +523,18 @@ func (c *Container) StreamLogs(ctx context.Context, w io.Writer) error {
 	return err
 }
 
+// StreamOutput streams stdout and stderr to the given writers.
+func (c *Container) StreamOutput(ctx context.Context, stdout, stderr io.Writer) error {
+	opts := container.LogsOptions{ShowStdout: true, ShowStderr: true, Follow: true}
+	reader, err := c.client.ContainerLogs(ctx, c.id, opts)
+	if err != nil {
+		return err
+	}
+	defer reader.Close()
+	_, err = stdcopy.StdCopy(stdout, stderr, reader)
+	return err
+}
+
 // ID returns the container id.
 func (c *Container) ID() string {
 	return c.id
@@ -541,22 +583,21 @@ func (c *Container) NetworkSandboxKey(ctx context.Context) (string, error) {
 var ErrNoIP = errors.New("no IP available")
 
 // FindIP returns the IP address of the container.
-func (c *Container) FindIP(ctx context.Context, ipv6 bool) (net.IP, error) {
+func (c *Container) FindIP(ctx context.Context, ipv6 bool) (netip.Addr, error) {
 	resp, err := c.client.ContainerInspect(ctx, c.id)
 	if err != nil {
-		return nil, err
+		return netip.Addr{}, err
 	}
 
-	var ip net.IP
+	addr := resp.NetworkSettings.DefaultNetworkSettings.IPAddress
 	if ipv6 {
-		ip = net.ParseIP(resp.NetworkSettings.DefaultNetworkSettings.GlobalIPv6Address)
-	} else {
-		ip = net.ParseIP(resp.NetworkSettings.DefaultNetworkSettings.IPAddress)
+		addr = resp.NetworkSettings.DefaultNetworkSettings.GlobalIPv6Address
 	}
-	if ip == nil {
-		return net.IP{}, ErrNoIP
+	ip, err := netip.ParseAddr(addr)
+	if err != nil {
+		return netip.Addr{}, ErrNoIP
 	}
-	return ip, nil
+	return ip.Unmap(), nil
 }
 
 // FindPort returns the host port that is mapped to 'sandboxPort'.
@@ -580,31 +621,29 @@ func (c *Container) FindPort(ctx context.Context, sandboxPort int) (int, error) 
 	return port, nil
 }
 
-// CopyFiles copies in and mounts the given files. They are always ReadOnly.
-func (c *Container) CopyFiles(opts *RunOpts, target string, sources ...string) {
+// CopyFiles copies the named files to a temporary directory and adds a bind
+// mount at target to opts. Call it before creating the container so the mount
+// is included in the container configuration.
+func (c *Container) CopyFiles(opts *RunOpts, target string, sources ...string) error {
 	dir, err := os.MkdirTemp("", c.Name)
 	if err != nil {
-		c.copyErr = fmt.Errorf("os.MkdirTemp failed: %v", err)
-		return
+		return fmt.Errorf("os.MkdirTemp failed: %w", err)
 	}
 	c.cleanups = append(c.cleanups, func() { os.RemoveAll(dir) })
 	if err := os.Chmod(dir, 0755); err != nil {
-		c.copyErr = fmt.Errorf("os.Chmod(%q, 0755) failed: %v", dir, err)
-		return
+		return fmt.Errorf("os.Chmod(%q, 0755) failed: %w", dir, err)
 	}
 	for _, name := range sources {
 		src := name
 		if !filepath.IsAbs(src) {
 			src, err = testutil.FindFile(name)
 			if err != nil {
-				c.copyErr = fmt.Errorf("testutil.FindFile(%q) failed: %w", name, err)
-				return
+				return fmt.Errorf("testutil.FindFile(%q) failed: %w", name, err)
 			}
 		}
 		dst := path.Join(dir, path.Base(name))
 		if err := testutil.Copy(src, dst); err != nil {
-			c.copyErr = fmt.Errorf("testutil.Copy(%q, %q) failed: %v", src, dst, err)
-			return
+			return fmt.Errorf("testutil.Copy(%q, %q) failed: %w", src, dst, err)
 		}
 		c.logger.Logf("copy: %s -> %s", src, dst)
 	}
@@ -614,6 +653,7 @@ func (c *Container) CopyFiles(opts *RunOpts, target string, sources ...string) {
 		Target:   target,
 		ReadOnly: false,
 	})
+	return nil
 }
 
 // Stats returns a snapshot of container stats similar to `docker stats`.
@@ -631,10 +671,10 @@ func (c *Container) Stats(ctx context.Context) (*container.StatsResponse, error)
 }
 
 // Status inspects the container returns its status.
-func (c *Container) Status(ctx context.Context) (types.ContainerState, error) {
+func (c *Container) Status(ctx context.Context) (container.State, error) {
 	resp, err := c.client.ContainerInspect(ctx, c.id)
 	if err != nil {
-		return types.ContainerState{}, err
+		return container.State{}, err
 	}
 	return *resp.State, err
 }

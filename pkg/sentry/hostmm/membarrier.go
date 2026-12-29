@@ -112,8 +112,8 @@ func probe(probePrivateExpedited bool) HostMemBarrier {
 	// Registering a  process for private-expedited membarrier blocks on an RCU
 	// grace period (tens of ms), so only do it if needed.
 	if req := uintptr(linux.MEMBARRIER_CMD_PRIVATE_EXPEDITED | linux.MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED); supported&req == req {
-		if _, e := membarrierRawSyscall(linux.MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED); e != 0 {
-			log.Warningf("membarrier(MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED) failed: %s", e.Error())
+		if e := membarrierSyscall(linux.MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED); e != 0 {
+			log.Warningf("PERF: membarrier(MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED) failed: %s", e.Error())
 		} else {
 			mb.privateExpedited = true
 		}

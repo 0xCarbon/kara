@@ -67,6 +67,7 @@ func (h *heap) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 
 	opts := container.LoadOpts{
 		SkipCheck:     true,
+		ReadOnly:      true,
 		RootContainer: true,
 	}
 	cont, err := container.Load(conf.RootDir, container.FullID{ContainerID: id}, opts)
@@ -74,8 +75,8 @@ func (h *heap) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 		util.Fatalf("loading sandbox: %v", err)
 	}
 
-	if !cont.IsSandboxRunning() {
-		util.Fatalf("container sandbox is not running")
+	if err := cont.CheckSandboxRunning(); err != nil {
+		util.Fatalf("container %v", err)
 	}
 
 	out := os.Stdout

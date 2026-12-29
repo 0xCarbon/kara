@@ -19,6 +19,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -26,31 +28,39 @@ import (
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/test/sandboxposture"
 	"gvisor.dev/gvisor/pkg/test/testutil"
+	"gvisor.dev/gvisor/runsc/boot/sentryapi"
+	"gvisor.dev/gvisor/runsc/cgroup"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/container"
+	"gvisor.dev/gvisor/runsc/gvisorbinaries"
+	"gvisor.dev/gvisor/runsc/sandbox"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
 
-// This test checks the security posture of the `runsc boot` process.
+// This test checks the security posture of the Sentry (`boot`) process.
 // This includes process credentials, capabilities, namespaces, chroot,
 // file descriptors, seccomp state, etc.
 
 const postureFDLimit = 4096
 
 type postureCase struct {
-	name           string
-	directfs       bool
-	network        config.NetworkType
-	extraFDClasses []string
+	name             string
+	directfs         bool
+	suppressDirectFS bool
+	network          config.NetworkType
+	extraFDClasses   []string
 
 	// platform overrides the gVisor platform; leave empty to use the default.
 	platform string
 
 	// fdLimit, when non-zero, is passed as --fdlimit.
 	fdLimit int
+
+	// coreTags is passed as --enable-core-tags.
+	coreTags bool
 }
 
-// TestBootPosture checks the Sentry process (`runsc boot`)'s security posture.
+// TestBootPosture checks the Sentry process (`boot`)'s security posture.
 func TestBootPosture(t *testing.T) {
 	if sync.RaceEnabled {
 		t.Skip("Skipping test when running with race detector (gotsan); dynamically linked binary cannot re-exec in minimal chroot")
@@ -61,10 +71,12 @@ func TestBootPosture(t *testing.T) {
 	for _, tc := range []postureCase{
 		{name: "default", directfs: true, network: config.NetworkSandbox},
 		{name: "hostinet", directfs: true, network: config.NetworkHost},
+		{name: "directfs_suppressed", directfs: true, suppressDirectFS: true, network: config.NetworkSandbox},
 		{name: "no_directfs", directfs: false, network: config.NetworkSandbox},
 		{name: "no_directfs_hostinet", directfs: false, network: config.NetworkHost},
 		{name: "kvm", directfs: true, network: config.NetworkSandbox, platform: "kvm", extraFDClasses: sandboxposture.KVMFDClasses()},
 		{name: "fdlimit", directfs: true, network: config.NetworkSandbox, fdLimit: postureFDLimit},
+		{name: "coretags", directfs: true, network: config.NetworkSandbox, coreTags: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			testBootPosture(t, tc)
@@ -85,6 +97,15 @@ func testBootPosture(t *testing.T, tc postureCase) {
 		}
 		f.Close()
 	}
+	if tc.coreTags {
+		supported, err := sandboxposture.CoreTagsSupported()
+		if err != nil {
+			t.Fatalf("Checking for core scheduling support: %v", err)
+		}
+		if !supported {
+			t.Skip("This kernel does not support core scheduling, or SMT is inactive")
+		}
+	}
 	isHostNetwork := tc.network == config.NetworkHost
 
 	conf := testutil.TestConfig(t)
@@ -96,6 +117,9 @@ func testBootPosture(t *testing.T, tc postureCase) {
 	if tc.fdLimit != 0 {
 		conf.FDLimit = tc.fdLimit
 	}
+	conf.EnableCoreTags = tc.coreTags
+	// The Sentry must not hold the error log after it starts the container.
+	conf.LogFilename = filepath.Join(t.TempDir(), "error.log")
 	// testutil.TestConfig sets this so that tests can run without privileges.
 	// Undo it here since we do want to test the non-test case.
 	conf.TestOnlyAllowRunAsCurrentUserWithoutChroot = false
@@ -117,13 +141,17 @@ func testBootPosture(t *testing.T, tc postureCase) {
 		if !mapped {
 			t.Skip("UID 65534 is not mapped in this user namespace")
 		}
-		// Check if `runsc` is runnable by `nobody`.
-		reachable, err := sandboxposture.ExecutableByOthers(specutils.ExePath)
+		// Check if the Sentry binary is runnable by `nobody`.
+		sentryPath, err := gvisorbinaries.GvisorSentry.Path()
 		if err != nil {
-			t.Fatalf("Checking whether %q is reachable by an unprivileged user: %v", specutils.ExePath, err)
+			t.Fatalf("Finding the Sentry binary: %v", err)
+		}
+		reachable, err := sandboxposture.ExecutableByOthers(sentryPath)
+		if err != nil {
+			t.Fatalf("Checking whether %q is reachable by an unprivileged user: %v", sentryPath, err)
 		}
 		if !reachable {
-			t.Fatalf("%q cannot be executed by an unprivileged user, so the sandbox cannot exec it as nobody", specutils.ExePath)
+			t.Fatalf("%q cannot be executed by an unprivileged user, so the sandbox cannot exec it as nobody", sentryPath)
 		}
 	}
 
@@ -131,6 +159,26 @@ func testBootPosture(t *testing.T, tc postureCase) {
 	defer stop()
 
 	spec := testutil.NewSpecWithArgs("/bin/sleep", "10000")
+	if tc.suppressDirectFS {
+		spec.Annotations[sentryapi.RootfsPrefix+"source"] = spec.Root.Path
+		spec.Annotations[sentryapi.RootfsPrefix+"type"] = "bind"
+		spec.Annotations[sentryapi.RootfsPrefix+"directfs"] = "off"
+		for i, m := range spec.Mounts {
+			if !specutils.IsGoferMount(m) {
+				continue
+			}
+			source, err := filepath.EvalSymlinks(m.Source)
+			if err != nil {
+				t.Fatalf("Resolving mount source %q: %v", m.Source, err)
+			}
+			spec.Mounts[i].Source = source
+			prefix := fmt.Sprintf("%smount%d.", sentryapi.MountPrefix, i)
+			spec.Annotations[prefix+"source"] = source
+			spec.Annotations[prefix+"type"] = "bind"
+			spec.Annotations[prefix+"share"] = "shared"
+			spec.Annotations[prefix+"directfs"] = "off"
+		}
+	}
 	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
 	if err != nil {
 		t.Fatalf("Error setting up container: %v", err)
@@ -153,12 +201,15 @@ func testBootPosture(t *testing.T, tc postureCase) {
 	}
 	opts := sandboxposture.ExpectedOpts{
 		DirectFS:             tc.directfs,
+		NoDirectFSMounts:     tc.suppressDirectFS,
 		NetworkMode:          tc.network.String(),
 		EnableRaw:            conf.EnableRaw,
 		RequiresCapSysPtrace: sandboxposture.PlatformCapSysPtrace[conf.Platform],
-		GoDebug:              sandboxposture.PlatformGoDebug[conf.Platform],
+		GoDebug:              sandboxposture.GoDebug(conf.Platform, conf.ProfileEnable),
+		Cgroup:               !conf.IgnoreCgroups,
 		ExtraFDClasses:       tc.extraFDClasses,
 		CgoEnabled:           config.CgoEnabled,
+		CoreTags:             conf.EnableCoreTags,
 		// We call container.New directly below, so we are the sandbox parent
 		// (unlike when the containerd shim is in the middle).
 		ChildOfRef: true,
@@ -174,6 +225,17 @@ func testBootPosture(t *testing.T, tc postureCase) {
 	}
 
 	pid := c.Sandbox.Getpid()
+	// Wait for the control server to be responsive.
+	if _, err := c.Sandbox.Stacks(); err != nil {
+		t.Fatalf("Error getting the stacks of the created sandbox: %v", err)
+	}
+	created, err := sandboxposture.Collect(sandboxposture.Opts{PID: pid, RefPID: os.Getpid()})
+	if err != nil {
+		t.Fatalf("Error collecting posture of created sandbox %d: %v", pid, err)
+	}
+	if created.FDs.Counts[sandboxposture.FDErrorLog] == 0 {
+		t.Errorf("Created sandbox %d does not hold the error log %q", pid, conf.LogFilename)
+	}
 	if err := c.Start(conf); err != nil {
 		t.Fatalf("Error starting container: %v", err)
 	}
@@ -194,7 +256,63 @@ func testBootPosture(t *testing.T, tc postureCase) {
 		if err := checkProcessCaps(goferPid, goferCaps); err != nil {
 			t.Errorf("Gofer capabilities: %v", err)
 		}
+		checkGoferPosture(t, goferPid)
 	})
+}
+
+func checkGoferPosture(t *testing.T, pid int) {
+	t.Helper()
+	var statfs unix.Statfs_t
+	path := fmt.Sprintf("/proc/%d/root/..", pid)
+	if err := unix.Statfs(path, &statfs); err != nil {
+		t.Fatalf("Statfs(%q): %v", path, err)
+	}
+	if statfs.Type != unix.TMPFS_MAGIC {
+		t.Errorf("Parent of gofer root: filesystem type = %#x, want %#x (tmpfs)", statfs.Type, unix.TMPFS_MAGIC)
+	}
+	if want := int64(unix.ST_RDONLY | unix.ST_NOSUID | unix.ST_NODEV | unix.ST_NOEXEC); statfs.Flags&want != want {
+		t.Errorf("Parent of gofer root: mount flags = %#x, want all of %#x", statfs.Flags, want)
+	}
+	rawEnv, err := os.ReadFile(fmt.Sprintf("/proc/%d/environ", pid))
+	if err != nil {
+		t.Fatalf("Reading gofer environ: %v", err)
+	}
+	var gomaxprocsVals, godebugVals []string
+	for _, entry := range strings.Split(strings.TrimSuffix(string(rawEnv), "\x00"), "\x00") {
+		if v, ok := strings.CutPrefix(entry, "GOMAXPROCS="); ok {
+			gomaxprocsVals = append(gomaxprocsVals, v)
+		}
+		if v, ok := strings.CutPrefix(entry, "GODEBUG="); ok {
+			godebugVals = append(godebugVals, v)
+		}
+	}
+	selfCg, _ := cgroup.NewSelf()
+	selfCPUs, _ := sandbox.CalculateCPUNum(selfCg, nil, true /* cpuNumFromQuota */)
+	wantProcs := strconv.Itoa(max(1, min(selfCPUs, 8)))
+	if len(gomaxprocsVals) != 1 || gomaxprocsVals[0] != wantProcs {
+		t.Errorf("Gofer GOMAXPROCS = %v, want [%s]", gomaxprocsVals, wantProcs)
+	}
+	if len(godebugVals) != 1 || !strings.HasSuffix(godebugVals[0], "containermaxprocs=0,updatemaxprocs=0") {
+		t.Errorf("Gofer GODEBUG = %v, want single entry ending with containermaxprocs=0,updatemaxprocs=0", godebugVals)
+	}
+
+	fdDir := fmt.Sprintf("/proc/%d/fd", pid)
+	fds, err := os.ReadDir(fdDir)
+	if err != nil {
+		t.Fatalf("Reading %s: %v", fdDir, err)
+	}
+	for _, fd := range fds {
+		target, err := os.Readlink(filepath.Join(fdDir, fd.Name()))
+		if err != nil {
+			continue
+		}
+		if strings.Contains(target, "config.json") {
+			t.Errorf("Gofer FD %s still points to spec file %q after startup", fd.Name(), target)
+		}
+		if strings.HasPrefix(target, "/sys/fs/cgroup/") {
+			t.Errorf("Gofer FD %s holds host cgroup file %q", fd.Name(), target)
+		}
+	}
 }
 
 // ownNetNS is whether this process has a network namespace of its own.

@@ -24,6 +24,7 @@ import (
 	"gvisor.dev/gvisor/pkg/goid"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/refs"
+	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/ktime"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
@@ -131,6 +132,36 @@ func (t *Task) doStop() {
 	}
 }
 
+// armSeccompRestartSyscallBypass arms a one-shot seccomp bypass for the
+// restart_syscall that resuming t will execute, if t is quiesced for a
+// checkpoint with ERESTART_RESTARTBLOCK pending. A checkpoint has no Linux
+// analogue and the guest did not issue that syscall, so a filter that omits
+// restart_syscall must not kill the thread. The bypass is saved with t, so it
+// survives further checkpoints until t consumes or abandons it.
+//
+// Preconditions:
+//   - The kernel is paused.
+//   - The signal mutex must be locked.
+//   - t is not in an internal stop (t.stop == nil), which Linux would filter.
+func (t *Task) armSeccompRestartSyscallBypass() {
+	if !t.haveSyscallReturn || t.seccomp.Load() == nil {
+		return
+	}
+	if sre, ok := linuxerr.SyscallRestartErrorFromReturn(t.Arch().Return()); ok && sre == linuxerr.ERESTART_RESTARTBLOCK {
+		t.bypassSeccompRestartSyscall = true
+	}
+}
+
+// consumeSeccompRestartSyscallBypass returns true if the syscall about to be
+// filtered is the restart_syscall that resumes a syscall interrupted by a
+// checkpoint, which the guest did not issue. Any other syscall clears the
+// bypass, so later restart_syscalls are filtered as on Linux.
+func (t *Task) consumeSeccompRestartSyscallBypass(sysno uintptr) bool {
+	bypass := t.bypassSeccompRestartSyscall
+	t.bypassSeccompRestartSyscall = false
+	return bypass && sysno == arch.RestartSyscallNr
+}
+
 // The runApp state checks for interrupts before executing untrusted
 // application code.
 //
@@ -173,11 +204,12 @@ func (app *runApp) execute(t *Task) taskRunState {
 			return (*runExit)(nil)
 		}
 
-		if sre, ok := linuxerr.SyscallRestartErrorFromReturn(t.Arch().Return()); ok {
-			if sre == linuxerr.ERESTART_RESTARTBLOCK {
-				t.Debugf("Restarting syscall %d with restart block: not interrupted by handled signal", t.Arch().SyscallNo())
-				t.Arch().RestartSyscallWithRestartBlock()
-			} else {
+		if sre, ok := linuxerr.SyscallRestartErrorFromReturn(t.Arch().Return()); ok && sre == linuxerr.ERESTART_RESTARTBLOCK {
+			t.Debugf("Restarting syscall %d with restart block: not interrupted by handled signal", t.Arch().SyscallNo())
+			t.Arch().RestartSyscallWithRestartBlock()
+		} else {
+			t.bypassSeccompRestartSyscall = false
+			if ok {
 				t.Debugf("Restarting syscall %d: not interrupted by handled signal", t.Arch().SyscallNo())
 				t.Arch().RestartSyscall()
 			}
@@ -297,11 +329,17 @@ func (app *runApp) execute(t *Task) taskRunState {
 				}
 			}
 
-			// Fixup SIGSEGV err code if necessary; MProtect is capable of unmapping
-			// address ranges from the user process, in which case the initial
-			// signal may very well have appeared as SEGV_MAPERR, but we know better.
-			if sig == linux.SIGSEGV && err == linuxerr.EPERM {
-				info.Code = 2 // SEGV_ACCERR
+			// The platform's code describes the host or hardware fault, not our
+			// vmas (KVM reports every write or instruction fetch as SEGV_ACCERR).
+			// Derive it from the vma lookup like Linux's do_user_addr_fault():
+			// bad_area_nosemaphore() or bad_area_access_error().
+			if sig == linux.SIGSEGV {
+				switch err {
+				case linuxerr.EPERM:
+					info.Code = linux.SEGV_ACCERR
+				case linuxerr.EFAULT:
+					info.Code = linux.SEGV_MAPERR
+				}
 			}
 
 			if sig == linux.SIGSEGV && t.tg.sigsegvLockCount.Load() != 0 {

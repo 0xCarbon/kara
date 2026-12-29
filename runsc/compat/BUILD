@@ -2,7 +2,11 @@ load("//tools:defs.bzl", "go_library", "go_test")
 
 go_library(
     name = "compat",
-    srcs = ["compat.go"],
+    srcs = [
+        "compat.go",
+        "compat_amd64.go",
+        "compat_other.go",
+    ],
     visibility = ["//:sandbox"],
     deps = [
         "//pkg/cpuid",

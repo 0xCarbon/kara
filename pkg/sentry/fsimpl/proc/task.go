@@ -48,6 +48,8 @@ type taskInode struct {
 
 	dentriesMu dentriesRWMutex `state:"nosave"`
 	// dentries is a list of dentries to be invalidated when the task is destroyed.
+	//
+	// +checklocks:dentriesMu
 	dentries map[*kernfs.Dentry]struct{}
 }
 
@@ -115,7 +117,7 @@ func (fs *filesystem) newTaskInode(ctx context.Context, task *kernel.Task, pidns
 		dentries: make(map[*kernfs.Dentry]struct{}),
 	}
 	// Note: credentials are overridden by taskOwnedInode.
-	taskInode.InodeAttrs.Init(ctx, task.Credentials(), linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), linux.ModeDirectory|0555)
+	taskInode.InodeAttrs.Init(ctx, taskOwnerCreds(task), linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), linux.ModeDirectory|0555)
 	taskInode.InitRefs()
 
 	inode := &taskOwnedInode{Inode: taskInode, owner: task}
@@ -127,9 +129,12 @@ func (fs *filesystem) newTaskInode(ctx context.Context, task *kernel.Task, pidns
 	return inode, nil
 }
 
+// +checklocksexclude:i.dentriesMu
 func (i *taskInode) TaskDestroyAction(ctx context.Context) {
 	i.dentriesMu.Lock()
 	dentries := i.dentries
+	// Detach the map before invalidation callbacks run. RegisterDentry cannot
+	// repopulate a nil map, so this loop exclusively owns the old entries.
 	i.dentries = nil
 	i.dentriesMu.Unlock()
 
@@ -139,6 +144,8 @@ func (i *taskInode) TaskDestroyAction(ctx context.Context) {
 }
 
 // RegisterDentry implements kernfs.Inode.RegisterDentry.
+//
+// +checklocksexclude:i.dentriesMu
 func (i *taskInode) RegisterDentry(d *kernfs.Dentry) {
 	i.dentriesMu.Lock()
 	defer i.dentriesMu.Unlock()
@@ -155,6 +162,8 @@ func (i *taskInode) RegisterDentry(d *kernfs.Dentry) {
 }
 
 // UnregisterDentry implements kernfs.Inode.RegisterDentry.
+//
+// +checklocksexclude:i.dentriesMu
 func (i *taskInode) UnregisterDentry(d *kernfs.Dentry) {
 	i.dentriesMu.Lock()
 	defer i.dentriesMu.Unlock()
@@ -193,6 +202,7 @@ func (i *taskInode) DecRef(ctx context.Context) {
 	i.taskInodeRefs.DecRef(func() { i.Destroy(ctx) })
 }
 
+// +checklocksexclude:i.dentriesMu
 func (i *taskInode) Lookup(ctx context.Context, name string) (kernfs.Inode, error) {
 	i.dentriesMu.RLock()
 	if i.dentries == nil {
@@ -226,9 +236,24 @@ func (i *taskOwnedInode) TaskFromProcPIDInode() *kernel.Task {
 
 var _ kernfs.Inode = (*taskOwnedInode)(nil)
 
+// taskOwnerCreds returns the credentials used to initialize inodes owned by
+// task. kernfs takes the owner of a new inode from the filesystem IDs, but
+// like Linux's fs/proc/base.c:task_dump_owner(), /proc/[pid] entries are
+// owned by the task's effective IDs.
+func taskOwnerCreds(task *kernel.Task) *auth.Credentials {
+	creds := task.Credentials()
+	if creds.FilesystemKUID == creds.EffectiveKUID && creds.FilesystemKGID == creds.EffectiveKGID {
+		return creds
+	}
+	creds = creds.Fork()
+	creds.FilesystemKUID = creds.EffectiveKUID
+	creds.FilesystemKGID = creds.EffectiveKGID
+	return creds
+}
+
 func (fs *filesystem) newTaskOwnedInode(ctx context.Context, task *kernel.Task, ino uint64, perm linux.FileMode, inode dynamicInode) kernfs.Inode {
 	// Note: credentials are overridden by taskOwnedInode.
-	inode.Init(ctx, task.Credentials(), linux.UNNAMED_MAJOR, fs.devMinor, ino, inode, perm)
+	inode.Init(ctx, taskOwnerCreds(task), linux.UNNAMED_MAJOR, fs.devMinor, ino, inode, perm)
 
 	return &taskOwnedInode{Inode: inode, owner: task}
 }
@@ -236,7 +261,7 @@ func (fs *filesystem) newTaskOwnedInode(ctx context.Context, task *kernel.Task, 
 func (fs *filesystem) newTaskOwnedDir(ctx context.Context, task *kernel.Task, ino uint64, perm linux.FileMode, children map[string]kernfs.Inode) kernfs.Inode {
 	// Note: credentials are overridden by taskOwnedInode.
 	fdOpts := kernfs.GenericDirectoryFDOptions{SeekEnd: kernfs.SeekEndZero}
-	dir := kernfs.NewStaticDir(ctx, task.Credentials(), linux.UNNAMED_MAJOR, fs.devMinor, ino, perm, children, fdOpts)
+	dir := kernfs.NewStaticDir(ctx, taskOwnerCreds(task), linux.UNNAMED_MAJOR, fs.devMinor, ino, perm, children, fdOpts)
 
 	return &taskOwnedInode{Inode: dir, owner: task}
 }
@@ -246,33 +271,74 @@ func (i *taskOwnedInode) Valid(ctx context.Context, parent *kernfs.Dentry, name 
 }
 
 // Stat implements kernfs.Inode.Stat.
+//
+// +checklocksexclude:i.owner.mu
 func (i *taskOwnedInode) Stat(ctx context.Context, fs *vfs.Filesystem, opts vfs.StatOptions) (linux.Statx, error) {
 	stat, err := i.Inode.Stat(ctx, fs, opts)
 	if err != nil {
 		return linux.Statx{}, err
 	}
-	if opts.Mask&(linux.STATX_UID|linux.STATX_GID) != 0 {
-		uid, gid := i.getOwner(linux.FileMode(stat.Mode))
-		if opts.Mask&linux.STATX_UID != 0 {
-			stat.UID = uint32(uid)
-		}
-		if opts.Mask&linux.STATX_GID != 0 {
-			stat.GID = uint32(gid)
-		}
-	}
+	fillTaskOwner(i.owner, &stat, opts.Mask)
 	return stat, nil
 }
 
 // CheckPermissions implements kernfs.Inode.CheckPermissions.
+//
+// +checklocksexclude:i.owner.mu
 func (i *taskOwnedInode) CheckPermissions(ctx context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error {
+	if ats.MayWrite() && i.TaskFromProcPIDInode() != nil {
+		// Linux's proc_pid_instantiate() and proc_task_instantiate() set
+		// S_IMMUTABLE, which inode_permission() checks before mode bits.
+		return linuxerr.EPERM
+	}
+	return i.checkModePermissions(creds, ats)
+}
+
+// CheckSyntheticMountpointWrite checks directory permissions without applying
+// inode immutability to the runtime's in-memory mountpoint.
+//
+// +checklocksexclude:i.owner.mu
+func (i *taskOwnedInode) CheckSyntheticMountpointWrite(ctx context.Context, creds *auth.Credentials) error {
+	return i.checkModePermissions(creds, vfs.MayWrite)
+}
+
+// +checklocksexclude:i.owner.mu
+func (i *taskOwnedInode) checkModePermissions(creds *auth.Credentials, ats vfs.AccessTypes) error {
 	mode := i.Mode()
-	uid, gid := i.getOwner(mode)
+	uid, gid := taskOwner(i.owner, mode)
 	return vfs.GenericCheckPermissions(creds, ats, mode, nil, uid, gid)
 }
 
-func (i *taskOwnedInode) getOwner(mode linux.FileMode) (auth.KUID, auth.KGID) {
+// fillTaskOwner updates the owner fields of stat that stat.Mask marks valid
+// with taskOwner(t, stat.Mode). When requestedMask requests neither ID, it
+// clears the owner bits in stat.Mask instead of taking t.mu.
+//
+// +checklocksexclude:t.mu
+func fillTaskOwner(t *kernel.Task, stat *linux.Statx, requestedMask uint32) {
+	if requestedMask&(linux.STATX_UID|linux.STATX_GID) == 0 {
+		stat.Mask &^= linux.STATX_UID | linux.STATX_GID
+		return
+	}
+	if stat.Mask&(linux.STATX_UID|linux.STATX_GID) == 0 {
+		return
+	}
+	uid, gid := taskOwner(t, linux.FileMode(stat.Mode))
+	if stat.Mask&linux.STATX_UID != 0 {
+		stat.UID = uint32(uid)
+	}
+	if stat.Mask&linux.STATX_GID != 0 {
+		stat.GID = uint32(gid)
+	}
+}
+
+// taskOwner returns the owner of a /proc/[pid] file with the given mode. It
+// must be computed on each access rather than at inode creation, since the
+// task's credentials and dumpability change over its lifetime.
+//
+// +checklocksexclude:t.mu
+func taskOwner(t *kernel.Task, mode linux.FileMode) (auth.KUID, auth.KGID) {
 	// By default, set the task owner as the file owner.
-	creds := i.owner.Credentials()
+	creds := t.Credentials()
 	uid := creds.EffectiveKUID
 	gid := creds.EffectiveKGID
 
@@ -285,17 +351,21 @@ func (i *taskOwnedInode) getOwner(mode linux.FileMode) (auth.KUID, auth.KGID) {
 
 	// If the task is not dumpable, then root (in the namespace preferred)
 	// owns the file.
-	m := getMM(i.owner)
+	m := getMM(t)
 	if m == nil {
 		return auth.RootKUID, auth.RootKGID
 	}
 	if m.Dumpability() != mm.UserDumpable {
+		// Linux's fs/proc/base.c:task_dump_owner() maps root in the mm's user
+		// namespace, which fs/exec.c:would_dump() may have lowered to an
+		// ancestor of the task's namespace.
+		userNS := m.UserNamespace()
 		uid = auth.RootKUID
-		if kuid := creds.UserNamespace.MapToKUID(auth.RootUID); kuid.Ok() {
+		if kuid := userNS.MapToKUID(auth.RootUID); kuid.Ok() {
 			uid = kuid
 		}
 		gid = auth.RootKGID
-		if kgid := creds.UserNamespace.MapToKGID(auth.RootGID); kgid.Ok() {
+		if kgid := userNS.MapToKGID(auth.RootGID); kgid.Ok() {
 			gid = kgid
 		}
 	}
@@ -304,9 +374,9 @@ func (i *taskOwnedInode) getOwner(mode linux.FileMode) (auth.KUID, auth.KGID) {
 
 func newIO(t *kernel.Task, isThreadGroup bool) *ioData {
 	if isThreadGroup {
-		return &ioData{ioUsage: t.ThreadGroup()}
+		return &ioData{task: t, ioUsage: t.ThreadGroup()}
 	}
-	return &ioData{ioUsage: t}
+	return &ioData{task: t, ioUsage: t}
 }
 
 // newFakeCgroupData creates an inode that shows fake cgroup

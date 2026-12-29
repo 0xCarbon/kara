@@ -283,11 +283,13 @@ var _ dynamicInode = (*loadavgData)(nil)
 
 // Generate implements vfs.DynamicBytesSource.Generate.
 func (*loadavgData) Generate(ctx context.Context, buf *bytes.Buffer) error {
-	// TODO(b/62345059): Include real data in fields.
-	// Column 1-3: CPU and IO utilization of the last 1, 5, and 10 minute periods.
+	k := kernel.KernelFromContext(ctx)
+	pidns := kernel.PIDNamespaceFromContext(ctx)
+	// TODO(b/62345059): Include real data in fields 1-3.
+	// Column 1-3: CPU and IO utilization of the last 1, 5, and 15 minute periods.
 	// Column 4-5: currently running processes and the total number of processes.
 	// Column 6: the last process ID used.
-	fmt.Fprintf(buf, "%.2f %.2f %.2f %d/%d %d\n", 0.00, 0.00, 0.00, 0, 0, 0)
+	fmt.Fprintf(buf, "%.2f %.2f %.2f %d/%d %d\n", 0.00, 0.00, 0.00, k.RunningTasks(), k.RootPIDNamespace().NumTasks(), pidns.LastTID())
 	return nil
 }
 
@@ -309,7 +311,7 @@ func (*meminfoData) Generate(ctx context.Context, buf *bytes.Buffer) error {
 	anon := snapshot.Anonymous + snapshot.Tmpfs
 	file := snapshot.PageCache + snapshot.Mapped
 	// We don't actually have active/inactive LRUs, so just make up numbers.
-	activeFile := (file / 2) &^ (hostarch.PageSize - 1)
+	activeFile := hostarch.PageRoundDown(file / 2)
 	inactiveFile := file - activeFile
 
 	fmt.Fprintf(buf, "MemTotal:       %8d kB\n", totalSize/1024)
@@ -474,15 +476,33 @@ var _ dynamicInode = (*sentryMeminfoData)(nil)
 func (*sentryMeminfoData) Generate(ctx context.Context, buf *bytes.Buffer) error {
 	var sentryMeminfo runtime.MemStats
 	runtime.ReadMemStats(&sentryMeminfo)
-
-	fmt.Fprintf(buf, "Alloc:          %8d kB\n", sentryMeminfo.Alloc/1024)
-	fmt.Fprintf(buf, "TotalAlloc:     %8d kB\n", sentryMeminfo.TotalAlloc/1024)
-	fmt.Fprintf(buf, "Sys:            %8d kB\n", sentryMeminfo.Sys/1024)
-	fmt.Fprintf(buf, "Mallocs:        %8d\n", sentryMeminfo.Mallocs)
-	fmt.Fprintf(buf, "Frees:          %8d\n", sentryMeminfo.Frees)
-	fmt.Fprintf(buf, "Live Objects:   %8d\n", sentryMeminfo.Mallocs-sentryMeminfo.Frees)
-	fmt.Fprintf(buf, "HeapAlloc:      %8d kB\n", sentryMeminfo.HeapAlloc/1024)
-	fmt.Fprintf(buf, "HeapSys:        %8d kB\n", sentryMeminfo.HeapSys/1024)
-	fmt.Fprintf(buf, "HeapObjects:    %8d\n", sentryMeminfo.HeapObjects)
+	writeSentryMeminfo(buf, &sentryMeminfo)
 	return nil
+}
+
+func writeSentryMeminfo(buf *bytes.Buffer, m *runtime.MemStats) {
+	var lastPauseNs uint64
+	if m.NumGC > 0 {
+		lastPauseNs = m.PauseNs[(m.NumGC+255)%256]
+	}
+
+	fmt.Fprintf(buf, "Alloc:          %8d kB\n", m.Alloc/1024)
+	fmt.Fprintf(buf, "TotalAlloc:     %8d kB\n", m.TotalAlloc/1024)
+	fmt.Fprintf(buf, "Sys:            %8d kB\n", m.Sys/1024)
+	fmt.Fprintf(buf, "Mallocs:        %8d\n", m.Mallocs)
+	fmt.Fprintf(buf, "Frees:          %8d\n", m.Frees)
+	fmt.Fprintf(buf, "Live Objects:   %8d\n", m.Mallocs-m.Frees)
+	fmt.Fprintf(buf, "HeapAlloc:      %8d kB\n", m.HeapAlloc/1024)
+	fmt.Fprintf(buf, "HeapSys:        %8d kB\n", m.HeapSys/1024)
+	fmt.Fprintf(buf, "HeapObjects:    %8d\n", m.HeapObjects)
+	fmt.Fprintf(buf, "HeapIdle:       %12d B\n", m.HeapIdle)
+	fmt.Fprintf(buf, "HeapInuse:      %12d B\n", m.HeapInuse)
+	fmt.Fprintf(buf, "HeapReleased:   %12d B\n", m.HeapReleased)
+	fmt.Fprintf(buf, "NextGC:         %12d B\n", m.NextGC)
+	fmt.Fprintf(buf, "LastGC:         %12d ns\n", m.LastGC)
+	fmt.Fprintf(buf, "PauseTotalNs:   %12d ns\n", m.PauseTotalNs)
+	fmt.Fprintf(buf, "LastPauseNs:    %12d ns\n", lastPauseNs)
+	fmt.Fprintf(buf, "NumGC:          %12d\n", m.NumGC)
+	fmt.Fprintf(buf, "NumForcedGC:    %12d\n", m.NumForcedGC)
+	fmt.Fprintf(buf, "GCCPUPPM:       %12d ppm\n", uint64(m.GCCPUFraction*1e6+0.5))
 }

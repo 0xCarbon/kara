@@ -15,14 +15,78 @@
 package nvproxy
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/nvgpu"
+	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/seccomp"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 )
+
+// TestCapSetUsage changes global log state, so it must not run in parallel.
+func TestCapSetUsage(t *testing.T) {
+	oldEmitter := log.Log().Emitter
+	oldLevel := log.Warning
+	if log.Log().IsLogging(log.Debug) {
+		oldLevel = log.Debug
+	} else if log.Log().IsLogging(log.Info) {
+		oldLevel = log.Info
+	}
+	t.Cleanup(func() {
+		log.SetTarget(oldEmitter)
+		log.SetLevel(oldLevel)
+	})
+	var output strings.Builder
+	log.SetTarget(&log.Writer{Next: &output})
+	log.SetLevel(log.Info)
+
+	nvp := &nvproxy{capsEnabled: nvconf.CapCompute | nvconf.CapUtility | nvconf.CapVideo}
+	fi := &frontendIoctlState{fd: &frontendFD{dev: &frontendDevice{nvp: nvp}}}
+	ui := &uvmIoctlState{nvp: nvp}
+	// An operation that passes the capability check counts as used even if
+	// the handler then fails.
+	errHandler := errors.New("handler failed")
+	fe := feHandler(func(*frontendIoctlState) (uintptr, error) {
+		return 0, errHandler
+	}, nvconf.CapGraphics|nvconf.CapVideo)
+	ctrl := ctrlHandler(func(*frontendIoctlState, *nvgpu.NVOS54_PARAMETERS) (uintptr, error) {
+		return 0, errHandler
+	}, nvconf.CapCompute)
+	alloc := allocHandler(func(*frontendIoctlState, *nvgpu.NVOS64_PARAMETERS, bool) (uintptr, error) {
+		return 0, errHandler
+	}, nvconf.CapUtility)
+	uvm := uvmHandler(func(*uvmIoctlState) (uintptr, error) {
+		return 0, errHandler
+	}, nvconf.CapCompute|nvconf.CapUtility)
+	for range 2 {
+		for _, handle := range []func() (uintptr, error){
+			func() (uintptr, error) { return fe.handle(fi) },
+			func() (uintptr, error) { return ctrl.handle(fi, nil) },
+			func() (uintptr, error) { return alloc.handle(fi, nil, false) },
+			func() (uintptr, error) { return uvm.handle(ui) },
+		} {
+			if _, err := handle(); err != errHandler {
+				t.Fatalf("got error %v, want %v", err, errHandler)
+			}
+		}
+	}
+	if _, err := feHandler(fe.handler, nvconf.CapProfiling).handle(fi); err == errHandler {
+		t.Fatal("handle called the handler without CapProfiling")
+	}
+
+	const prefix = "nvproxy: driver capability set used: "
+	if got, want := strings.Count(output.String(), prefix), 4; got != want {
+		t.Errorf("got %d capability set messages, want %d; logs: %q", got, want, output.String())
+	}
+	for _, capSet := range []string{"[graphics,video]", "[compute]", "[utility]", "[compute,utility]"} {
+		if want := prefix + capSet + "\n"; !strings.Contains(output.String(), want) {
+			t.Errorf("logs %q do not contain %q", output.String(), want)
+		}
+	}
+}
 
 func TestInit(t *testing.T) {
 	// Test that initializing all driverABI works (does not panic or anything).
@@ -44,6 +108,47 @@ func TestAllSupportedHashesPresent(t *testing.T) {
 		if abi.checksums.X86_64 == "" || abi.checksums.ARM64 == "" {
 			t.Errorf("unexpected empty value for driver %q", version.String())
 		}
+	}
+}
+
+func TestPublicInstallerUnavailable(t *testing.T) {
+	digest := strings.Repeat("a", 64)
+	public := NewChecksums(digest, digest)
+	noPublicAMD := public
+	noPublicAMD.NoPublicX86_64Installer = true
+	noPublicARM := public
+	noPublicARM.NoPublicARM64Installer = true
+	emptyAMD := noPublicAMD
+	emptyAMD.X86_64 = ""
+	emptyARM := noPublicARM
+	emptyARM.ARM64 = ""
+	for _, test := range []struct {
+		name        string
+		checksums   Checksums
+		arch        string
+		unavailable bool
+		wantErr     bool
+	}{
+		{"public_amd", public, "amd64", false, false},
+		{"public_arm", public, "arm64", false, false},
+		{"no_driver", NewChecksums(ChecksumNoDriver, ChecksumNoDriver), "amd64", true, false},
+		{"unavailable_amd", noPublicAMD, "amd64", true, false},
+		{"unavailable_arm", noPublicARM, "arm64", true, false},
+		{"only_amd_unavailable", noPublicAMD, "arm64", false, false},
+		{"only_arm_unavailable", noPublicARM, "amd64", false, false},
+		{"empty_amd", emptyAMD, "amd64", false, true},
+		{"empty_arm", emptyARM, "arm64", false, true},
+		{"unknown_architecture", noPublicARM, "unknown", false, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			unavailable, err := test.checksums.PublicInstallerUnavailable(test.arch)
+			if got, want := err != nil, test.wantErr; got != want {
+				t.Fatalf("PublicInstallerUnavailable error = %v, want error %t", err, want)
+			}
+			if got, want := unavailable, test.unavailable; got != want {
+				t.Errorf("PublicInstallerUnavailable = %t, want %t", got, want)
+			}
+		})
 	}
 }
 
@@ -215,16 +320,8 @@ func TestHandlers(t *testing.T) {
 			uvmHandler(func(*uvmIoctlState) (uintptr, error) {
 				return 42, nil
 			}, capCompute),
-			&uvmIoctlState{
-				fd: &uvmFD{
-					dev: &uvmDevice{nvp: capComputeNVP},
-				},
-			},
-			&uvmIoctlState{
-				fd: &uvmFD{
-					dev: &uvmDevice{nvp: capUtilityNVP},
-				},
-			},
+			&uvmIoctlState{nvp: capComputeNVP},
+			&uvmIoctlState{nvp: capUtilityNVP},
 		)
 	})
 }
@@ -239,7 +336,8 @@ func TestFilterCapabilities(t *testing.T) {
 		// Set of frontend ioctls that nvproxy accepts but does not forward to the
 		// host.
 		nonForwardedFrontendIoctls = map[uint32]struct{}{
-			nvgpu.NV_ESC_NUMA_INFO: struct{}{},
+			nvgpu.NV_ESC_NUMA_INFO:      struct{}{},
+			nvgpu.NV_ESC_IOCTL_XFER_CMD: struct{}{},
 		}
 
 		// Set of frontend ioctls that nvproxy makes but does not accept from the
@@ -350,4 +448,18 @@ func TestFilterCapabilities(t *testing.T) {
 			}
 		})
 	}
+}
+
+func BenchmarkFrontendIoctlHandle(b *testing.B) {
+	fi := &frontendIoctlState{fd: &frontendFD{dev: &frontendDevice{nvp: &nvproxy{capsEnabled: nvconf.CapCompute}}}}
+	h := feHandler(func(*frontendIoctlState) (uintptr, error) { return 0, nil }, nvconf.CapCompute)
+	if _, err := h.handle(fi); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			h.handle(fi)
+		}
+	})
 }

@@ -28,7 +28,6 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
-	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 )
 
@@ -52,14 +51,9 @@ import (
 // |------------|
 // |   sysmsg   |
 // *------------*
-const (
-	// MsgOffsetFromSharedStack is the offset of the Msg structure on
-	// the thread stack.
-	MsgOffsetFromSharedStack = PerThreadMemSize - hostarch.PageSize - PerThreadSharedStackOffset
-
-	// SpinningQueueMemSize is the size of a spinning queue memory region.
-	SpinningQueueMemSize = hostarch.PageSize
-)
+//
+// The sizes of these regions depend on the page size, see
+// sysmsg_layout_*.go.
 
 // StackAddrToMsg returns an address of a sysmsg structure.
 func StackAddrToMsg(sp uintptr) uintptr {
@@ -111,6 +105,13 @@ const (
 	// is used to tell the signal handler that the thread does not yet have a
 	// context.
 	ThreadStateInitializing
+	// ThreadStateTransitionToSighandler is used when a fast-path stub thread
+	// popped a context that requires signal-frame restoration. This occurs
+	// when a ctx that has set its GS base is resumed by a systhread that had
+	// initially taken the fast path. Because the ctx needs to use its GS
+	// register, it cannot remain on the fast path so its transitioned to the
+	// slow path.
+	ThreadStateTransitionToSighandler
 )
 
 // Msg contains the current state of the sysmsg thread.
@@ -277,6 +278,10 @@ type ThreadContext struct {
 	// TLS is a pointer to a thread local storage.
 	// It is is only populated on ARM64.
 	TLS uint64
+	// GsUsedByApp is a flag to indicate whether the GS register is being used
+	// by the application.
+	// It is only populated on x86_64.
+	GsUsedByApp uint64
 	// Debug is a variable to use to get visibility into the stub from the sentry.
 	Debug uint64
 	// SigError is an error code that clarifies the nature of the signal.

@@ -19,17 +19,26 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/types.h>
+#include <sys/uio.h>
 #include <sys/un.h>
+#include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <functional>
+#include <utility>
+#include <vector>
 
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "test/syscalls/linux/unix_domain_socket_test_util.h"
 #include "test/util/memory_util.h"
+#include "test/util/posix_error.h"
+#include "test/util/save_util.h"
 #include "test/util/socket_util.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
@@ -45,12 +54,19 @@ TEST_P(UnixNonStreamSocketPairTest, RecvMsgTooLarge) {
   ASSERT_THAT(
       getsockopt(sockets->first_fd(), SOL_SOCKET, SO_RCVBUF, &rcvbuf, &length),
       SyscallSucceeds());
+  int sndbuf;
+  length = sizeof(sndbuf);
+  ASSERT_THAT(
+      getsockopt(sockets->second_fd(), SOL_SOCKET, SO_SNDBUF, &sndbuf, &length),
+      SyscallSucceeds());
 
   // Make the call larger than the receive buffer.
   const int recv_size = 3 * rcvbuf;
 
-  // Write a message that does fit in the receive buffer.
-  const int write_size = rcvbuf - kPageSize;
+  // UNIX messages are limited by SO_SNDBUF, which can be smaller than
+  // SO_RCVBUF.
+  const int write_size = std::min(rcvbuf, sndbuf) - kPageSize;
+  ASSERT_GT(write_size, 0);
 
   std::vector<char> write_buf(write_size, 'a');
   const int ret = RetryEINTR(write)(sockets->second_fd(), write_buf.data(),
@@ -61,7 +77,8 @@ TEST_P(UnixNonStreamSocketPairTest, RecvMsgTooLarge) {
     // result in the same error.
     return;
   }
-  ASSERT_THAT(ret, SyscallSucceeds());
+  ASSERT_THAT(ret, SyscallSucceeds())
+      << "SO_RCVBUF=" << rcvbuf << ", SO_SNDBUF=" << sndbuf;
 
   std::vector<char> recv_buf(recv_size);
 
@@ -233,9 +250,7 @@ TEST_P(UnixNonStreamSocketPairTest, FragmentedRecvMsg) {
 TEST_P(UnixNonStreamSocketPairTest, SendTimeout) {
   auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
 
-  struct timeval tv {
-    .tv_sec = 0, .tv_usec = 10
-  };
+  struct timeval tv{.tv_sec = 0, .tv_usec = 10};
   EXPECT_THAT(
       setsockopt(sockets->first_fd(), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)),
       SyscallSucceeds());
@@ -366,6 +381,27 @@ TEST_P(UnixNonStreamSocketPairTest, ZeroLengthRecvPeerShutdown) {
           SyscallFailsWithErrno(EAGAIN));
     }
   }
+}
+
+// A zero-length send on a packet socket queues an empty message.
+TEST_P(UnixNonStreamSocketPairTest, ZeroLengthSend) {
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+
+  struct msghdr msg = {};
+  ASSERT_THAT(RetryEINTR(sendmsg)(sockets->second_fd(), &msg, 0),
+              SyscallSucceedsWithValue(0));
+  ASSERT_THAT(RetryEINTR(send)(sockets->second_fd(), nullptr, 0, 0),
+              SyscallSucceedsWithValue(0));
+
+  char buf[1];
+  for (int i = 0; i < 2; i++) {
+    EXPECT_THAT(
+        RetryEINTR(recv)(sockets->first_fd(), buf, sizeof(buf), MSG_DONTWAIT),
+        SyscallSucceedsWithValue(0));
+  }
+  EXPECT_THAT(
+      RetryEINTR(recv)(sockets->first_fd(), buf, sizeof(buf), MSG_DONTWAIT),
+      SyscallFailsWithErrno(EAGAIN));
 }
 
 // Shutting down writes fails subsequent sends with EPIPE, and must not

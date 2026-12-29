@@ -71,19 +71,24 @@ type TaskSet struct {
 
 	// stopCount is the number of active external stops applicable to all tasks
 	// in the TaskSet (calls to TaskSet.BeginExternalStop that have not been
-	// paired with a call to TaskSet.EndExternalStop). stopCount is protected
-	// by mu.
+	// paired with a call to TaskSet.EndExternalStop).
 	//
 	// stopCount is not saved for the same reason as Task.stopCount; it is
 	// always reset to zero after restore.
+	//
+	// +checklocks:mu
 	stopCount int32 `state:"nosave"`
 
 	// liveTasks is the number of tasks in the TaskSet whose goroutines have
-	// not exited. liveTasks is protected by mu.
+	// not exited.
+	//
+	// +checklocks:mu
 	liveTasks uint32
 
 	// If noNewTasksIfZeroLive is true and liveTasks is zero, calls to
-	// Kernel.NewTask() will fail. noNewTasksIfZeroLive is protected by mu.
+	// TaskSet.newTask will fail.
+	//
+	// +checklocks:mu
 	noNewTasksIfZeroLive bool
 
 	// zeroLiveTasksCond is broadcast when liveTasks transitions from non-zero
@@ -132,7 +137,7 @@ func (ts *TaskSet) forEachThreadGroupLocked(f func(tg *ThreadGroup, tgLeader *Ta
 
 // forEachTaskLocked applies f to each Task in ts.
 //
-// Preconditions: ts.mu must be locked (for reading or writing).
+// +checklocksread:ts.mu
 func (ts *TaskSet) forEachTaskLocked(f func(t *Task)) {
 	for t := range ts.Root.tids {
 		f(t)
@@ -171,6 +176,10 @@ type PIDNamespace struct {
 
 	// last is the last ThreadID to be allocated in this namespace.
 	last ThreadID
+
+	// noInit indicates that initTID is reserved, so this namespace has no init
+	// process and never will. See ReserveInitTID.
+	noInit bool
 
 	// tasks is a mapping from ThreadIDs in this namespace to tasks visible in
 	// the namespace.
@@ -277,6 +286,22 @@ func (ns *PIDNamespace) NewChild(ctx context.Context, k *Kernel, userns *auth.Us
 	pidns := newPIDNamespace(ns.owner, ns, userns)
 	pidns.InitInode(ctx, k)
 	return pidns
+}
+
+// ReserveInitTID marks initTID as used without assigning it to a task. ns then
+// has no init process, so nothing in it can trigger the namespace-wide SIGKILL
+// that init's exit sends (see pid_namespaces(7)). The first task added gets
+// TID 2.
+//
+// Preconditions: no task has been added to ns.
+func (ns *PIDNamespace) ReserveInitTID() {
+	ns.owner.mu.Lock()
+	defer ns.owner.mu.Unlock()
+	if ns.last >= initTID {
+		panic("ReserveInitTID called after a task was added to the PID namespace")
+	}
+	ns.last = initTID
+	ns.noInit = true
 }
 
 // TaskWithID returns the task with thread ID tid in PID namespace ns. If no
@@ -442,6 +467,13 @@ func (ns *PIDNamespace) NumTasks() int {
 	ns.owner.mu.RLock()
 	defer ns.owner.mu.RUnlock()
 	return len(ns.tids)
+}
+
+// LastTID returns the last ThreadID allocated in ns.
+func (ns *PIDNamespace) LastTID() ThreadID {
+	ns.owner.mu.RLock()
+	defer ns.owner.mu.RUnlock()
+	return ns.last
 }
 
 // NumTasksPerContainer returns the number of tasks in ns that belongs to given container.

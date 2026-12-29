@@ -30,8 +30,12 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include "gmock/gmock.h"
@@ -45,11 +49,10 @@
 #include "test/util/memory_util.h"
 #include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
+#include "test/util/save_util.h"
 #include "test/util/temp_path.h"
 #include "test/util/test_util.h"
 
-using ::testing::AnyOf;
-using ::testing::Eq;
 using ::testing::Gt;
 
 #ifndef MAP_FIXED_NOREPLACE
@@ -64,7 +67,7 @@ namespace {
 static sigjmp_buf jmpbuf;
 static volatile int si_code_received;
 
-void MprotectProtNoneHandler(int sig, siginfo_t* info, void* ctx) {
+void RecordSiCodeHandler(int sig, siginfo_t* info, void* ctx) {
   si_code_received = info->si_code;
   siglongjmp(jmpbuf, 1);
 }
@@ -442,9 +445,11 @@ TEST_F(MMapTest, MapFixedNoReplaceExisting) {
 // MAP_FIXED_NOREPLACE").
 TEST_F(MMapTest, MapFixedNoReplacePartialOverlap) {
   SKIP_IF_NO_MAP_FIXED_NOREPLACE();
-  ASSERT_THAT(Map(0x30001000, kPageSize, PROT_NONE,
+  // Occupy the second page of the range requested below.
+  const uintptr_t existing = 0x30000000 + kPageSize;
+  ASSERT_THAT(Map(existing, kPageSize, PROT_NONE,
                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0),
-              SyscallSucceedsWithValue(0x30001000));
+              SyscallSucceedsWithValue(existing));
   EXPECT_THAT(reinterpret_cast<uintptr_t>(mmap(
                   reinterpret_cast<void*>(0x30000000), 2 * kPageSize, PROT_NONE,
                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0)),
@@ -668,7 +673,7 @@ TEST_F(MMapTest, MprotectProtNone) {
     TEST_PCHECK(mprotect(p, kPageSize, PROT_NONE) == 0);
 
     struct sigaction sa = {};
-    sa.sa_sigaction = MprotectProtNoneHandler;
+    sa.sa_sigaction = RecordSiCodeHandler;
     sa.sa_flags = SA_SIGINFO;
     TEST_PCHECK(sigaction(SIGSEGV, &sa, nullptr) == 0);
 
@@ -677,6 +682,61 @@ TEST_F(MMapTest, MprotectProtNone) {
     }
 
     TEST_CHECK(si_code_received == SEGV_ACCERR);
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
+NO_SANITIZE_CFI uint32_t CallFunc(uint32_t (*func)(void)) { return func(); }
+
+enum class Access { kRead, kWrite, kExecute };
+
+// Returns the si_code of the SIGSEGV raised by accessing addr, or 0 if the
+// access doesn't fault. Replaces the SIGSEGV handler, so call it only in a
+// forked process.
+int SigsegvCode(void* addr, Access access) {
+  struct sigaction sa = {};
+  sa.sa_sigaction = RecordSiCodeHandler;
+  sa.sa_flags = SA_SIGINFO;
+  TEST_PCHECK(sigaction(SIGSEGV, &sa, nullptr) == 0);
+
+  si_code_received = 0;
+  if (sigsetjmp(jmpbuf, 1) == 0) {
+    switch (access) {
+      case Access::kRead:
+        (void)*static_cast<volatile char*>(addr);
+        break;
+      case Access::kWrite:
+        *static_cast<volatile char*>(addr) = 1;
+        break;
+      case Access::kExecute:
+        CallFunc(reinterpret_cast<uint32_t (*)()>(addr));
+        break;
+    }
+  }
+  return si_code_received;
+}
+
+// A fault on an address that no vma covers is SEGV_MAPERR for any access type.
+TEST(MMapNoFixtureTest, UnmappedIsMapErr) {
+  const auto rest = [] {
+    void* addr = mmap(nullptr, kPageSize, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_PCHECK(addr != MAP_FAILED);
+    TEST_PCHECK(munmap(addr, kPageSize) == 0);
+    TEST_CHECK(SigsegvCode(addr, Access::kRead) == SEGV_MAPERR);
+    TEST_CHECK(SigsegvCode(addr, Access::kWrite) == SEGV_MAPERR);
+    TEST_CHECK(SigsegvCode(addr, Access::kExecute) == SEGV_MAPERR);
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
+// A fault that the covering vma's protection forbids is SEGV_ACCERR.
+TEST(MMapNoFixtureTest, WriteReadOnlyIsAccErr) {
+  const auto rest = [] {
+    void* addr =
+        mmap(nullptr, kPageSize, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_PCHECK(addr != MAP_FAILED);
+    TEST_CHECK(SigsegvCode(addr, Access::kWrite) == SEGV_ACCERR);
   };
   EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
 }
@@ -729,7 +789,7 @@ TEST_F(MMapTest, ProtExec) {
 
   func = reinterpret_cast<uint32_t (*)(void)>(addr);
 
-  EXPECT_EQ(42, func());
+  EXPECT_EQ(42, CallFunc(func));
 }
 
 // No PROT_EXEC disallows code execution
@@ -747,7 +807,7 @@ TEST_F(MMapTest, NoProtExecDeath) {
 
   func = reinterpret_cast<uint32_t (*)(void)>(addr);
 
-  EXPECT_EXIT(func(), ::testing::KilledBySignal(SIGSEGV), "");
+  EXPECT_EXIT(CallFunc(func), ::testing::KilledBySignal(SIGSEGV), "");
 }
 
 TEST_F(MMapTest, NoExceedLimitData) {
@@ -905,14 +965,7 @@ class MMapFileTest : public MMapTest {
     // Extend file so it can be written once mapped. Deliberately make the file
     // only half a page in size, so we can test what happens when we access the
     // second half.
-    // Use ftruncate(2) once the sentry supports it.
-    char zero = 0;
-    size_t count = 0;
-    do {
-      const DisableSave ds;  // saving 2048 times is slow and useless.
-      Write(&zero, 1), SyscallSucceedsWithValue(1);
-    } while (++count < (kPageSize / 2));
-    ASSERT_THAT(lseek(fd_.get(), 0, SEEK_SET), SyscallSucceedsWithValue(0));
+    ASSERT_THAT(ftruncate(fd_.get(), kPageSize / 2), SyscallSucceeds());
   }
 
   // Close and delete file

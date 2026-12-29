@@ -16,18 +16,17 @@ package cmd
 
 import (
 	"context"
-	"fmt"
 	"os"
 
 	"github.com/google/subcommands"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/log"
-	"gvisor.dev/gvisor/runsc/cmd/sandboxsetup"
 	"gvisor.dev/gvisor/runsc/cmd/util"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/container"
 	"gvisor.dev/gvisor/runsc/flag"
+	"gvisor.dev/gvisor/runsc/sandbox"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
 
@@ -39,15 +38,8 @@ type Run struct {
 	// detach indicates that runsc has to start a process and exit without waiting it.
 	detach bool
 
-	// passFDs are user-supplied FDs from the host to be exposed to the
-	// sandboxed app.
-	passFDs sandboxsetup.FDMappings
-
 	// execFD is the host file descriptor used for program execution.
 	execFD int
-
-	// spec is the cached OCI spec from FetchSpec().
-	spec *specs.Spec
 }
 
 // Name implements subcommands.Command.Name.
@@ -68,7 +60,6 @@ func (*Run) Usage() string {
 // SetFlags implements subcommands.Command.SetFlags.
 func (r *Run) SetFlags(f *flag.FlagSet) {
 	f.BoolVar(&r.detach, "detach", false, "detach from the container's process")
-	f.Var(&r.passFDs, "pass-fd", "file descriptor passed to the container in M:N format, where M is the host and N is the guest descriptor (can be supplied multiple times)")
 	f.IntVar(&r.execFD, "exec-fd", -1, "host file descriptor used for program execution")
 	r.Create.SetFlags(f)
 }
@@ -77,23 +68,8 @@ func (r *Run) SetFlags(f *flag.FlagSet) {
 func (r *Run) FetchSpec(conf *config.Config, f *flag.FlagSet) (string, *specs.Spec, error) {
 	if f.NArg() < 1 {
 		f.Usage()
-		return "", nil, fmt.Errorf("a container id is required")
 	}
-
-	id := f.Arg(0)
-	if r.spec != nil {
-		return id, r.spec, nil
-	}
-
-	if r.bundleDir == "" {
-		r.bundleDir = getwdOrDie()
-	}
-	spec, err := specutils.ReadSpec(r.bundleDir, conf)
-	if err != nil {
-		return "", nil, fmt.Errorf("reading spec: %w", err)
-	}
-	r.spec = spec
-	return id, spec, nil
+	return r.Create.FetchSpec(conf, f)
 }
 
 // Execute implements subcommands.Command.Execute.
@@ -107,8 +83,8 @@ func (r *Run) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomman
 	waitStatus := args[1].(*unix.WaitStatus)
 
 	if conf.Rootless {
-		if conf.Network == config.NetworkSandbox {
-			return util.Errorf("sandbox network isn't supported with --rootless, use --network=none or --network=host")
+		if _, err := sandbox.ResolvePasstBinary(conf); err != nil {
+			return util.Errorf("%v", err)
 		}
 
 		if err := specutils.MaybeRunAsRoot(); err != nil {
@@ -123,54 +99,46 @@ func (r *Run) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomman
 	}
 	specutils.LogSpecDebug(spec, conf.OCISeccomp)
 
-	if err := validateProcessSpec(spec.Process); err != nil {
-		return util.Errorf("invalid process spec: %v", err)
+	if !r.noRootContainer {
+		if err := validateProcessSpec(spec.Process); err != nil {
+			return util.Errorf("invalid process spec: %v", err)
+		}
 	}
 
-	// Create files from file descriptors.
-	fdMap := make(map[int]*os.File)
-	for _, mapping := range r.passFDs {
-		file := os.NewFile(uintptr(mapping.Host), "")
-		if file == nil {
-			return util.Errorf("Failed to create file from file descriptor %d", mapping.Host)
-		}
-		fdMap[mapping.Guest] = file
+	fdMap, closeFiles, err := r.passFiles()
+	if err != nil {
+		return util.Errorf("preparing passed files: %v", err)
 	}
+	defer closeFiles()
 
 	var execFile *os.File
 	if r.execFD >= 0 {
 		execFile = os.NewFile(uintptr(r.execFD), "exec-fd")
 	}
 
-	// Close the underlying file descriptors after we have passed them.
+	// Close the executable descriptor after passing it to the sandbox.
 	defer func() {
-		for _, file := range fdMap {
-			fd := file.Fd()
-			if file.Close() != nil {
-				log.Debugf("Failed to close FD %d", fd)
-			}
-		}
-
 		if execFile != nil && execFile.Close() != nil {
 			log.Debugf("Failed to close exec FD")
 		}
 	}()
 
 	runArgs := container.Args{
-		ID:                 id,
-		Spec:               spec,
-		BundleDir:          r.bundleDir,
-		ConsoleSocket:      r.consoleSocket,
-		PIDFile:            r.pidFile,
-		UserLog:            r.userLog,
-		Attached:           !r.detach,
-		PassFiles:          fdMap,
-		ExecFile:           execFile,
-		FSRestoreImagePath: r.fsRestoreImagePath,
-		FSRestoreDirect:    r.fsRestoreDirect,
-		IOFDs:              r.ioFDs,
-		EgressFD:           optionalFD(r.egressFD),
-		IngressFile:        optionalFDFile(r.ingressFD),
+		ID:                  id,
+		Spec:                spec,
+		BundleDir:           r.bundleDir,
+		ConsoleSocket:       r.consoleSocket,
+		PIDFile:             r.pidFile,
+		UserLog:             r.userLog,
+		Attached:            !r.detach,
+		PassFiles:           fdMap,
+		ExecFile:            execFile,
+		FSRestoreImagePaths: []string(r.fsRestoreImagePaths),
+		FSRestoreDirect:     r.fsRestoreDirect,
+		NoRootContainer:     r.noRootContainer,
+		IOFDs:               r.ioFDs,
+		EgressFD:            optionalFD(r.egressFD),
+		IngressFile:         optionalFDFile(r.ingressFD),
 	}
 	ws, err := container.Run(conf, runArgs)
 	if err != nil {

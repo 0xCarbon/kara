@@ -2,7 +2,7 @@
 
 [TOC]
 
-> Note: gVisor supports x86\_64 and ARM64, and requires Linux 5.6+.
+> Note: gVisor supports x86\_64 and ARM64, and requires Linux 5.9+.
 
 ## Install from an `apt` repository {#apt}
 
@@ -76,17 +76,17 @@ For more details about using gVisor with Docker, see
 production purposes.
 
 > **Note**: It is important to copy `runsc` to a location that is readable and
-> executable to all users, since `runsc` may need to re-execute itself as an
-> unprivileged user to increase security. The `/usr/local/bin` directory is a
-> good place to put the `runsc` binary. The `gvisor-bin/` directory needs to be
-> moved with it.
+> executable to all users, since the Sentry binary in `gvisor-bin/` may need to
+> re-execute itself as an unprivileged user to increase security. The
+> `/usr/local/bin` directory is a good place to put the `runsc` binary. The
+> `gvisor-bin/` directory needs to be moved with it.
 
 ## Migrating from legacy `runsc`-binary-only installations {#install-legacy}
 
 Prior to 2026-07, gVisor releases were limited to 2 binaries (`runsc` and
 `containerd-shim-runsc-v1`), with all accompanying material bundled inside of
 the `runsc` binary. This is changing to a multi-file approach; see
-[this gVisor issue for background](https://github.com/google/gvisor/issues/13718).
+[this gVisor issue for background](https://github.com/gvisor/gvisor/issues/13718).
 
 If any binary is missing, `runsc install` will best-effort attempt to install it
 into the `gvisor-bin/` subdirectory next to itself. **This auto-download
@@ -157,7 +157,8 @@ sudo add-apt-repository "deb [arch=amd64,arm64] https://storage.googleapis.com/g
 
 ### Latest release
 
-The latest official release is available at the following URL:
+The latest official release is the one with the newest version. A point release
+for an older date does not replace it. It is available at the following URL:
 
 `https://storage.googleapis.com/gvisor/releases/release/latest/${ARCH}`
 
@@ -181,7 +182,7 @@ release. A given release is available at the following URL:
 You can use this link with the steps described in
 [Install latest release](#install-latest).
 
-See the [releases](https://github.com/google/gvisor/releases) page for
+See the [releases](https://github.com/gvisor/gvisor/releases) page for
 information about specific releases.
 
 For `apt` installation of a specific release, which may include point updates,
@@ -196,7 +197,7 @@ sudo add-apt-repository "deb [arch=amd64,arm64] https://storage.googleapis.com/g
 ### Point release
 
 Point releases correspond to
-[releases](https://github.com/google/gvisor/releases) tagged in the GitHub
+[releases](https://github.com/gvisor/gvisor/releases) tagged in the GitHub
 repository. Each release on GitHub includes release notes/changelogs and
 downloadable release tarballs for each architecture (`gvisor-x86_64.tar.bz2`,
 `gvisor-aarch64.tar.bz2`) alongside checksums (`SHA256SUMS`, `SHA512SUMS`).

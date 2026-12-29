@@ -16,11 +16,16 @@
 
 set -xeuo pipefail
 
+declare -r PACKAGE_NAME="gvisor"
+
+declare -r MANIFEST_BUCKET="gs://oss-exit-gate-prod-projects-bucket/gvisor/pypi/manifests"
+
 usage() {
   echo "usage: $0 <command> [args...]" >&2
   echo "Commands:" >&2
   echo "  build <dest-dir> [release-name]" >&2
   echo "  upload-wheel <target-dir>" >&2
+  echo "  publish-manifest <release-root>" >&2
   echo "  all <dest-dir> <target-dir> [release-name]" >&2
   exit 1
 }
@@ -101,32 +106,45 @@ build_wheel_sdist() {
   echo "=== [Build] Building Python SandboxExec Wheel & SDist ==="
   mkdir -p "${dest_dir}"
   local -r abs_dest_dir="$(cd "${dest_dir}" && pwd)"
-  cd "$(dirname "$0")/../sandboxexec/sandbox/python"
-  echo "Working directory: $(pwd)"
-  echo "Target destination directory: ${abs_dest_dir}"
+  (
+    local workdir
+    workdir=$(mktemp -d)
+    trap 'rm -rf -- "$workdir"' EXIT
+    cp -R "$(dirname "$0")/../sandboxexec/sandbox/python" "$workdir/project"
+    cd "$workdir/project"
+    # An older setuptools source list may name obsolete release files.
+    rm -f gvisor.egg-info/SOURCES.txt
+    echo "Working directory: $(pwd)"
+    echo "Target destination directory: ${abs_dest_dir}"
 
-  update_version "${release_name}"
+    update_version "${release_name}"
 
-  # Build wheel and sdist (with fallback to --no-isolation or uv build)
-  echo "Building distribution packages..."
-  if python3 -m build 2>/dev/null; then
-    echo "Successfully built wheel and sdist with python3 -m build."
-  elif python3 -m build --no-isolation 2>/dev/null; then
-    echo "Successfully built wheel and sdist with python3 -m build --no-isolation."
-  elif command -v uv >/dev/null 2>&1; then
-    echo "python3 -m build not available, building with uv build..."
-    uv build
-  else
-    echo "ERROR: Neither python3 -m build nor uv build found to build Python artifacts." >&2
-    return 1
-  fi
+    # Build wheel and sdist (with fallback to --no-isolation or uv build)
+    echo "Building distribution packages..."
+    if python3 -m build --outdir ../dist 2>/dev/null; then
+      echo "Successfully built wheel and sdist with python3 -m build."
+    elif python3 -m build --no-isolation --outdir ../dist 2>/dev/null; then
+      echo "Successfully built wheel and sdist with python3 -m build --no-isolation."
+    elif command -v uv >/dev/null 2>&1; then
+      echo "python3 -m build not available, building with uv build..."
+      uv build --out-dir ../dist
+    else
+      echo "ERROR: Neither python3 -m build nor uv build found to build Python artifacts." >&2
+      return 1
+    fi
 
-  echo "Generated artifacts in dist/:"
-  ls -lh dist/
-
-  echo "Copying artifacts to ${abs_dest_dir}..."
-  cp -f dist/*.whl "${abs_dest_dir}/"
-  cp -f dist/*.tar.gz "${abs_dest_dir}/"
+    # make release collects every staged archive. Keep only this build's
+    # gvisor distributions, even if two builds finish together.
+    local dest_lock archive
+    exec {dest_lock}<"${abs_dest_dir}"
+    flock "${dest_lock}"
+    cp ../dist/*.whl ../dist/*.tar.gz "${abs_dest_dir}/"
+    for archive in "${abs_dest_dir}/${PACKAGE_NAME}-"[0-9]*.{whl,tar.gz}; do
+      if [[ -f "${archive}" && ! -f "../dist/${archive##*/}" ]]; then
+        rm -f -- "${archive}"
+      fi
+    done
+  )
 
   echo "Staged Python artifacts in ${abs_dest_dir}:"
   ls -lh "${abs_dest_dir}"
@@ -146,10 +164,11 @@ ensure_twine_prerequisites() {
   echo "=== [Bootstrap] twine not found on PATH. Installing publishing prerequisites... ===" >&2
   if ! command -v pip3 >/dev/null 2>&1; then
     echo "pip3 not found. Attempting to install python3-pip..." >&2
+    local -x DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l
     if command -v sudo >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
-      sudo apt-get update && sudo apt-get install -y python3-pip
+      sudo -E apt-get update && sudo -E apt-get -o DPkg::Lock::Timeout=120 install -y python3-pip
     elif command -v apt-get >/dev/null 2>&1; then
-      apt-get update && apt-get install -y python3-pip
+      apt-get update && apt-get -o DPkg::Lock::Timeout=120 install -y python3-pip
     fi
   fi
 
@@ -209,6 +228,93 @@ upload_to_ar() {
   echo "=== [Upload] Successfully uploaded all artifacts to Artifact Registry! ==="
 }
 
+# Extracts the version out of the wheel filename, since PEP 427 names
+# wheels {distribution}-{version}(-{build})?-{python}-{abi}-{platform}.whl.
+wheel_version() {
+  basename "$1" | cut -d'-' -f2
+}
+
+# publish_manifest triggers an OSS Exit Gate release for the wheel that this
+# build already uploaded to Artifact Registry.
+#
+# The manifest pins the exact version that was built rather than setting
+# publish_all, because publish_all promotes the newest version of every package
+# currently in Artifact Registry.
+#
+# Does nothing when the release tree contains no wheels.
+publish_manifest() {
+  local -r release_root="$1"
+
+  echo "=== [Manifest] Triggering OSS Exit Gate release ==="
+  if [[ ! -d "${release_root}" ]]; then
+    echo "No release tree at ${release_root}; nothing to publish."
+    return 0
+  fi
+
+  # A tagged release stages the same wheel under both release/<base> and
+  # release/<name>, so more than one path is expected here.
+  local -a wheels=()
+  shopt -s nullglob
+  wheels=("${release_root}"/*/python/*.whl)
+  shopt -u nullglob
+  if [[ "${#wheels[@]}" -eq 0 ]]; then
+    echo "No wheels under ${release_root}; nothing to publish."
+    return 0
+  fi
+
+  local -a versions=()
+  local wheel
+  for wheel in "${wheels[@]}"; do
+    versions+=("$(wheel_version "${wheel}")")
+  done
+
+  local -a unique=()
+  mapfile -t unique < <(printf '%s\n' "${versions[@]}" | sort -u)
+  if [[ "${#unique[@]}" -ne 1 ]]; then
+    echo "ERROR: expected one wheel version under ${release_root}, found: ${unique[*]}" >&2
+    return 1
+  fi
+  local -r version="${unique[0]}"
+
+  # Each upload must be a distinct object so that the notification email can be
+  # traced back to the build that sent it.
+  local -r build="${BUILDKITE_BUILD_NUMBER:-$(date +%s)}"
+  local -r destination="${MANIFEST_BUCKET}/${PACKAGE_NAME}-${version}-${build}.json"
+
+  local -r manifest="$(mktemp --tmpdir manifest.XXXXXX.json)"
+  cat > "${manifest}" <<EOF
+{
+  "publish_all": false,
+  "publishing_groups": [
+    {
+      "packages": [
+        {
+          "name": "${PACKAGE_NAME}",
+          "version": "${version}"
+        }
+      ]
+    }
+  ]
+}
+EOF
+
+  echo "Publishing ${PACKAGE_NAME} ${version} via ${destination}"
+  cat "${manifest}"
+
+  if [[ -n "${DRY_RUN:-}" ]]; then
+    echo "DRY_RUN is set; skipping upload."
+    rm -f "${manifest}"
+    return 0
+  fi
+
+  gcloud storage cp "${manifest}" "${destination}"
+  rm -f "${manifest}"
+
+  echo "=== [Manifest] Release triggered for ${PACKAGE_NAME} ${version}. ==="
+  # The Exit Gate exposes no queryable status, so this is the only signal.
+  echo "Progress is reported by email to gvisor-package-dev@google.com."
+}
+
 main() {
   if [[ "$#" -lt 1 ]]; then
     usage
@@ -229,6 +335,12 @@ main() {
         usage
       fi
       upload_to_ar "$1"
+      ;;
+    publish-manifest)
+      if [[ "$#" -lt 1 ]]; then
+        usage
+      fi
+      publish_manifest "$1"
       ;;
     all)
       if [[ "$#" -lt 2 ]]; then

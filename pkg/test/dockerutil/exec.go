@@ -59,7 +59,8 @@ func (ee *ExecError) Error() string {
 	return fmt.Sprintf("process terminated with status: %d", ee.ExitStatus)
 }
 
-// Exec creates a process inside the container.
+// Exec creates a process inside the container and returns its combined output,
+// including any output read before an error.
 // If the process exits with a non-zero error code, the error will be of
 // type `ExecError`.
 func (c *Container) Exec(ctx context.Context, opts ExecOpts, args ...string) (string, error) {
@@ -67,26 +68,21 @@ func (c *Container) Exec(ctx context.Context, opts ExecOpts, args ...string) (st
 	if err != nil {
 		return "", err
 	}
-	done := make(chan struct{})
-	var (
-		out    string
-		outErr error
-	)
-	// Read logs from another go-routine to be sure that it doesn't block on
-	// writing into standard file descriptors.
-	go func() {
-		out, outErr = p.Logs()
-		close(done)
-	}()
+	defer p.conn.Close()
+	stop := context.AfterFunc(ctx, p.conn.Close)
+	defer stop()
 
+	// Drain output before inspecting the exit status to avoid polling while
+	// the process is running. WaitExitStatus handles early stream closure.
+	// Cancellation closes the connection because the hijacked stream does not
+	// observe the request context.
+	out, outErr := p.Logs()
 	if exitStatus, err := p.WaitExitStatus(ctx); err != nil {
-		return "", err
+		return out, err
 	} else if exitStatus != 0 {
-		<-done
 		return out, &ExecError{exitStatus}
 	}
 
-	<-done
 	return out, outErr
 }
 
@@ -158,10 +154,8 @@ func (p *Process) Read() (string, string, error) {
 // Logs returns combined stdout/stderr from the process.
 func (p *Process) Logs() (string, error) {
 	var out bytes.Buffer
-	if err := p.read(&out, &out); err != nil {
-		return "", err
-	}
-	return out.String(), nil
+	err := p.read(&out, &out)
+	return out.String(), err
 }
 
 func (p *Process) read(stdout, stderr *bytes.Buffer) error {
@@ -169,64 +163,50 @@ func (p *Process) read(stdout, stderr *bytes.Buffer) error {
 	return err
 }
 
-// ExitCode returns the process's exit code.
-func (p *Process) ExitCode(ctx context.Context) (int, error) {
-	_, exitCode, err := p.runningExitCode(ctx)
-	return exitCode, err
-}
-
-// IsRunning checks if the process is running.
-func (p *Process) IsRunning(ctx context.Context) (bool, error) {
-	running, _, err := p.runningExitCode(ctx)
-	return running, err
-}
-
-// WaitExitStatus until process completes and returns exit status.
+// WaitExitStatus waits until the process completes and returns its exit status.
 func (p *Process) WaitExitStatus(ctx context.Context) (int, error) {
-	waitChan := make(chan (int), 1)
-	errChan := make(chan (error), 1)
-
-	go func() {
-		ticker := time.NewTicker(500 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			running, exitcode, err := p.runningExitCode(ctx)
-			if err != nil {
-				errChan <- fmt.Errorf("error waiting process %s: container %v: %w", p.execid, p.container.Name, err)
-				return
-			}
-			if !running {
-				waitChan <- exitcode
-				return
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				continue
-			}
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		exitCode, err := p.exitCode(ctx)
+		if err != nil {
+			return -1, fmt.Errorf("error waiting process %s: container %v: %w", p.execid, p.container.Name, err)
 		}
-	}()
-
-	select {
-	case <-ctx.Done():
-		return -1, fmt.Errorf("error waiting process %s; failed with context error: %w", p.execid, ctx.Err())
-	case ws := <-waitChan:
-		return ws, nil
-	case err := <-errChan:
-		return -1, err
+		if exitCode != nil {
+			return *exitCode, nil
+		}
+		select {
+		case <-ctx.Done():
+			return -1, fmt.Errorf("error waiting process %s; failed with context error: %w", p.execid, ctx.Err())
+		case <-ticker.C:
+		}
 	}
 }
 
-// runningExitCode collects if the process is running and the exit code.
-// The exit code is only valid if the process has exited.
-func (p *Process) runningExitCode(ctx context.Context) (bool, int, error) {
-	// If execid is not empty, this is a execed process.
+// exitCode returns nil until the process is known to have exited.
+func (p *Process) exitCode(ctx context.Context) (*int, error) {
 	if p.execid != "" {
 		status, err := p.container.client.ContainerExecInspect(ctx, p.execid)
-		return status.Running, status.ExitCode, err
+		if err != nil {
+			return nil, err
+		}
+		// Attach can return before Docker starts the process. Docker then
+		// reports Running=false, Pid=0 and ExitCode=null, which the client
+		// decodes as zero. A started process retains its PID after exiting;
+		// a failed start has a nonzero exit code. Require either before
+		// accepting a completed exit.
+		if status.Running || (status.Pid == 0 && status.ExitCode == 0) {
+			return nil, nil
+		}
+		return &status.ExitCode, nil
 	}
-	// else this is the root process.
+	// Otherwise this is the container's root process.
 	status, err := p.container.Status(ctx)
-	return status.Running, status.ExitCode, err
+	if err != nil {
+		return nil, err
+	}
+	if status.Running || status.Status == "created" {
+		return nil, nil
+	}
+	return &status.ExitCode, nil
 }

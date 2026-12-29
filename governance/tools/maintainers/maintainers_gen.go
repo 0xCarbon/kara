@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"maps"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -47,6 +46,7 @@ type pastAffiliation struct {
 type maintainer struct {
 	Name             string            `yaml:"name"`
 	GitHub           string            `yaml:"github"`
+	GitHubID         uint64            `yaml:"github_id"`
 	Affiliation      string            `yaml:"affiliation"`
 	PastAffiliations []pastAffiliation `yaml:"past_affiliation"`
 	Started          string            `yaml:"started"`
@@ -133,10 +133,11 @@ func parseRoster(yamlData []byte, areasByName map[string]area) (*roster, error) 
 		return nil, fmt.Errorf("cannot parse roster: %w", err)
 	}
 	seen := make(map[string]bool, len(r.Maintainers))
+	seenIDs := make(map[uint64]bool, len(r.Maintainers))
 	var prev maintainer
 	for _, m := range r.Maintainers {
-		if m.Name == "" || m.GitHub == "" || m.Affiliation == "" || m.Started == "" || m.Status == "" {
-			return nil, fmt.Errorf("maintainer %+v: name, github, affiliation, started and status are required", m)
+		if m.Name == "" || m.GitHub == "" || m.GitHubID == 0 || m.Affiliation == "" || m.Started == "" || m.Status == "" {
+			return nil, fmt.Errorf("maintainer %+v: name, github, github_id, affiliation, started and status are required", m)
 		}
 		if _, err := time.Parse("2006-01-02", m.Started); err != nil {
 			return nil, fmt.Errorf("maintainer %q: invalid started date %q", m.GitHub, m.Started)
@@ -172,21 +173,17 @@ func parseRoster(yamlData []byte, areasByName map[string]area) (*roster, error) 
 			return nil, fmt.Errorf("duplicate maintainer %q", m.GitHub)
 		}
 		seen[m.GitHub] = true
+		if seenIDs[m.GitHubID] {
+			return nil, fmt.Errorf("maintainer %q: duplicate github_id %d", m.GitHub, m.GitHubID)
+		}
+		seenIDs[m.GitHubID] = true
 	}
 	return &r, nil
 }
 
-// generateCODEOWNERS renders `CODEOWNERS` contents. All area paths must
-// exist as directories under the repository root. Only areas with
+// generateCODEOWNERS renders `CODEOWNERS` contents. Only areas with
 // enforced_review get a CODEOWNERS section.
-func generateCODEOWNERS(r *roster, areasByName map[string]area, root string) ([]byte, error) {
-	for _, name := range slices.Sorted(maps.Keys(areasByName)) {
-		for _, p := range areasByName[name].Paths {
-			if st, err := os.Stat(filepath.Join(root, p)); err != nil || !st.IsDir() {
-				return nil, fmt.Errorf("area %q: path %q is not a directory under %q", name, p, root)
-			}
-		}
-	}
+func generateCODEOWNERS(r *roster, areasByName map[string]area) ([]byte, error) {
 	ownersByArea := make(map[string][]string)
 	for _, m := range r.Maintainers {
 		for _, a := range m.Areas {
@@ -348,9 +345,7 @@ func main() {
 	case "MAINTAINERS.md":
 		outData, err = generateMaintainersMD(r)
 	case "CODEOWNERS":
-		// areas.yaml lives at <repo root>/governance/areas.yaml; area paths
-		// are checked for existence relative to that root.
-		outData, err = generateCODEOWNERS(r, areasByName, filepath.Dir(filepath.Dir(*areasPath)))
+		outData, err = generateCODEOWNERS(r, areasByName)
 	default:
 		err = fmt.Errorf("invalid format %q", *format)
 	}

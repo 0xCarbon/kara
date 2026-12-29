@@ -22,7 +22,7 @@ import (
 
 	"github.com/google/subcommands"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
-	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
+	"gvisor.dev/gvisor/pkg/sentry/fscheckpoint"
 	"gvisor.dev/gvisor/runsc/cmd/util"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/container"
@@ -39,44 +39,38 @@ type FSCheckpoint struct {
 	paths        pathVar
 }
 
-type pathVar []checkpoint.ResourceID
+// pathVar is a repeatable flag of [<prefix>=][<container>:]<path> filesystem
+// checkpoint targets.
+type pathVar struct {
+	targets []string
+
+	// defaultPrefix is the bundle prefix of targets without an explicit
+	// "<prefix>=". It must match the default prefix used by the command when
+	// saving, so that targets are validated as the command will group them.
+	defaultPrefix string
+}
 
 func (p *pathVar) String() string {
 	if p == nil {
 		return ""
 	}
-	var strs []string
-	for _, id := range *p {
-		if id.ContainerName == "" {
-			strs = append(strs, id.Path)
-		} else {
-			strs = append(strs, fmt.Sprintf("%s:%s", id.ContainerName, id.Path))
-		}
-	}
-	return strings.Join(strs, ", ")
+	return strings.Join(p.targets, ", ")
 }
 
 func (p *pathVar) Set(value string) error {
-	subparts := strings.SplitN(value, ":", 2)
-	if len(subparts) == 1 {
-		path := strings.TrimSpace(subparts[0])
-		if path == "" {
-			return fmt.Errorf("empty path: %q", value)
-		}
-		*p = append(*p, checkpoint.ResourceID{Path: path})
-	} else {
-		container := strings.TrimSpace(subparts[0])
-		path := strings.TrimSpace(subparts[1])
-		if path == "" {
-			return fmt.Errorf("empty path: %q", value)
-		}
-		*p = append(*p, checkpoint.ResourceID{ContainerName: container, Path: path})
+	if strings.TrimSpace(value) == "" {
+		return fmt.Errorf("empty path: %q", value)
 	}
+	combined := append(append([]string(nil), p.targets...), value)
+	if _, err := fscheckpoint.ParseBundlesWithDefaultPrefix(combined, p.defaultPrefix); err != nil {
+		return err
+	}
+	p.targets = combined
 	return nil
 }
 
 func (p *pathVar) Get() any {
-	return []checkpoint.ResourceID(*p)
+	return p.targets
 }
 
 // Name implements subcommands.Command.Name.
@@ -100,13 +94,13 @@ func (*FSCheckpoint) Usage() string {
 func (c *FSCheckpoint) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&c.imagePath, "image-path", "", "directory path to saved filesystem checkpoint")
 	f.BoolVar(&c.leaveRunning, "leave-running", false, "if true, resume containers after checkpointing; if false, containers exit with status 0 after checkpointing")
-	f.BoolVar(&c.direct, "direct", false, "use O_DIRECT for writing checkpoint files")
-	f.Var(&c.paths, "path", `path inside the container to save to the checkpoint (can be repeated). Format: [container_id:]path. The special path value "all-tmpfs" saves all tmpfs mounts from the OCI spec that are disk-backed. Defaults to "/" if not specified.`)
+	f.BoolVar(&c.direct, "direct", false, "use O_DIRECT for writing checkpoint pages files")
+	f.Var(&c.paths, "path", `path inside the container to save to the checkpoint (can be repeated). Format: [<prefix>=][<container_id>:]<path>. Without <prefix>, the files are written unprefixed; otherwise as <prefix>_*, or into a <prefix>/ subdirectory if <prefix> ends with "/". Paths containing "=" require an explicit prefix. The special path value "all-tmpfs" saves all tmpfs mounts from the OCI spec that are disk-backed. Defaults to "/" if not specified.`)
 }
 
 // FetchSpec implements util.SubCommand.FetchSpec.
 func (c *FSCheckpoint) FetchSpec(conf *config.Config, f *flag.FlagSet) (string, *specs.Spec, error) {
-	cont, err := c.loadContainer(conf, f, container.LoadOpts{})
+	cont, err := c.loadContainer(conf, f, container.LoadOpts{ReadOnly: true})
 	if err != nil {
 		return "", nil, fmt.Errorf("loading container: %w", err)
 	}
@@ -122,7 +116,7 @@ func (c *FSCheckpoint) Execute(_ context.Context, f *flag.FlagSet, args ...any) 
 
 	conf := args[0].(*config.Config)
 
-	cont, err := c.loadContainer(conf, f, container.LoadOpts{})
+	cont, err := c.loadContainer(conf, f, container.LoadOpts{ReadOnly: true})
 	if err != nil {
 		util.Fatalf("loading container: %v", err)
 	}
@@ -135,9 +129,9 @@ func (c *FSCheckpoint) Execute(_ context.Context, f *flag.FlagSet, args ...any) 
 		util.Fatalf("making directories at path provided: %v", err)
 	}
 
-	paths := []checkpoint.ResourceID(c.paths)
+	paths := c.paths.targets
 	if len(paths) == 0 {
-		paths = []checkpoint.ResourceID{{Path: "/"}}
+		paths = []string{"/"}
 	}
 
 	if err := cont.FSSave(conf, c.imagePath, sandbox.FSSaveOpts{

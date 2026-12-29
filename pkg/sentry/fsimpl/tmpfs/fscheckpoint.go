@@ -47,21 +47,12 @@ func FSCheckpointWrite(ctx context.Context, vfsfs *vfs.Filesystem, dst io.Writer
 	if fs == nil {
 		return fmt.Errorf("non-tmpfs filesystem: %T", vfsfs.Impl())
 	}
-	return fs.tarWrite(ctx, dst, &fsckptTarWriterCallbacks{
-		regularFiles: make(map[*regularFile]*fsckptRegularFile),
-	})
+	return fs.tarWrite(ctx, dst, fsckptTarWriterCallbacks{})
 }
 
 // fsckptTarWriterCallbacks implements tarWriterCallbacks by storing MemoryFile
 // offsets containing regular file data in the tar archive.
-type fsckptTarWriterCallbacks struct {
-	regularFiles map[*regularFile]*fsckptRegularFile
-}
-
-type fsckptRegularFile struct {
-	size uint64
-	data []fsckptRegularFileSegment
-}
+type fsckptTarWriterCallbacks struct{}
 
 // fsckptRegularFileSegment is equivalent to fsutil.FileRangeFlatSegment, but
 // is marshalable.
@@ -73,39 +64,30 @@ type fsckptRegularFileSegment struct {
 	Value uint64
 }
 
-func (cb *fsckptTarWriterCallbacks) checkpointRegularFile(rf *regularFile) *fsckptRegularFile {
-	crf := cb.regularFiles[rf]
-	if crf == nil {
-		rf.dataMu.RLock()
-		defer rf.dataMu.RUnlock()
-		crf = &fsckptRegularFile{
-			size: rf.size.RacyLoad(),
-		}
-		for seg := rf.data.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
-			crf.data = append(crf.data, fsckptRegularFileSegment{
-				Start: seg.Start(),
-				End:   seg.End(),
-				Value: seg.Value(),
-			})
-		}
-		cb.regularFiles[rf] = crf
+// +checklocks:rf.inode.mu
+func (fsckptTarWriterCallbacks) writeRegularFile(ctx context.Context, rf *regularFile, hdr *tar.Header, tw *tar.Writer, _ io.Writer) error {
+	rf.dataMu.RLock()
+	size := rf.size.RacyLoad()
+	var data []fsckptRegularFileSegment
+	for seg := rf.data.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+		data = append(data, fsckptRegularFileSegment{
+			Start: seg.Start(),
+			End:   seg.End(),
+			Value: seg.Value(),
+		})
 	}
-	return crf
-}
+	rf.dataMu.RUnlock()
 
-func (cb *fsckptTarWriterCallbacks) regularFileSize(rf *regularFile) int64 {
-	crf := cb.checkpointRegularFile(rf)
-	return 8 /* size */ + int64(len(crf.data))*int64((*fsckptRegularFileSegment)(nil).SizeBytes())
-}
-
-func (cb *fsckptTarWriterCallbacks) regularFileWrite(ctx context.Context, rf *regularFile, tw *tar.Writer) error {
-	crf := cb.checkpointRegularFile(rf)
+	hdr.Size = 8 /* size */ + int64(len(data))*int64((*fsckptRegularFileSegment)(nil).SizeBytes())
+	if err := tw.WriteHeader(hdr); err != nil {
+		return fmt.Errorf("failed to write tar header: %w", err)
+	}
 	var buf [8]byte
-	binary.LittleEndian.PutUint64(buf[:], crf.size)
+	binary.LittleEndian.PutUint64(buf[:], size)
 	if _, err := tw.Write(buf[:]); err != nil {
 		return fmt.Errorf("failed to write file size to tar: %w", err)
 	}
-	if _, err := WriteCheckpointRegularFileSegmentSlice(tw, crf.data); err != nil {
+	if _, err := WriteCheckpointRegularFileSegmentSlice(tw, data); err != nil {
 		return fmt.Errorf("failed to write file segments to tar: %w", err)
 	}
 	return nil
@@ -114,11 +96,10 @@ func (cb *fsckptTarWriterCallbacks) regularFileWrite(ctx context.Context, rf *re
 // fsckptTarReaderCallbacks implements tarReaderCallbacks by storing MemoryFile
 // offsets containing regular file data in the tar archive.
 type fsckptTarReaderCallbacks struct {
-	fs           *filesystem
-	regularFiles map[*tar.Header]*fsckptRegularFile
+	fs *filesystem
 }
 
-func (cb *fsckptTarReaderCallbacks) regularFileRead(ctx context.Context, hdr *tar.Header, tr *tar.Reader) error {
+func (cb *fsckptTarReaderCallbacks) regularFileRead(ctx context.Context, hdr *tar.Header, tr *tar.Reader, rf *regularFile) error {
 	if hdr.Size < 8 {
 		return fmt.Errorf("header size %d too small for regular file size", hdr.Size)
 	}
@@ -131,32 +112,27 @@ func (cb *fsckptTarReaderCallbacks) regularFileRead(ctx context.Context, hdr *ta
 	if _, err := io.ReadFull(tr, buf[:]); err != nil {
 		return fmt.Errorf("failed to read file size from tar: %w", err)
 	}
-	crf := &fsckptRegularFile{
-		size: binary.LittleEndian.Uint64(buf[:]),
-		data: make([]fsckptRegularFileSegment, remSize/segSize),
-	}
-	if _, err := ReadCheckpointRegularFileSegmentSlice(tr, crf.data); err != nil {
+	size := binary.LittleEndian.Uint64(buf[:])
+	segs := make([]fsckptRegularFileSegment, remSize/segSize)
+	if _, err := ReadCheckpointRegularFileSegmentSlice(tr, segs); err != nil {
 		return fmt.Errorf("failed to read file segments from tar: %w", err)
 	}
-	cb.regularFiles[hdr] = crf
-	return nil
-}
-
-func (cb *fsckptTarReaderCallbacks) regularFileSetContents(ctx context.Context, hdr *tar.Header, rf *regularFile) error {
-	crf := cb.regularFiles[hdr]
 	rf.inode.mu.Lock()
 	defer rf.inode.mu.Unlock()
 	rf.dataMu.Lock()
 	defer rf.dataMu.Unlock()
-	rf.size.Store(uint64(crf.size))
-	gap := rf.data.FirstGap()
 	n := uint64(0)
-	for _, rfseg := range crf.data {
-		gap = rf.data.Insert(gap, memmap.MappableRange{rfseg.Start, rfseg.End}, rfseg.Value).NextGap()
-		n += (rfseg.End - rfseg.Start) / hostarch.PageSize
+	for _, seg := range segs {
+		n += (seg.End - seg.Start) >> hostarch.PageShift
 	}
 	if !cb.fs.accountPages(n) {
 		return fmt.Errorf("restored filesystem would exceed size limit of %d pages", cb.fs.maxSizeInPages)
+	}
+	rf.size.Store(size)
+	rf.pages.Store(n)
+	gap := rf.data.FirstGap()
+	for _, seg := range segs {
+		gap = rf.data.Insert(gap, memmap.MappableRange{seg.Start, seg.End}, seg.Value).NextGap()
 	}
 	return nil
 }

@@ -14,15 +14,23 @@
 
 // netinet/in.h must be included before netfilter.h.
 // clang-format off
+#include <sys/socket.h>
 #include <linux/netfilter/nf_tables.h>
 #include <netinet/in.h>
 #include <linux/netfilter.h>
 #include <linux/netlink.h>
 #include <linux/netfilter/nf_tables_compat.h>
+#include <linux/netfilter/x_tables.h>
 #include <linux/netfilter/xt_addrtype.h>
+#include <linux/netfilter/xt_comment.h>
 #include <linux/netfilter/xt_conntrack.h>
 #include <linux/netfilter/nf_nat.h>
 #include <linux/netfilter/xt_tcpudp.h>
+#include <endian.h>
+#include <sched.h>
+#include <linux/capability.h>
+#include <linux/netfilter/nfnetlink.h>
+#include <linux/netfilter/nfnetlink_compat.h>
 // clang-format on
 
 #include <cerrno>
@@ -69,15 +77,24 @@ using ::testing::ValuesIn;
 using SockOptTest = ::testing::TestWithParam<
     std::tuple<int, std::function<bool(int)>, std::string>>;
 
+static bool in_initial_userns = false;
+
 // Environment to create a new network namespace.
 // Enables isolated nftables modification.
 class NetnsEnvironment : public ::testing::Environment {
  public:
   void SetUp() override {
-    if (unshare(CLONE_NEWUSER | CLONE_NEWNET) == 0) {
+    // Prefer net ns in the initial user namespace as there we have
+    // more privilege.
+    if (ASSERT_NO_ERRNO_AND_VALUE(InInitialUserNamespace()) &&
+        unshare(CLONE_NEWNET) == 0) {
+      in_initial_userns = true;
       return;
     }
-    ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceedsWithValue(0));
+
+    // If we can't, fall back to a user namespace
+    ASSERT_THAT(unshare(CLONE_NEWUSER | CLONE_NEWNET),
+                SyscallSucceedsWithValue(0));
   }
 };
 // Load the environment to create a new network namespace.
@@ -740,10 +757,16 @@ TEST(NetlinkNetfilterTest, ErrAddTableWithUnsupportedFlags) {
           .SeqEnd(kSeq + 2)
           .Build();
 
+  int want_errno = EINVAL;
+  KernelVersion version = ASSERT_NO_ERRNO_AND_VALUE(GetKernelVersion());
+  if (version.major < 7 || (version.major == 7 && version.minor < 1)) {
+    // Behavior changed in Linux 7.1; see Linux commit 66b75e6bbeeb.
+    want_errno = ENOTSUP;
+  }
   ASSERT_THAT(NetlinkNetfilterBatchRequestAckOrError(fd, kSeq, kSeq + 2,
                                                      add_request_buffer.data(),
                                                      add_request_buffer.size()),
-              PosixErrorIs(ENOTSUP, _));
+              PosixErrorIs(want_errno, _));
   ASSERT_NO_ERRNO(NetfilterFlushRuleset(fd));
 }
 
@@ -1425,10 +1448,18 @@ TEST(NetlinkNetfilterTest, ErrNewBaseChainWithInvalidFlags) {
   ASSERT_NO_ERRNO(NetlinkNetfilterBatchRequestAckOrError(
       fd, kSeq, kSeq + 2, add_table_request_buffer.data(),
       add_table_request_buffer.size()));
+
+  int want_errno = EINVAL;
+  KernelVersion version = ASSERT_NO_ERRNO_AND_VALUE(GetKernelVersion());
+  if (version.major < 7 || (version.major == 7 && version.minor < 1)) {
+    // Behavior changed in Linux 7.1; see Linux commit 66b75e6bbeeb.
+    want_errno = ENOTSUP;
+  }
   ASSERT_THAT(NetlinkNetfilterBatchRequestAckOrError(
                   fd, kSeq + 3, kSeq + 5, add_chain_request_buffer.data(),
                   add_chain_request_buffer.size()),
-              PosixErrorIs(ENOTSUP, _));
+              PosixErrorIs(want_errno, _));
+
   ASSERT_NO_ERRNO(NetfilterFlushRuleset(fd));
 }
 
@@ -1521,7 +1552,7 @@ TEST(NetlinkNetfilterTest, ErrNewBaseChainWithMalformedHookDataMissingHookNum) {
 TEST(NetlinkNetfilterTest, ErrNewBaseChainWithInvalidChainType) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCaps()));
   // TODO: b/421437663 - Fix this error test for native Linux.
-  SKIP_IF(!IsRunningOnGvisor());
+  SKIP_IF(GvisorPlatform() == Platform::kNative);
   std::string test_table_name = GetUniqueTestTableName();
   const char test_chain_name[] = "test_chain_bad_policy";
   const char test_chain_type_name[] = "test_chain_type_invalid";
@@ -4308,7 +4339,7 @@ TEST(NetlinkNetfilterTest, AddRuleToEndOfRuleList) {
 
 TEST(NetlinkNetfilterTest, AddDropRuleBeforeAcceptRule) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCaps()));
-  std::string test_table_name = GetUniqueTestTableName();
+  [[maybe_unused]] std::string test_table_name = GetUniqueTestTableName();
   FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(NetfilterBoundSocket());
 
   std::string table_name = GetUniqueTestTableName();
@@ -4363,7 +4394,7 @@ TEST(NetlinkNetfilterTest, AddDropRuleBeforeAcceptRule) {
 
 TEST(NetlinkNetfilterTest, AddDropRuleAfterAcceptRule) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCaps()));
-  std::string test_table_name = GetUniqueTestTableName();
+  [[maybe_unused]] std::string test_table_name = GetUniqueTestTableName();
   FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(NetfilterBoundSocket());
 
   std::string table_name = GetUniqueTestTableName();
@@ -4418,7 +4449,7 @@ TEST(NetlinkNetfilterTest, AddDropRuleAfterAcceptRule) {
 
 TEST(NetlinkNetfilterTest, GetRule) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCaps()));
-  std::string test_table_name = GetUniqueTestTableName();
+  [[maybe_unused]] std::string test_table_name = GetUniqueTestTableName();
   FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(NetfilterBoundSocket());
 
   std::string table_name = GetUniqueTestTableName();
@@ -4713,6 +4744,12 @@ struct RuleWithExprTestParams {
   std::string expr_name;
   NlNestedAttr expr_attrs;
   int expected_error_no;
+  // If non-null, the expected errno is determined by this function
+  // rather than the above expected_error_no
+  int (*expected_error_fn)(const KernelVersion&) = nullptr;
+  // Whether or not we should ignore EPERM in a non-initial user namespace
+  // for this rule. Only has effect for native tests.
+  bool tolerate_eperm_in_userns = false;
   // List of registers to initialize to zero before accessing in a rule.
   std::vector<uint32_t> regs_to_init = {};
   std::string chain_type;
@@ -4786,15 +4823,23 @@ TEST_P(AddRuleWithExprTest, AddRuleWithExpr) {
                        .chain_type = test_chain_type,
                        .hook_num = GetParam().hook_num,
                        .family_name = GetParam().family_name});
-  if (GetParam().expected_error_no != 0) {
-    ASSERT_THAT(NetlinkNetfilterBatchRequestAckOrError(
-                    fd, kSeq + 6, kSeq + 8, add_rule_request_buffer.data(),
-                    add_rule_request_buffer.size()),
-                PosixErrorIs(GetParam().expected_error_no, _));
+  PosixError result = NetlinkNetfilterBatchRequestAckOrError(
+      fd, kSeq + 6, kSeq + 8, add_rule_request_buffer.data(),
+      add_rule_request_buffer.size());
+  if (!IsRunningOnGvisor() && GetParam().tolerate_eperm_in_userns &&
+      !in_initial_userns && result.errno_value() == EPERM) {
+    GTEST_SKIP() << "got EPERM in non-initial userns, cannot conclusively test "
+                    "in this environment";
+  }
+  int expected_error_no = GetParam().expected_error_no;
+  if (GetParam().expected_error_fn != nullptr) {
+    KernelVersion version = ASSERT_NO_ERRNO_AND_VALUE(GetKernelVersion());
+    expected_error_no = GetParam().expected_error_fn(version);
+  }
+  if (expected_error_no != 0) {
+    ASSERT_THAT(result, PosixErrorIs(expected_error_no, _));
   } else {
-    ASSERT_NO_ERRNO(NetlinkNetfilterBatchRequestAckOrError(
-        fd, kSeq + 6, kSeq + 8, add_rule_request_buffer.data(),
-        add_rule_request_buffer.size()));
+    ASSERT_NO_ERRNO(result);
   }
   ASSERT_NO_ERRNO(NetfilterFlushRuleset(fd));
 }
@@ -4819,6 +4864,7 @@ std::vector<RuleWithExprTestParams> GetPayloadRuleTestParams() {
                   .U32Attr(NFTA_PAYLOAD_OFFSET, 1)
                   .U32Attr(NFTA_PAYLOAD_LEN, 4)
                   .U32Attr(NFTA_PAYLOAD_SREG, NFT_REG32_00),
+          .tolerate_eperm_in_userns = true,
           .regs_to_init = {NFT_REG32_00}},
       RuleWithExprTestParams{
           .test_name = "SetWithCsumValid",
@@ -4831,6 +4877,7 @@ std::vector<RuleWithExprTestParams> GetPayloadRuleTestParams() {
                   .U32Attr(NFTA_PAYLOAD_SREG, NFT_REG_1)
                   .U32Attr(NFTA_PAYLOAD_CSUM_TYPE, NFT_PAYLOAD_CSUM_INET)
                   .U32Attr(NFTA_PAYLOAD_CSUM_OFFSET, 1),
+          .tolerate_eperm_in_userns = true,
           .regs_to_init = {NFT_REG_1}},
       RuleWithExprTestParams{
           .test_name = "LoadWithInvalidRegister",
@@ -4842,7 +4889,8 @@ std::vector<RuleWithExprTestParams> GetPayloadRuleTestParams() {
                   .U32Attr(NFTA_PAYLOAD_LEN, 4)
                   // Verdict register is not supported for payload load.
                   .U32Attr(NFTA_PAYLOAD_SREG, NFT_REG_VERDICT),
-          .expected_error_no = EINVAL},
+          .expected_error_no = EINVAL,
+          .tolerate_eperm_in_userns = true},
       RuleWithExprTestParams{
           .test_name = "LoadWithInvalidOffset",
           .expr_name = "payload",
@@ -4852,7 +4900,8 @@ std::vector<RuleWithExprTestParams> GetPayloadRuleTestParams() {
                   .U32Attr(NFTA_PAYLOAD_OFFSET, UINT32_MAX)
                   .U32Attr(NFTA_PAYLOAD_LEN, 4)
                   .U32Attr(NFTA_PAYLOAD_SREG, NFT_REG_VERDICT),
-          .expected_error_no = ERANGE},
+          .expected_error_no = ERANGE,
+          .tolerate_eperm_in_userns = true},
       RuleWithExprTestParams{
           .test_name = "LoadWithInvalidLen",
           .expr_name = "payload",
@@ -4862,7 +4911,8 @@ std::vector<RuleWithExprTestParams> GetPayloadRuleTestParams() {
                   .U32Attr(NFTA_PAYLOAD_OFFSET, 1)
                   .U32Attr(NFTA_PAYLOAD_LEN, NFT_REG_SIZE + 1)
                   .U32Attr(NFTA_PAYLOAD_SREG, NFT_REG_VERDICT),
-          .expected_error_no = EINVAL},
+          .expected_error_no = EINVAL,
+          .tolerate_eperm_in_userns = true},
       RuleWithExprTestParams{
           .test_name = "SetWithInvalidRegister",
           .expr_name = "payload",
@@ -4882,7 +4932,8 @@ std::vector<RuleWithExprTestParams> GetPayloadRuleTestParams() {
                   .U32Attr(NFTA_PAYLOAD_OFFSET, 1)
                   .U32Attr(NFTA_PAYLOAD_LEN, NFT_REG_SIZE + 1)
                   .U32Attr(NFTA_PAYLOAD_SREG, NFT_REG_VERDICT),
-          .expected_error_no = EINVAL},
+          .expected_error_no = EINVAL,
+          .tolerate_eperm_in_userns = true},
       RuleWithExprTestParams{
           .test_name = "WithSregAndDregSet",
           .expr_name = "payload",
@@ -4913,6 +4964,18 @@ std::vector<RuleWithExprTestParams> GetMetaRuleTestParams() {
           .expr_attrs = NlNestedAttr()
                             .U32Attr(NFTA_META_DREG, NFT_REG_1)
                             .U32Attr(NFTA_META_KEY, NFT_META_PKTTYPE)},
+      RuleWithExprTestParams{
+          .test_name = "GetMarkValid",
+          .expr_name = "meta",
+          .expr_attrs = NlNestedAttr()
+                            .U32Attr(NFTA_META_DREG, NFT_REG32_00)
+                            .U32Attr(NFTA_META_KEY, NFT_META_MARK)},
+      RuleWithExprTestParams{
+          .test_name = "GetOifValid",
+          .expr_name = "meta",
+          .expr_attrs = NlNestedAttr()
+                            .U32Attr(NFTA_META_DREG, NFT_REG32_00)
+                            .U32Attr(NFTA_META_KEY, NFT_META_OIF)},
       RuleWithExprTestParams{
           .test_name = "SetValid",
           .expr_name = "meta",
@@ -5263,6 +5326,40 @@ std::vector<RuleWithExprTestParams> GetFibRuleTestParams() {
                             .U32Attr(NFTA_FIB_FLAGS, NFTA_FIB_F_SADDR),
           .expected_error_no = EINVAL},
       RuleWithExprTestParams{
+          .test_name = "DregAboveMax",
+          .expr_name = "fib",
+          .expr_attrs = NlNestedAttr()
+                            .U32Attr(NFTA_FIB_DREG, NFT_REG32_15 + 1)
+                            .U32Attr(NFTA_FIB_RESULT, NFT_FIB_RESULT_OIF)
+                            .U32Attr(NFTA_FIB_FLAGS, NFTA_FIB_F_SADDR),
+          .expected_error_no = ERANGE},
+      // Narrowing the destination to a byte would turn it into NFT_REG_1.
+      RuleWithExprTestParams{
+          .test_name = "DregWouldTruncate",
+          .expr_name = "fib",
+          .expr_attrs = NlNestedAttr()
+                            .U32Attr(NFTA_FIB_DREG, 256 + NFT_REG_1)
+                            .U32Attr(NFTA_FIB_RESULT, NFT_FIB_RESULT_OIF)
+                            .U32Attr(NFTA_FIB_FLAGS, NFTA_FIB_F_SADDR),
+          .expected_error_no = ERANGE},
+      RuleWithExprTestParams{
+          .test_name = "UnknownFlag",
+          .expr_name = "fib",
+          .expr_attrs =
+              NlNestedAttr()
+                  .U32Attr(NFTA_FIB_DREG, NFT_REG_1)
+                  .U32Attr(NFTA_FIB_RESULT, NFT_FIB_RESULT_OIF)
+                  .U32Attr(NFTA_FIB_FLAGS, NFTA_FIB_F_SADDR | (1U << 31)),
+          .expected_error_no = EINVAL},
+      RuleWithExprTestParams{
+          .test_name = "ValidLastRegister",
+          .expr_name = "fib",
+          .expr_attrs = NlNestedAttr()
+                            .U32Attr(NFTA_FIB_DREG, NFT_REG32_15)
+                            .U32Attr(NFTA_FIB_RESULT, NFT_FIB_RESULT_OIF)
+                            .U32Attr(NFTA_FIB_FLAGS, NFTA_FIB_F_SADDR),
+          .expected_error_no = 0},
+      RuleWithExprTestParams{
           .test_name = "ValidOIF",
           .expr_name = "fib",
           .expr_attrs = NlNestedAttr()
@@ -5288,6 +5385,33 @@ std::vector<RuleWithExprTestParams> GetFibRuleTestParams() {
                   .U32Attr(NFTA_FIB_RESULT, NFT_FIB_RESULT_ADDRTYPE)
                   .U32Attr(NFTA_FIB_FLAGS, NFTA_FIB_F_SADDR | NFTA_FIB_F_IIF),
           .expected_error_no = 0},
+      RuleWithExprTestParams{
+          .test_name = "ValidOIFWithPresent",
+          .expr_name = "fib",
+          .expr_attrs = NlNestedAttr()
+                            .U32Attr(NFTA_FIB_DREG, NFT_REG_1)
+                            .U32Attr(NFTA_FIB_RESULT, NFT_FIB_RESULT_OIF)
+                            .U32Attr(NFTA_FIB_FLAGS,
+                                     NFTA_FIB_F_SADDR | NFTA_FIB_F_PRESENT),
+          .expected_error_no = 0},
+      RuleWithExprTestParams{
+          .test_name = "OIFNAMEWithPresent",
+          .expr_name = "fib",
+          .expr_attrs = NlNestedAttr()
+                            .U32Attr(NFTA_FIB_DREG, NFT_REG_1)
+                            .U32Attr(NFTA_FIB_RESULT, NFT_FIB_RESULT_OIFNAME)
+                            .U32Attr(NFTA_FIB_FLAGS,
+                                     NFTA_FIB_F_SADDR | NFTA_FIB_F_PRESENT),
+          .expected_error_no = EINVAL},
+      RuleWithExprTestParams{
+          .test_name = "ADDRTYPEWithPresent",
+          .expr_name = "fib",
+          .expr_attrs = NlNestedAttr()
+                            .U32Attr(NFTA_FIB_DREG, NFT_REG_1)
+                            .U32Attr(NFTA_FIB_RESULT, NFT_FIB_RESULT_ADDRTYPE)
+                            .U32Attr(NFTA_FIB_FLAGS,
+                                     NFTA_FIB_F_SADDR | NFTA_FIB_F_PRESENT),
+          .expected_error_no = EINVAL},
   };
 }
 
@@ -5506,13 +5630,18 @@ std::vector<RuleWithExprTestParams> GetCTRuleTestParams() {
                             .U32Attr(NFTA_CT_DREG, NFT_REG_1)
                             .U32Attr(NFTA_CT_KEY, NFT_CT_SRC),
           .expected_error_no = EINVAL},
-      RuleWithExprTestParams{.test_name = "InvalidDirection",
-                             .expr_name = "ct",
-                             .expr_attrs = NlNestedAttr()
-                                               .U32Attr(NFTA_CT_DREG, NFT_REG_1)
-                                               .U32Attr(NFTA_CT_KEY, NFT_CT_SRC)
-                                               .U8Attr(NFTA_CT_DIRECTION, 2),
-                             .expected_error_no = EINVAL},
+      RuleWithExprTestParams{
+          .test_name = "InvalidDirection",
+          .expr_name = "ct",
+          .expr_attrs = NlNestedAttr()
+                            .U32Attr(NFTA_CT_DREG, NFT_REG_1)
+                            .U32Attr(NFTA_CT_KEY, NFT_CT_SRC)
+                            .U8Attr(NFTA_CT_DIRECTION, 2),
+          .expected_error_fn =
+              [](const KernelVersion& v) {
+                return (v.major > 7 || (v.major == 7 && v.minor >= 1)) ? ERANGE
+                                                                       : EINVAL;
+              }},
       RuleWithExprTestParams{.test_name = "InvalidKeyTooLarge",
                              .expr_name = "ct",
                              .expr_attrs = NlNestedAttr()
@@ -5693,6 +5822,68 @@ TEST(NetlinkNetfilterTest, ErrUpdateBindingChain) {
   ASSERT_NO_ERRNO(NetfilterFlushRuleset(fd));
 }
 
+std::vector<char> BuildCompatMatchRevisionRequest(uint8_t family,
+                                                  const std::string& match,
+                                                  uint32_t revision,
+                                                  uint16_t flags) {
+  std::vector<char> attrs = NlNestedAttr()
+                                .StrAttr(NFTA_COMPAT_NAME, match)
+                                .U32Attr(NFTA_COMPAT_REV, revision)
+                                .U32Attr(NFTA_COMPAT_TYPE, 0)
+                                .Build();
+  std::vector<char> request(NLMSG_LENGTH(sizeof(nfgenmsg)) + attrs.size());
+  auto* hdr = reinterpret_cast<nlmsghdr*>(request.data());
+  InitNetlinkHdr(
+      hdr, request.size(),
+      MakeNetlinkMsgType(NFNL_SUBSYS_NFT_COMPAT, NFNL_MSG_COMPAT_GET), kSeq,
+      NLM_F_REQUEST | flags);
+  InitNetfilterGenmsg(reinterpret_cast<nfgenmsg*>(NLMSG_DATA(hdr)), family,
+                      NFNETLINK_V0, 0);
+  memcpy(request.data() + NLMSG_LENGTH(sizeof(nfgenmsg)), attrs.data(),
+         attrs.size());
+  return request;
+}
+
+void ExpectCompatMatchRevision(const FileDescriptor& fd, uint8_t family,
+                               const std::string& match, uint32_t revision,
+                               ::testing::Matcher<uint32_t> expected_revision) {
+  std::vector<char> request =
+      BuildCompatMatchRevisionRequest(family, match, revision, 0);
+  const auto* hdr = reinterpret_cast<const nlmsghdr*>(request.data());
+  std::optional<uint32_t> received_revision;
+  ASSERT_NO_ERRNO(NetlinkRequestResponseSingle(
+      fd, request.data(), request.size(), [&](const nlmsghdr* response) {
+        ASSERT_EQ(response->nlmsg_seq, kSeq);
+        ASSERT_EQ(response->nlmsg_type, hdr->nlmsg_type);
+        const nfattr* name = FindNfAttr(response, nullptr, NFTA_COMPAT_NAME);
+        const nfattr* rev = FindNfAttr(response, nullptr, NFTA_COMPAT_REV);
+        ASSERT_NE(name, nullptr);
+        ASSERT_NE(rev, nullptr);
+        ASSERT_EQ(GetNfAttrString(name), match);
+        received_revision = GetNfAttrU32(rev);
+      }));
+  ASSERT_THAT(received_revision, ::testing::Optional(expected_revision));
+}
+
+TEST(NetlinkNetfilterTest, CommentMatchRevision) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCaps()));
+  for (uint8_t family : {NFPROTO_IPV4, NFPROTO_IPV6}) {
+    for (uint32_t revision : {0, 1}) {
+      SCOPED_TRACE(absl::StrCat("family=", family, " revision=", revision));
+      FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(NetfilterBoundSocket());
+      if (revision == 0) {
+        ExpectCompatMatchRevision(fd, family, "comment", revision, 0);
+      } else {
+        std::vector<char> request = BuildCompatMatchRevisionRequest(
+            family, "comment", revision, NLM_F_ACK);
+        ASSERT_THAT(
+            NetlinkRequestAckOrError(fd, kSeq, request.data(), request.size()),
+            PosixErrorIs(EPROTONOSUPPORT, _));
+      }
+    }
+  }
+}
+
 struct CompatMatchOptions {
   std::optional<std::string> name;
   std::optional<uint32_t> rev;
@@ -5773,6 +5964,8 @@ struct CompatTestParam {
   std::string chain_type = "filter";
   uint32_t compat_proto = 0;
   std::optional<CompatMatchOptions> match_opts;
+  // A supported revision to query when testing an unsupported one.
+  std::optional<uint32_t> autoload_match_revision;
   std::optional<CompatTargetOptions> target_opts;
   bool gvisor_only = false;
   int expected_error = 0;
@@ -5853,6 +6046,17 @@ TEST_P(NetlinkNetfilterCompatTest, AddCompatRule) {
                                     .Req(rule_req.Build())
                                     .SeqEnd(kSeq + 4)
                                     .Build();
+
+  if (param.family == NFPROTO_INET && param.match_opts &&
+      param.match_opts->name && param.match_opts->rev) {
+    const CompatMatchOptions& match = *param.match_opts;
+    // Linux has IPv4 and IPv6 module aliases for these matches, but no
+    // INET alias. Query a supported IPv4 revision to load the match.
+    const uint32_t revision =
+        param.autoload_match_revision.value_or(*match.rev);
+    ASSERT_NO_FATAL_FAILURE(ExpectCompatMatchRevision(
+        fd, NFPROTO_IPV4, *match.name, revision, ::testing::Ge(revision)));
+  }
 
   if (param.expected_error == 0) {
     ASSERT_NO_ERRNO(NetlinkNetfilterBatchRequestAckOrError(
@@ -6229,6 +6433,7 @@ INSTANTIATE_TEST_SUITE_P(
                     .rev = 4,
                     .info_data = StructToBytes(xt_conntrack_mtinfo3{}),
                 },
+            .autoload_match_revision = 3,
             .expected_error = ENOENT,
         },
         CompatTestParam{
@@ -6765,6 +6970,84 @@ INSTANTIATE_TEST_SUITE_P(
       return info.param.test_name;
     });
 
+// The kernel treats the entire comment as opaque data; it need not contain a
+// terminating NUL.
+INSTANTIATE_TEST_SUITE_P(
+    CompatCommentTests, NetlinkNetfilterCompatTest,
+    ::testing::Values(
+        CompatTestParam{
+            .test_name = "IPv4",
+            .family = NFPROTO_IPV4,
+            .match_opts =
+                CompatMatchOptions{
+                    .name = "comment",
+                    .rev = 0,
+                    .info_data = std::vector<char>(sizeof(xt_comment_info),
+                                                   'x'),
+                },
+        },
+        CompatTestParam{
+            .test_name = "IPv6",
+            .family = NFPROTO_IPV6,
+            .match_opts =
+                CompatMatchOptions{
+                    .name = "comment",
+                    .rev = 0,
+                    .info_data = std::vector<char>(sizeof(xt_comment_info),
+                                                   'x'),
+                },
+        },
+        CompatTestParam{
+            .test_name = "Inet",
+            .family = NFPROTO_INET,
+            .match_opts =
+                CompatMatchOptions{
+                    .name = "comment",
+                    .rev = 0,
+                    .info_data = std::vector<char>(sizeof(xt_comment_info),
+                                                   'x'),
+                },
+        },
+        CompatTestParam{
+            .test_name = "UnsupportedRevision",
+            .family = NFPROTO_IPV4,
+            .match_opts =
+                CompatMatchOptions{
+                    .name = "comment",
+                    .rev = 1,
+                    .info_data = std::vector<char>(sizeof(xt_comment_info),
+                                                   'x'),
+                },
+            .expected_error = ENOENT,
+        },
+        CompatTestParam{
+            .test_name = "InfoTooShort",
+            .family = NFPROTO_IPV4,
+            .match_opts =
+                CompatMatchOptions{
+                    .name = "comment",
+                    .rev = 0,
+                    .info_data = std::vector<char>(sizeof(xt_comment_info) - 1,
+                                                   'x'),
+                },
+            .expected_error = EINVAL,
+        },
+        CompatTestParam{
+            .test_name = "InfoTooLong",
+            .family = NFPROTO_IPV4,
+            .match_opts =
+                CompatMatchOptions{
+                    .name = "comment",
+                    .rev = 0,
+                    .info_data = std::vector<char>(sizeof(xt_comment_info) + 1,
+                                                   'x'),
+                },
+            .expected_error = EINVAL,
+        }),
+    [](const ::testing::TestParamInfo<CompatTestParam>& info) {
+      return info.param.test_name;
+    });
+
 INSTANTIATE_TEST_SUITE_P(
     CompatNoopMatchTests, NetlinkNetfilterCompatTest,
     ::testing::Values(
@@ -6815,7 +7098,13 @@ TEST_P(NetlinkNetfilterCompatDumpTest, RuleDump) {
   FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(NetfilterBoundSocket());
 
   NlListAttr expr_list;
-  for (const auto& match_opt : param.matches) {
+  // iptables sends XT_ALIGN-padded match data, and Linux includes zeroed
+  // alignment bytes in dumps. Use that layout for these round trips.
+  auto matches = param.matches;
+  for (auto& match_opt : matches) {
+    ASSERT_TRUE(match_opt.info_data.has_value());
+    auto& info = *match_opt.info_data;
+    info.resize(XT_ALIGN(info.size()), 0);
     expr_list.Add(BuildRawCompatMatchExpr(match_opt));
   }
   for (const auto& target_opt : param.targets) {
@@ -6879,6 +7168,31 @@ TEST_P(NetlinkNetfilterCompatDumpTest, RuleDump) {
   ASSERT_EQ(rules.size(), 1);
   EXPECT_THAT(rules[0].ExpressionNames(),
               ::testing::ElementsAreArray(param.expected_expr_names));
+  ASSERT_GE(rules[0].expressions.size(), matches.size());
+  for (size_t i = 0; i < matches.size(); ++i) {
+    const auto& expected = matches[i];
+    const auto attrs = ParseNfAttrs(rules[0].expressions[i].data);
+    ASSERT_EQ(attrs.size(), 3);
+    CompatMatchOptions actual;
+    for (const nfattr* attr : attrs) {
+      switch (attr->nfa_type & NLA_TYPE_MASK) {
+        case NFTA_MATCH_NAME:
+          actual.name = GetNfAttrString(attr);
+          break;
+        case NFTA_MATCH_REV:
+          actual.rev = GetNfAttrU32(attr);
+          break;
+        case NFTA_MATCH_INFO:
+          actual.info_data = GetNfAttrBytes(attr);
+          break;
+        default:
+          FAIL() << "Unexpected match attribute " << attr->nfa_type;
+      }
+    }
+    EXPECT_EQ(actual.name, expected.name);
+    EXPECT_EQ(actual.rev, expected.rev);
+    EXPECT_EQ(actual.info_data, expected.info_data);
+  }
 
   ASSERT_NO_ERRNO(DestroyNetfilterTable(fd, param.table_name, kSeq + 6));
   ASSERT_NO_ERRNO(NetfilterFlushRuleset(fd));
@@ -6887,6 +7201,18 @@ TEST_P(NetlinkNetfilterCompatDumpTest, RuleDump) {
 INSTANTIATE_TEST_SUITE_P(
     CompatRuleDumpTests, NetlinkNetfilterCompatDumpTest,
     ::testing::Values(
+        CompatRuleDumpTestParam{
+            .test_name = "CommentMatch",
+            .table_name = "filter",
+            .hook = NF_INET_PRE_ROUTING,
+            .chain_type = "filter",
+            .matches = {CompatMatchOptions{
+                .name = "comment",
+                .rev = 0,
+                .info_data = std::vector<char>(sizeof(xt_comment_info), 'x'),
+            }},
+            .expected_expr_names = {"match"},
+        },
         CompatRuleDumpTestParam{
             .test_name = "NoopTCPMatch",
             .table_name = "filter",
@@ -6966,6 +7292,653 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<CompatRuleDumpTestParam>& info) {
       return info.param.test_name;
     });
+
+// Builds a jump or goto rule targeting chain_name.
+static std::vector<char> BuildJumpExprByName(uint32_t verdict_code,
+                                             const std::string& chain_name) {
+  std::vector<char> verdict = NlNestedAttr()
+                                  .U32Attr(NFTA_VERDICT_CODE, verdict_code)
+                                  .StrAttr(NFTA_VERDICT_CHAIN, chain_name)
+                                  .Build();
+  std::vector<char> data =
+      NlNestedAttr()
+          .RawAttr(NFTA_DATA_VERDICT, verdict.data(), verdict.size())
+          .Build();
+  std::vector<char> imm =
+      NlNestedAttr()
+          .U32Attr(NFTA_IMMEDIATE_DREG, NFT_REG_VERDICT)
+          .RawAttr(NFTA_IMMEDIATE_DATA, data.data(), data.size())
+          .Build();
+  std::vector<char> expr = NlNestedAttr()
+                               .StrAttr(NFTA_EXPR_NAME, "immediate")
+                               .RawAttr(NFTA_EXPR_DATA, imm.data(), imm.size())
+                               .Build();
+  return NlListAttr().Add(expr).Build();
+}
+
+// Builds a masq expression.
+static std::vector<char> BuildMasqExpr() {
+  std::vector<char> empty;
+  std::vector<char> expr =
+      NlNestedAttr()
+          .StrAttr(NFTA_EXPR_NAME, "masq")
+          .RawAttr(NFTA_EXPR_DATA, empty.data(), empty.size())
+          .Build();
+  return NlListAttr().Add(expr).Build();
+}
+
+// Builds a 4 byte map element key attribute for key_val.
+static std::vector<char> BuildMapKeyData(uint32_t key_val) {
+  return NlNestedAttr()
+      .RawAttr(NFTA_DATA_VALUE, reinterpret_cast<const char*>(&key_val),
+               sizeof(key_val))
+      .Build();
+}
+
+// Builds an NFT_MSG_NEWSET request for a 4 byte key map in table "t".
+static std::vector<char> BuildMapSetReq(uint32_t seq, const std::string& name,
+                                        uint32_t id, uint32_t data_type,
+                                        uint32_t data_len) {
+  NlReq req;
+  req.MsgType(NFT_MSG_NEWSET)
+      .Flags(NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE)
+      .Family(NFPROTO_IPV4)
+      .Seq(seq)
+      .StrAttr(NFTA_SET_TABLE, "t")
+      .StrAttr(NFTA_SET_NAME, name)
+      .U32Attr(NFTA_SET_KEY_LEN, sizeof(uint32_t))
+      .U32Attr(NFTA_SET_ID, id)
+      .U32Attr(NFTA_SET_FLAGS, NFT_SET_MAP)
+      .U32Attr(NFTA_SET_DATA_TYPE, data_type);
+  if (data_len > 0) {
+    req.U32Attr(NFTA_SET_DATA_LEN, data_len);
+  }
+  return req.Build();
+}
+
+// Builds an NFT_MSG_NEWSETELEM request inserting one element into set_name.
+static std::vector<char> BuildMapElemReq(uint32_t seq,
+                                         const std::string& set_name,
+                                         const std::vector<char>& key_data,
+                                         const std::vector<char>& elem_data,
+                                         uint16_t extra_flags = 0) {
+  std::vector<char> elem =
+      NlNestedAttr()
+          .RawAttr(NFTA_SET_ELEM_KEY, key_data.data(), key_data.size())
+          .RawAttr(NFTA_SET_ELEM_DATA, elem_data.data(), elem_data.size())
+          .Build();
+  std::vector<char> elems = NlListAttr().Add(elem).Build();
+  return NlReq()
+      .MsgType(NFT_MSG_NEWSETELEM)
+      .Flags(NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | extra_flags)
+      .Family(NFPROTO_IPV4)
+      .Seq(seq)
+      .StrAttr(NFTA_SET_ELEM_LIST_TABLE, "t")
+      .StrAttr(NFTA_SET_ELEM_LIST_SET, set_name)
+      .RawAttr(NFTA_SET_ELEM_LIST_ELEMENTS, elems.data(), elems.size())
+      .Build();
+}
+
+// Builds an NFTA_DATA_VERDICT attribute jumping to chain_name.
+static std::vector<char> BuildJumpVerdictData(const std::string& chain_name) {
+  std::vector<char> verdict = NlNestedAttr()
+                                  .U32Attr(NFTA_VERDICT_CODE, NFT_JUMP)
+                                  .StrAttr(NFTA_VERDICT_CHAIN, chain_name)
+                                  .Build();
+  return NlNestedAttr()
+      .RawAttr(NFTA_DATA_VERDICT, verdict.data(), verdict.size())
+      .Build();
+}
+
+// Validates expression compatibility across jumps, gotos, and verdict maps.
+TEST(NetlinkNetfilterTest, ValidateCompatAcrossJumps) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCaps()));
+  FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(NetfilterBoundSocket());
+
+  auto make_hook = [](uint32_t hook) {
+    return NlNestedAttr()
+        .U32Attr(NFTA_HOOK_HOOKNUM, hook)
+        .U32Attr(NFTA_HOOK_PRIORITY, 0)
+        .Build();
+  };
+  auto make_rule = [](uint32_t seq, const std::string& table,
+                      const std::string& chain,
+                      const std::vector<char>& exprs) {
+    return NlReq("newrule req ack create")
+        .Seq(seq)
+        .Family(NFPROTO_IPV4)
+        .StrAttr(NFTA_RULE_TABLE, table)
+        .StrAttr(NFTA_RULE_CHAIN, chain)
+        .RawAttr(NFTA_RULE_EXPRESSIONS, exprs.data(), exprs.size())
+        .Build();
+  };
+  auto run_jump_case = [&](const std::string& chain_type, uint32_t hook,
+                           uint32_t verdict_code, bool helper_first,
+                           const std::vector<char>& leaf_expr,
+                           const std::string& table_name = "t") {
+    std::vector<char> hook_data = make_hook(hook);
+    auto r_helper = make_rule(helper_first ? kSeq + 4 : kSeq + 5, table_name,
+                              "helper", leaf_expr);
+    auto r_base =
+        make_rule(helper_first ? kSeq + 5 : kSeq + 4, table_name, "base",
+                  BuildJumpExprByName(verdict_code, "helper"));
+    NlBatchReq batch;
+    batch.SeqStart(kSeq)
+        .Req(NlReq("newtable req ack")
+                 .Seq(kSeq + 1)
+                 .Family(NFPROTO_IPV4)
+                 .StrAttr(NFTA_TABLE_NAME, table_name)
+                 .Build())
+        .Req(NlReq("newchain req ack")
+                 .Seq(kSeq + 2)
+                 .Family(NFPROTO_IPV4)
+                 .StrAttr(NFTA_CHAIN_TABLE, table_name)
+                 .StrAttr(NFTA_CHAIN_NAME, "base")
+                 .U32Attr(NFTA_CHAIN_POLICY, NF_ACCEPT)
+                 .RawAttr(NFTA_CHAIN_HOOK, hook_data.data(), hook_data.size())
+                 .StrAttr(NFTA_CHAIN_TYPE, chain_type)
+                 .U32Attr(NFTA_CHAIN_FLAGS, NFT_CHAIN_BASE)
+                 .Build())
+        .Req(NlReq("newchain req ack")
+                 .Seq(kSeq + 3)
+                 .Family(NFPROTO_IPV4)
+                 .StrAttr(NFTA_CHAIN_TABLE, table_name)
+                 .StrAttr(NFTA_CHAIN_NAME, "helper")
+                 .Build());
+    if (helper_first) {
+      batch.Req(r_helper).Req(r_base);
+    } else {
+      batch.Req(r_base).Req(r_helper);
+    }
+    std::vector<char> req = batch.SeqEnd(kSeq + 6).Build();
+    return NetlinkNetfilterBatchRequestAckOrError(fd, kSeq, kSeq + 6,
+                                                  req.data(), req.size());
+  };
+
+  // Single batch jump/goto to masq from filter postrouting fails both orders.
+  std::vector<char> masq = BuildMasqExpr();
+  for (uint32_t code :
+       {static_cast<uint32_t>(NFT_JUMP), static_cast<uint32_t>(NFT_GOTO)}) {
+    for (bool helper_first : {true, false}) {
+      EXPECT_THAT(run_jump_case("filter", NF_INET_POST_ROUTING, code,
+                                helper_first, masq),
+                  PosixErrorIs(EOPNOTSUPP, _));
+      ASSERT_NO_ERRNO(NetfilterFlushRuleset(fd));
+    }
+  }
+
+  // Wrong hook in a nat chain (prerouting) is rejected.
+  EXPECT_THAT(run_jump_case("nat", NF_INET_PRE_ROUTING, NFT_JUMP,
+                            /*helper_first=*/true, masq),
+              PosixErrorIs(EOPNOTSUPP, _));
+  ASSERT_NO_ERRNO(NetfilterFlushRuleset(fd));
+
+  // Valid nat postrouting jump to masq succeeds.
+  EXPECT_NO_ERRNO(run_jump_case("nat", NF_INET_POST_ROUTING, NFT_JUMP,
+                                /*helper_first=*/true, masq));
+  ASSERT_NO_ERRNO(NetfilterFlushRuleset(fd));
+
+  // Compat MASQUERADE reached from wrong hook or chain type is rejected.
+  std::vector<char> compat_masq = BuildCompatTargetExpr(CompatTargetOptions{
+      .name = "MASQUERADE",
+      .rev = 0,
+      .info_data = StructToBytes(nf_nat_ipv4_multi_range_compat{
+          .rangesize = 1,
+          .range = {{.flags = 0}},
+      }),
+  });
+  EXPECT_THAT(run_jump_case("nat", NF_INET_PRE_ROUTING, NFT_JUMP,
+                            /*helper_first=*/false, compat_masq,
+                            /*table_name=*/"nat"),
+              PosixErrorIs(EINVAL, _));
+  ASSERT_NO_ERRNO(NetfilterFlushRuleset(fd));
+  EXPECT_THAT(run_jump_case("filter", NF_INET_POST_ROUTING, NFT_JUMP,
+                            /*helper_first=*/false, compat_masq,
+                            /*table_name=*/"nat"),
+              PosixErrorIs(EINVAL, _));
+  ASSERT_NO_ERRNO(NetfilterFlushRuleset(fd));
+
+  // Separate batches: adding jump first, then masq into helper, fails.
+  std::vector<char> hook_data = make_hook(NF_INET_POST_ROUTING);
+  std::vector<char> jump_expr = BuildJumpExprByName(NFT_JUMP, "helper");
+  std::vector<char> batch1 =
+      NlBatchReq()
+          .SeqStart(kSeq)
+          .Req(NlReq("newtable req ack")
+                   .Seq(kSeq + 1)
+                   .Family(NFPROTO_IPV4)
+                   .StrAttr(NFTA_TABLE_NAME, "t")
+                   .Build())
+          .Req(NlReq("newchain req ack")
+                   .Seq(kSeq + 2)
+                   .Family(NFPROTO_IPV4)
+                   .StrAttr(NFTA_CHAIN_TABLE, "t")
+                   .StrAttr(NFTA_CHAIN_NAME, "base")
+                   .U32Attr(NFTA_CHAIN_POLICY, NF_ACCEPT)
+                   .RawAttr(NFTA_CHAIN_HOOK, hook_data.data(), hook_data.size())
+                   .StrAttr(NFTA_CHAIN_TYPE, "filter")
+                   .U32Attr(NFTA_CHAIN_FLAGS, NFT_CHAIN_BASE)
+                   .Build())
+          .Req(NlReq("newchain req ack")
+                   .Seq(kSeq + 3)
+                   .Family(NFPROTO_IPV4)
+                   .StrAttr(NFTA_CHAIN_TABLE, "t")
+                   .StrAttr(NFTA_CHAIN_NAME, "helper")
+                   .Build())
+          .Req(make_rule(kSeq + 4, "t", "base", jump_expr))
+          .SeqEnd(kSeq + 5)
+          .Build();
+  ASSERT_NO_ERRNO(NetlinkNetfilterBatchRequestAckOrError(
+      fd, kSeq, kSeq + 5, batch1.data(), batch1.size()));
+
+  std::vector<char> batch2 = NlBatchReq()
+                                 .SeqStart(kSeq + 10)
+                                 .Req(make_rule(kSeq + 11, "t", "helper", masq))
+                                 .SeqEnd(kSeq + 12)
+                                 .Build();
+  EXPECT_THAT(NetlinkNetfilterBatchRequestAckOrError(
+                  fd, kSeq + 10, kSeq + 12, batch2.data(), batch2.size()),
+              PosixErrorIs(EOPNOTSUPP, _));
+  ASSERT_NO_ERRNO(NetfilterFlushRuleset(fd));
+
+  // Verdict map jumping to helper containing masq from filter fails.
+  std::vector<char> key_data = BuildMapKeyData(/*key_val=*/1);
+  std::vector<char> elem_data = BuildJumpVerdictData("helper");
+  std::vector<char> lookup_data =
+      NlNestedAttr()
+          .StrAttr(NFTA_LOOKUP_SET, "vm")
+          .U32Attr(NFTA_LOOKUP_SREG, NFT_REG32_00)
+          .U32Attr(NFTA_LOOKUP_DREG, NFT_REG_VERDICT)
+          .Build();
+  std::vector<char> meta_data = NlNestedAttr()
+                                    .U32Attr(NFTA_META_KEY, NFT_META_MARK)
+                                    .U32Attr(NFTA_META_DREG, NFT_REG32_00)
+                                    .Build();
+  std::vector<char> lookup_expr =
+      NlListAttr()
+          .Add(NlNestedAttr()
+                   .StrAttr(NFTA_EXPR_NAME, "meta")
+                   .RawAttr(NFTA_EXPR_DATA, meta_data.data(), meta_data.size())
+                   .Build())
+          .Add(NlNestedAttr()
+                   .StrAttr(NFTA_EXPR_NAME, "lookup")
+                   .RawAttr(NFTA_EXPR_DATA, lookup_data.data(),
+                            lookup_data.size())
+                   .Build())
+          .Build();
+  std::vector<char> vmap_batch =
+      NlBatchReq()
+          .SeqStart(kSeq + 20)
+          .Req(NlReq("newtable req ack")
+                   .Seq(kSeq + 21)
+                   .Family(NFPROTO_IPV4)
+                   .StrAttr(NFTA_TABLE_NAME, "t")
+                   .Build())
+          .Req(NlReq("newchain req ack")
+                   .Seq(kSeq + 22)
+                   .Family(NFPROTO_IPV4)
+                   .StrAttr(NFTA_CHAIN_TABLE, "t")
+                   .StrAttr(NFTA_CHAIN_NAME, "base")
+                   .U32Attr(NFTA_CHAIN_POLICY, NF_ACCEPT)
+                   .RawAttr(NFTA_CHAIN_HOOK, hook_data.data(), hook_data.size())
+                   .StrAttr(NFTA_CHAIN_TYPE, "filter")
+                   .U32Attr(NFTA_CHAIN_FLAGS, NFT_CHAIN_BASE)
+                   .Build())
+          .Req(NlReq("newchain req ack")
+                   .Seq(kSeq + 23)
+                   .Family(NFPROTO_IPV4)
+                   .StrAttr(NFTA_CHAIN_TABLE, "t")
+                   .StrAttr(NFTA_CHAIN_NAME, "helper")
+                   .Build())
+          .Req(make_rule(kSeq + 24, "t", "helper", masq))
+          .Req(BuildMapSetReq(kSeq + 25, "vm", /*id=*/1, NFT_DATA_VERDICT,
+                              /*data_len=*/0))
+          .Req(BuildMapElemReq(kSeq + 26, "vm", key_data, elem_data))
+          .Req(make_rule(kSeq + 27, "t", "base", lookup_expr))
+          .SeqEnd(kSeq + 28)
+          .Build();
+  EXPECT_THAT(
+      NetlinkNetfilterBatchRequestAckOrError(
+          fd, kSeq + 20, kSeq + 28, vmap_batch.data(), vmap_batch.size()),
+      PosixErrorIs(EOPNOTSUPP, _));
+  ASSERT_NO_ERRNO(NetfilterFlushRuleset(fd));
+
+  // Separate batches: binding an empty verdict map, then adding a bad jump.
+  std::vector<char> vmap_bind_batch =
+      NlBatchReq()
+          .SeqStart(kSeq + 30)
+          .Req(NlReq("newtable req ack")
+                   .Seq(kSeq + 31)
+                   .Family(NFPROTO_IPV4)
+                   .StrAttr(NFTA_TABLE_NAME, "t")
+                   .Build())
+          .Req(NlReq("newchain req ack")
+                   .Seq(kSeq + 32)
+                   .Family(NFPROTO_IPV4)
+                   .StrAttr(NFTA_CHAIN_TABLE, "t")
+                   .StrAttr(NFTA_CHAIN_NAME, "base")
+                   .U32Attr(NFTA_CHAIN_POLICY, NF_ACCEPT)
+                   .RawAttr(NFTA_CHAIN_HOOK, hook_data.data(), hook_data.size())
+                   .StrAttr(NFTA_CHAIN_TYPE, "filter")
+                   .U32Attr(NFTA_CHAIN_FLAGS, NFT_CHAIN_BASE)
+                   .Build())
+          .Req(NlReq("newchain req ack")
+                   .Seq(kSeq + 33)
+                   .Family(NFPROTO_IPV4)
+                   .StrAttr(NFTA_CHAIN_TABLE, "t")
+                   .StrAttr(NFTA_CHAIN_NAME, "helper")
+                   .Build())
+          .Req(make_rule(kSeq + 34, "t", "helper", masq))
+          .Req(BuildMapSetReq(kSeq + 35, "vm", /*id=*/1, NFT_DATA_VERDICT,
+                              /*data_len=*/0))
+          .Req(make_rule(kSeq + 36, "t", "base", lookup_expr))
+          .SeqEnd(kSeq + 37)
+          .Build();
+  ASSERT_NO_ERRNO(NetlinkNetfilterBatchRequestAckOrError(
+      fd, kSeq + 30, kSeq + 37, vmap_bind_batch.data(),
+      vmap_bind_batch.size()));
+
+  std::vector<char> vmap_elem_batch =
+      NlBatchReq()
+          .SeqStart(kSeq + 40)
+          .Req(BuildMapElemReq(kSeq + 41, "vm", key_data, elem_data))
+          .SeqEnd(kSeq + 42)
+          .Build();
+  EXPECT_THAT(NetlinkNetfilterBatchRequestAckOrError(fd, kSeq + 40, kSeq + 42,
+                                                     vmap_elem_batch.data(),
+                                                     vmap_elem_batch.size()),
+              PosixErrorIs(EOPNOTSUPP, _));
+  ASSERT_NO_ERRNO(NetfilterFlushRuleset(fd));
+
+  // Commit time validation failure must report the offending rule's nlmsg_seq.
+  std::vector<char> seq_batch =
+      NlBatchReq()
+          .SeqStart(kSeq + 50)
+          .Req(NlReq("newtable req ack")
+                   .Seq(kSeq + 51)
+                   .Family(NFPROTO_IPV4)
+                   .StrAttr(NFTA_TABLE_NAME, "t")
+                   .Build())
+          .Req(NlReq("newchain req ack")
+                   .Seq(kSeq + 52)
+                   .Family(NFPROTO_IPV4)
+                   .StrAttr(NFTA_CHAIN_TABLE, "t")
+                   .StrAttr(NFTA_CHAIN_NAME, "base")
+                   .U32Attr(NFTA_CHAIN_POLICY, NF_ACCEPT)
+                   .RawAttr(NFTA_CHAIN_HOOK, hook_data.data(), hook_data.size())
+                   .StrAttr(NFTA_CHAIN_TYPE, "filter")
+                   .U32Attr(NFTA_CHAIN_FLAGS, NFT_CHAIN_BASE)
+                   .Build())
+          .Req(NlReq("newchain req ack")
+                   .Seq(kSeq + 53)
+                   .Family(NFPROTO_IPV4)
+                   .StrAttr(NFTA_CHAIN_TABLE, "t")
+                   .StrAttr(NFTA_CHAIN_NAME, "helper")
+                   .Build())
+          .Req(make_rule(kSeq + 54, "t", "helper", masq))
+          .Req(make_rule(kSeq + 55, "t", "base", jump_expr))
+          .SeqEnd(kSeq + 56)
+          .Build();
+  ASSERT_NO_ERRNO(NetlinkRequest(fd, seq_batch.data(), seq_batch.size()));
+  uint32_t err_seq = 0;
+  int err_code = 0;
+  for (int i = 0; i < 7 && err_code == 0; ++i) {
+    ASSERT_NO_ERRNO(NetlinkResponse(
+        fd,
+        [&](const struct nlmsghdr* hdr) {
+          ASSERT_EQ(NLMSG_ERROR, hdr->nlmsg_type);
+          const auto* msg =
+              reinterpret_cast<const struct nlmsgerr*>(NLMSG_DATA(hdr));
+          if (msg->error != 0) {
+            EXPECT_EQ(msg->msg.nlmsg_seq, hdr->nlmsg_seq);
+            err_seq = hdr->nlmsg_seq;
+            err_code = -msg->error;
+          }
+        },
+        /*expect_ack=*/true));
+  }
+  DrainNetlinkSocket(fd);
+  EXPECT_EQ(err_code, EOPNOTSUPP);
+  EXPECT_EQ(err_seq, kSeq + 55);
+  ASSERT_NO_ERRNO(NetfilterFlushRuleset(fd));
+}
+
+// Runs extra_req in a batch creating table "t", chain "base", maps "vm"/"dm".
+static PosixError RunInMapTestTable(const FileDescriptor& fd, uint32_t seq,
+                                    bool include_anon,
+                                    const std::vector<char>& extra_req) {
+  NlBatchReq batch;
+  batch.SeqStart(seq)
+      .Req(NlReq("newtable req ack")
+               .Seq(seq + 1)
+               .Family(NFPROTO_IPV4)
+               .StrAttr(NFTA_TABLE_NAME, "t")
+               .Build())
+      .Req(NlReq("newchain req ack")
+               .Seq(seq + 2)
+               .Family(NFPROTO_IPV4)
+               .StrAttr(NFTA_CHAIN_TABLE, "t")
+               .StrAttr(NFTA_CHAIN_NAME, "base")
+               .Build())
+      .Req(BuildMapSetReq(seq + 3, "vm", /*id=*/1, NFT_DATA_VERDICT,
+                          /*data_len=*/0))
+      .Req(BuildMapSetReq(seq + 4, "dm", /*id=*/2, NFT_DATA_VALUE,
+                          /*data_len=*/4));
+  uint32_t end_seq = seq + 6;
+  if (include_anon) {
+    batch.Req(NlReq("newchain req ack")
+                  .Seq(seq + 5)
+                  .Family(NFPROTO_IPV4)
+                  .StrAttr(NFTA_CHAIN_TABLE, "t")
+                  .U32Attr(NFTA_CHAIN_FLAGS, NFT_CHAIN_BINDING)
+                  .U32Attr(NFTA_CHAIN_ID, 7)
+                  .Build());
+    end_seq = seq + 7;
+  }
+  std::vector<char> req = batch.Req(extra_req).SeqEnd(end_seq).Build();
+  return NetlinkNetfilterBatchRequestAckOrError(fd, seq, end_seq, req.data(),
+                                                req.size());
+}
+
+// Validates map element data types and rejects anonymous chains in maps.
+TEST(NetlinkNetfilterTest, ValidateMapElemDataType) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCaps()));
+  FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(NetfilterBoundSocket());
+  std::vector<char> key_data = BuildMapKeyData(/*key_val=*/1);
+
+  // Reject 16 byte value in a verdict map.
+  char val16[16] = {};
+  std::vector<char> raw16 =
+      NlNestedAttr().RawAttr(NFTA_DATA_VALUE, val16, sizeof(val16)).Build();
+  EXPECT_THAT(
+      RunInMapTestTable(fd, kSeq, /*include_anon=*/false,
+                        BuildMapElemReq(kSeq + 5, "vm", key_data, raw16)),
+      PosixErrorIs(EINVAL, _));
+  ASSERT_NO_ERRNO(NetfilterFlushRuleset(fd));
+
+  // Reject verdict in a data map.
+  std::vector<char> verdict_base = BuildJumpVerdictData("base");
+  EXPECT_THAT(RunInMapTestTable(
+                  fd, kSeq + 10, /*include_anon=*/false,
+                  BuildMapElemReq(kSeq + 15, "dm", key_data, verdict_base)),
+              PosixErrorIs(EINVAL, _));
+  ASSERT_NO_ERRNO(NetfilterFlushRuleset(fd));
+
+  // Reject anonymous binding chain target in a verdict map.
+  std::vector<char> jump_anon = NlNestedAttr()
+                                    .U32Attr(NFTA_VERDICT_CODE, NFT_JUMP)
+                                    .U32Attr(NFTA_VERDICT_CHAIN_ID, 7)
+                                    .Build();
+  std::vector<char> verdict_anon =
+      NlNestedAttr()
+          .RawAttr(NFTA_DATA_VERDICT, jump_anon.data(), jump_anon.size())
+          .Build();
+  EXPECT_THAT(RunInMapTestTable(
+                  fd, kSeq + 20, /*include_anon=*/true,
+                  BuildMapElemReq(kSeq + 26, "vm", key_data, verdict_anon)),
+              PosixErrorIs(EINVAL, _));
+  ASSERT_NO_ERRNO(NetfilterFlushRuleset(fd));
+}
+
+// Validates lookup DREG range and set data type matching.
+TEST(NetlinkNetfilterTest, ValidateLookupDreg) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCaps()));
+  FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(NetfilterBoundSocket());
+
+  auto make_lookup_rule = [](uint32_t seq, const std::string& set_name,
+                             uint32_t dreg) {
+    std::vector<char> meta_data = NlNestedAttr()
+                                      .U32Attr(NFTA_META_KEY, NFT_META_MARK)
+                                      .U32Attr(NFTA_META_DREG, NFT_REG32_00)
+                                      .Build();
+    std::vector<char> lookup_data = NlNestedAttr()
+                                        .StrAttr(NFTA_LOOKUP_SET, set_name)
+                                        .U32Attr(NFTA_LOOKUP_SREG, NFT_REG32_00)
+                                        .U32Attr(NFTA_LOOKUP_DREG, dreg)
+                                        .Build();
+    std::vector<char> exprs =
+        NlListAttr()
+            .Add(
+                NlNestedAttr()
+                    .StrAttr(NFTA_EXPR_NAME, "meta")
+                    .RawAttr(NFTA_EXPR_DATA, meta_data.data(), meta_data.size())
+                    .Build())
+            .Add(NlNestedAttr()
+                     .StrAttr(NFTA_EXPR_NAME, "lookup")
+                     .RawAttr(NFTA_EXPR_DATA, lookup_data.data(),
+                              lookup_data.size())
+                     .Build())
+            .Build();
+    return NlReq("newrule req ack create")
+        .Seq(seq)
+        .Family(NFPROTO_IPV4)
+        .StrAttr(NFTA_RULE_TABLE, "t")
+        .StrAttr(NFTA_RULE_CHAIN, "base")
+        .RawAttr(NFTA_RULE_EXPRESSIONS, exprs.data(), exprs.size())
+        .Build();
+  };
+
+  // Reject mismatched lookup DREG for verdict and data maps.
+  EXPECT_THAT(RunInMapTestTable(fd, kSeq, /*include_anon=*/false,
+                                make_lookup_rule(kSeq + 5, "vm", NFT_REG32_00)),
+              PosixErrorIs(EINVAL, _));
+  ASSERT_NO_ERRNO(NetfilterFlushRuleset(fd));
+  EXPECT_THAT(
+      RunInMapTestTable(fd, kSeq + 10, /*include_anon=*/false,
+                        make_lookup_rule(kSeq + 15, "dm", NFT_REG_VERDICT)),
+      PosixErrorIs(EINVAL, _));
+  ASSERT_NO_ERRNO(NetfilterFlushRuleset(fd));
+
+  // Reject out of range and uint8 wrapped lookup DREG with ERANGE.
+  EXPECT_THAT(RunInMapTestTable(fd, kSeq + 20, /*include_anon=*/false,
+                                make_lookup_rule(kSeq + 25, "vm", 100)),
+              PosixErrorIs(ERANGE, _));
+  ASSERT_NO_ERRNO(NetfilterFlushRuleset(fd));
+  EXPECT_THAT(RunInMapTestTable(fd, kSeq + 30, /*include_anon=*/false,
+                                make_lookup_rule(kSeq + 35, "dm", 0x108)),
+              PosixErrorIs(ERANGE, _));
+  ASSERT_NO_ERRNO(NetfilterFlushRuleset(fd));
+}
+
+// Validates duplicate verdict map jumps release chainUse and honor NLM_F_EXCL.
+TEST(NetlinkNetfilterTest, DuplicateVerdictMapElem) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCaps()));
+  FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(NetfilterBoundSocket());
+  std::vector<char> key_data = BuildMapKeyData(/*key_val=*/1);
+  std::vector<char> verdict_base = BuildJumpVerdictData("base");
+
+  // Insert verdict map jump, then re-insert idempotently and with NLM_F_EXCL.
+  ASSERT_NO_ERRNO(RunInMapTestTable(
+      fd, kSeq, /*include_anon=*/false,
+      BuildMapElemReq(kSeq + 5, "vm", key_data, verdict_base)));
+  std::vector<char> dup_ok =
+      NlBatchReq()
+          .SeqStart(kSeq + 10)
+          .Req(BuildMapElemReq(kSeq + 11, "vm", key_data, verdict_base))
+          .SeqEnd(kSeq + 12)
+          .Build();
+  ASSERT_NO_ERRNO(NetlinkNetfilterBatchRequestAckOrError(
+      fd, kSeq + 10, kSeq + 12, dup_ok.data(), dup_ok.size()));
+  std::vector<char> dup_excl =
+      NlBatchReq()
+          .SeqStart(kSeq + 15)
+          .Req(BuildMapElemReq(kSeq + 16, "vm", key_data, verdict_base,
+                               NLM_F_EXCL))
+          .SeqEnd(kSeq + 17)
+          .Build();
+  EXPECT_THAT(NetlinkNetfilterBatchRequestAckOrError(
+                  fd, kSeq + 15, kSeq + 17, dup_excl.data(), dup_excl.size()),
+              PosixErrorIs(EEXIST, _));
+
+  // Deleting the element must drop chainUse to 0 so deleting "base" succeeds.
+  std::vector<char> del_elem =
+      NlNestedAttr()
+          .RawAttr(NFTA_SET_ELEM_KEY, key_data.data(), key_data.size())
+          .Build();
+  std::vector<char> del_elems = NlListAttr().Add(del_elem).Build();
+  std::vector<char> del_batch =
+      NlBatchReq()
+          .SeqStart(kSeq + 20)
+          .Req(NlReq()
+                   .MsgType(NFT_MSG_DELSETELEM)
+                   .Flags(NLM_F_REQUEST | NLM_F_ACK)
+                   .Family(NFPROTO_IPV4)
+                   .Seq(kSeq + 21)
+                   .StrAttr(NFTA_SET_ELEM_LIST_TABLE, "t")
+                   .StrAttr(NFTA_SET_ELEM_LIST_SET, "vm")
+                   .RawAttr(NFTA_SET_ELEM_LIST_ELEMENTS, del_elems.data(),
+                            del_elems.size())
+                   .Build())
+          .Req(NlReq("delchain req ack")
+                   .Seq(kSeq + 22)
+                   .Family(NFPROTO_IPV4)
+                   .StrAttr(NFTA_CHAIN_TABLE, "t")
+                   .StrAttr(NFTA_CHAIN_NAME, "base")
+                   .Build())
+          .SeqEnd(kSeq + 23)
+          .Build();
+  EXPECT_NO_ERRNO(NetlinkNetfilterBatchRequestAckOrError(
+      fd, kSeq + 20, kSeq + 23, del_batch.data(), del_batch.size()));
+
+  // Conflicting catchall map element without NLM_F_EXCL must return EEXIST.
+  auto make_catchall_req = [](uint32_t seq, uint32_t val) {
+    constexpr uint32_t kCatchallFlag = 0x2;
+    std::vector<char> data = BuildMapKeyData(val);
+    std::vector<char> elem =
+        NlNestedAttr()
+            .U32Attr(NFTA_SET_ELEM_FLAGS, kCatchallFlag)
+            .RawAttr(NFTA_SET_ELEM_DATA, data.data(), data.size())
+            .Build();
+    std::vector<char> elems = NlListAttr().Add(elem).Build();
+    return NlReq()
+        .MsgType(NFT_MSG_NEWSETELEM)
+        .Flags(NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE)
+        .Family(NFPROTO_IPV4)
+        .Seq(seq)
+        .StrAttr(NFTA_SET_ELEM_LIST_TABLE, "t")
+        .StrAttr(NFTA_SET_ELEM_LIST_SET, "dm")
+        .RawAttr(NFTA_SET_ELEM_LIST_ELEMENTS, elems.data(), elems.size())
+        .Build();
+  };
+  std::vector<char> catchall_add = NlBatchReq()
+                                       .SeqStart(kSeq + 30)
+                                       .Req(make_catchall_req(kSeq + 31, 1))
+                                       .Req(make_catchall_req(kSeq + 32, 1))
+                                       .SeqEnd(kSeq + 33)
+                                       .Build();
+  ASSERT_NO_ERRNO(NetlinkNetfilterBatchRequestAckOrError(
+      fd, kSeq + 30, kSeq + 33, catchall_add.data(), catchall_add.size()));
+  std::vector<char> catchall_clash = NlBatchReq()
+                                         .SeqStart(kSeq + 35)
+                                         .Req(make_catchall_req(kSeq + 36, 2))
+                                         .SeqEnd(kSeq + 37)
+                                         .Build();
+  EXPECT_THAT(NetlinkNetfilterBatchRequestAckOrError(fd, kSeq + 35, kSeq + 37,
+                                                     catchall_clash.data(),
+                                                     catchall_clash.size()),
+              PosixErrorIs(EEXIST, _));
+  ASSERT_NO_ERRNO(NetfilterFlushRuleset(fd));
+}
 
 }  // namespace testing
 }  // namespace gvisor

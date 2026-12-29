@@ -16,7 +16,7 @@
 // MariaDB.
 //
 // The version under test is pinned in
-// images/compatibility/nextcloud/nextcloud/Dockerfile.
+// MODULE.bazel.
 package nextcloud
 
 import (
@@ -154,7 +154,7 @@ func TestNextcloud(t *testing.T) {
 }
 
 func TestMain(m *testing.M) {
-	dockerutil.EnsureSupportedDockerVersion()
 	flag.Parse()
+	dockerutil.EnsureSupportedDockerVersion()
 	os.Exit(m.Run())
 }

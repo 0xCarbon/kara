@@ -88,10 +88,10 @@ func (fd *fileDescription) Release(ctx context.Context) {
 	} else {
 		opcode = linux.FUSE_RELEASE
 	}
-	// Ignoring errors and FUSE server replies is analogous to Linux's behavior.
+	// As in Linux, FUSE_RELEASE is sent as a forced background request.
 	req := fs.conn.NewRequest(auth.CredentialsFromContext(ctx), pidFromContext(ctx), inode.nodeID, opcode, &in)
-	// The reply will be ignored since no callback is defined in asyncCallBack().
-	fs.conn.Call(ctx, req)
+	req.force = true
+	fs.conn.CallAsync(ctx, req)
 }
 
 // OnClose implements vfs.FileDescriptionImpl.OnClose.
@@ -104,7 +104,7 @@ func (fd *fileDescription) OnClose(ctx context.Context) error {
 	if fs.conn.noOpen {
 		return nil
 	}
-	if fd.OpenFlag&linux.FOPEN_NOFLUSH != 0 {
+	if fd.OpenFlag&linux.FOPEN_NOFLUSH != 0 || fs.conn.noFlush.Load() {
 		return nil
 	}
 
@@ -113,11 +113,29 @@ func (fd *fileDescription) OnClose(ctx context.Context) error {
 		LockOwner: 0, // TODO(gvisor.dev/issue/3245): file lock
 	}
 	req := fs.conn.NewRequest(auth.CredentialsFromContext(ctx), pidFromContext(ctx), inode.nodeID, linux.FUSE_FLUSH, &in)
+	// As in Linux, FUSE_FLUSH must reach the server even if the calling task
+	// is killed.
+	req.force = true
 	res, err := fs.conn.Call(ctx, req)
+	if linuxerr.Equals(linuxerr.ERESTARTSYS, err) {
+		// The task had to stop (e.g. for checkpointing) while waiting. Unlike
+		// most syscalls, close(2) can't be restarted. Report success rather
+		// than a spurious EINTR, since the FD is closed regardless.
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	return res.Error()
+	if err := res.Error(); err != nil {
+		// As in Linux, a server that does not implement FLUSH is not an
+		// error.
+		if linuxerr.Equals(linuxerr.ENOSYS, err) {
+			fs.conn.noFlush.Store(true)
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 // PRead implements vfs.FileDescriptionImpl.PRead.

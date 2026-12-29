@@ -20,7 +20,6 @@
 package nvproxy_driver_parity_test
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"reflect"
@@ -30,10 +29,9 @@ import (
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/abi/nvgpu"
-	"gvisor.dev/gvisor/pkg/test/testutil"
-
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
+	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/tools/gpu/drivers"
 	"gvisor.dev/gvisor/tools/nvidia_driver_differ/parser"
 )
@@ -51,6 +49,11 @@ func createParserRunner(t *testing.T) *parser.Runner {
 	if err != nil {
 		t.Fatalf("Failed to create parser runner: %v", err)
 	}
+	t.Cleanup(func() {
+		if err := runner.Cleanup(); err != nil {
+			t.Errorf("Failed to clean up parser runner: %v", err)
+		}
+	})
 
 	return runner
 }
@@ -151,6 +154,13 @@ func TestStructDefinitionParity(t *testing.T) {
 			}
 			for num, info := range nvproxyIoctls.UvmInfos {
 				checkIoctl(num, info)
+			}
+			for name, value := range nvproxyIoctls.UvmConstants {
+				if driverValue, ok := defs.Constants[name]; !ok {
+					t.Errorf("constant %q not found in driver source code", name)
+				} else if driverValue != value {
+					t.Errorf("constant %q differs between nvproxy (%d) and driver (%d)", name, value, driverValue)
+				}
 			}
 		})
 	})
@@ -404,6 +414,7 @@ func compareTypes(t *testing.T, nvproxyType reflect.Type, driverTypeName string,
 	if typeAlias, ok := output.Aliases[driverTypeName]; ok {
 		driverTypeName = typeAlias.Type
 	}
+	driverTypeName = strings.TrimPrefix(driverTypeName, "volatile ")
 
 	// We have the following cases to compare:
 	// - Base type is given by typeMap
@@ -434,12 +445,13 @@ func compareTypes(t *testing.T, nvproxyType reflect.Type, driverTypeName string,
 
 // TestDriverChecksums tests that the checksums of all drivers are correct.
 func TestDriverChecksums(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
+	var downloader drivers.Downloader
 	nvproxy.Init()
 	nvproxy.ForEachSupportDriver(func(version nvconf.DriverVersion, checksums nvproxy.Checksums) {
 		t.Run(version.String(), func(t *testing.T) {
 			t.Parallel()
-			if err := drivers.ValidateChecksum(ctx, version.String(), checksums); err != nil {
+			if err := downloader.ValidateChecksum(ctx, version, checksums); err != nil {
 				t.Errorf("checksum mismatch for driver %q: %v", version.String(), err)
 			}
 		})
