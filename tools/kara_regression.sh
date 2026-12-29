@@ -81,6 +81,8 @@ echo "==> command regression suite"
 # intermittently misparses as `unreachable` (2 of 3 CI runs). The fork has no
 # changes in pkg/state, pkg/sentry/pgalloc, or runsc/cmd/statefile, and
 # checkpoint/restore itself is unaffected.
+# Removal condition: drop this skip once the next upstream sync passes both
+# tests 10 consecutive times.
 sudo env TEST_TMPDIR="${WORK}/tmp" \
   "${WORK}/cmd.test" -test.v -test.timeout 1200s \
   -test.skip '^(TestCheckpointStateEngineFlag|TestCheckpointStateEngineAnnotationsAndSubcommand)$'
