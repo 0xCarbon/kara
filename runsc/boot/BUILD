@@ -252,10 +252,14 @@ go_test(
     ],
     library = ":boot",
     deps = [
+        "//pkg/abi/linux",
+        "//pkg/sentry/control",
+        "//pkg/sentry/kernel/auth",
         "//pkg/state",
         "//pkg/tcpip",
         "//pkg/tcpip/stack",
         "//runsc/config",
+        "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )

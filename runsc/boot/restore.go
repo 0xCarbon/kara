@@ -619,6 +619,18 @@ func (r *restorer) restore(l *Loader) error {
 			return fmt.Errorf("checkpoint was created with an egress gate; restore must donate --egress-fd")
 		}
 	}
+	if l.isEgressGatedLocked() {
+		rootUserNs := l.k.RootUserNamespace()
+		for _, t := range l.k.TaskSet().Root.Tasks() {
+			creds := t.Credentials()
+			if creds == nil || creds.UserNamespace != rootUserNs {
+				continue
+			}
+			if err := validateEgressGateCreds(creds); err != nil {
+				return err
+			}
+		}
+	}
 	r.timer.Reached("kernel loaded")
 	if oldNvidiaDriverVersion.Major() > 0 && !l.k.NvidiaDriverVersion.Equals(oldNvidiaDriverVersion) {
 		return fmt.Errorf("nvidia driver version changed during restore: was %v, now %v", oldNvidiaDriverVersion, l.k.NvidiaDriverVersion)
