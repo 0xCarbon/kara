@@ -292,6 +292,11 @@ func New(conf *config.Config, args Args) (*Container, error) {
 	if (len(args.IOFiles) != 0 || args.EgressFile != nil || args.ExecFile != nil) && !specutils.IsRootContainer(args.Spec) {
 		return nil, fmt.Errorf("create-time file donations require a root container")
 	}
+	if args.EgressFile != nil {
+		if err := sentryapi.ValidateEgressGateSpec(args.Spec); err != nil {
+			return nil, err
+		}
+	}
 	log.Debugf("Create container, cid: %s, rootDir: %q", args.ID, conf.RootDir)
 
 	args.FSRestoreImagePaths = slices.DeleteFunc(slices.Clone(args.FSRestoreImagePaths), func(p string) bool { return p == "" })

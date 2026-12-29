@@ -24,7 +24,11 @@ import (
 	"testing"
 	"time"
 
+	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/sentry/control"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/runsc/config"
@@ -263,6 +267,7 @@ func TestEgressGateConfigRejections(t *testing.T) {
 	cases := []struct {
 		name string
 		conf *config.Config
+		spec *specs.Spec
 		want string
 	}{
 		{
@@ -290,10 +295,40 @@ func TestEgressGateConfigRejections(t *testing.T) {
 			conf: &config.Config{Network: config.NetworkSandbox, Netgofer: config.NetgoferModeProxyLoopback},
 			want: "--netgofer=proxy-loopback",
 		},
+		{
+			name: "CAP_NET_ADMIN in Bounding",
+			conf: &config.Config{Network: config.NetworkSandbox},
+			spec: &specs.Spec{Process: &specs.Process{Capabilities: &specs.LinuxCapabilities{Bounding: []string{"CAP_NET_ADMIN"}}}},
+			want: "CAP_NET_ADMIN",
+		},
+		{
+			name: "CAP_NET_ADMIN in Effective",
+			conf: &config.Config{Network: config.NetworkSandbox},
+			spec: &specs.Spec{Process: &specs.Process{Capabilities: &specs.LinuxCapabilities{Effective: []string{"CAP_NET_ADMIN"}}}},
+			want: "CAP_NET_ADMIN",
+		},
+		{
+			name: "CAP_NET_ADMIN in Inheritable",
+			conf: &config.Config{Network: config.NetworkSandbox},
+			spec: &specs.Spec{Process: &specs.Process{Capabilities: &specs.LinuxCapabilities{Inheritable: []string{"CAP_NET_ADMIN"}}}},
+			want: "CAP_NET_ADMIN",
+		},
+		{
+			name: "CAP_NET_ADMIN in Permitted",
+			conf: &config.Config{Network: config.NetworkSandbox},
+			spec: &specs.Spec{Process: &specs.Process{Capabilities: &specs.LinuxCapabilities{Permitted: []string{"CAP_NET_ADMIN"}}}},
+			want: "CAP_NET_ADMIN",
+		},
+		{
+			name: "CAP_NET_ADMIN in Ambient",
+			conf: &config.Config{Network: config.NetworkSandbox},
+			spec: &specs.Spec{Process: &specs.Process{Capabilities: &specs.LinuxCapabilities{Ambient: []string{"CAP_NET_ADMIN"}}}},
+			want: "CAP_NET_ADMIN",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, _, err := newRootNetworkNamespace(tc.conf, nil, nil, nil, &fd)
+			_, _, err := newRootNetworkNamespace(tc.conf, tc.spec, nil, nil, nil, &fd)
 			if err == nil {
 				t.Fatalf("newRootNetworkNamespace accepted --egress-fd with %s", tc.name)
 			}
@@ -301,6 +336,98 @@ func TestEgressGateConfigRejections(t *testing.T) {
 				t.Fatalf("error = %q, want substring %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestEgressGateSubcontainerExecAndRestoreRejectCapNetAdmin(t *testing.T) {
+	l := &Loader{
+		root:       containerInfo{conf: &config.Config{}},
+		egressGate: &egressGateClient{},
+		processes: map[execID]*execProcess{
+			{cid: "sub"}: {},
+		},
+		failedToStart: make(map[string]struct{}),
+	}
+
+	subSpec := &specs.Spec{
+		Process: &specs.Process{
+			Capabilities: &specs.LinuxCapabilities{
+				Permitted: []string{"CAP_NET_ADMIN"},
+			},
+		},
+	}
+	if err := l.startSubcontainer(subSpec, &config.Config{}, "sub", nil, nil, nil, nil, nil, nil); err == nil || !strings.Contains(err.Error(), "CAP_NET_ADMIN") {
+		t.Fatalf("startSubcontainer error = %v, want CAP_NET_ADMIN rejection", err)
+	}
+
+	netAdmin := auth.CapabilitySetOf(linux.CAP_NET_ADMIN)
+	execCases := []struct {
+		name string
+		caps *auth.TaskCapabilities
+	}{
+		{"nil", nil},
+		{"Bounding", &auth.TaskCapabilities{BoundingCaps: netAdmin}},
+		{"Effective", &auth.TaskCapabilities{EffectiveCaps: netAdmin}},
+		{"Inheritable", &auth.TaskCapabilities{InheritableCaps: netAdmin}},
+		{"Permitted", &auth.TaskCapabilities{PermittedCaps: netAdmin}},
+		{"Ambient", &auth.TaskCapabilities{AmbientCaps: netAdmin}},
+	}
+	for _, tc := range execCases {
+		t.Run("exec/"+tc.name, func(t *testing.T) {
+			if _, err := l.executeAsync(&control.ExecArgs{ContainerID: "sub", Capabilities: tc.caps}); err == nil || !strings.Contains(err.Error(), "CAP_NET_ADMIN") {
+				t.Fatalf("executeAsync(%s) error = %v, want CAP_NET_ADMIN rejection", tc.name, err)
+			}
+		})
+	}
+
+	// Empty non-nil TaskCapabilities must pass the gate check on a gated loader
+	// (reaching the next lifecycle check instead of failing on capabilities).
+	if _, err := l.executeAsync(&control.ExecArgs{ContainerID: "sub", Capabilities: &auth.TaskCapabilities{}}); err == nil || !strings.Contains(err.Error(), "not started") {
+		t.Fatalf("executeAsync(empty non-nil) error = %v, want container-not-started (not CAP_NET_ADMIN)", err)
+	}
+
+	// Ungated loader must continue accepting nil TaskCapabilities.
+	ungated := &Loader{
+		root:          containerInfo{conf: &config.Config{}},
+		processes:     map[execID]*execProcess{{cid: "sub"}: {}},
+		failedToStart: make(map[string]struct{}),
+	}
+	if _, err := ungated.executeAsync(&control.ExecArgs{ContainerID: "sub", Capabilities: nil}); err == nil || !strings.Contains(err.Error(), "not started") {
+		t.Fatalf("ungated executeAsync(nil) error = %v, want container-not-started", err)
+	}
+
+	if err := validateEgressGateTaskCaps(&auth.TaskCapabilities{}); err != nil {
+		t.Fatalf("validateEgressGateTaskCaps(empty) rejected: %v", err)
+	}
+	if err := validateEgressGateTaskCaps(&auth.TaskCapabilities{EffectiveCaps: auth.CapabilitySetOf(linux.CAP_NET_BIND_SERVICE)}); err != nil {
+		t.Fatalf("validateEgressGateTaskCaps rejected non-admin cap: %v", err)
+	}
+	if err := validateEgressGateCreds(&auth.Credentials{EffectiveCaps: netAdmin}); err == nil || !strings.Contains(err.Error(), "CAP_NET_ADMIN") {
+		t.Fatalf("validateEgressGateCreds error = %v, want CAP_NET_ADMIN rejection", err)
+	}
+	if err := validateEgressGateCreds(&auth.Credentials{EffectiveCaps: auth.CapabilitySetOf(linux.CAP_NET_BIND_SERVICE)}); err != nil {
+		t.Fatalf("validateEgressGateCreds rejected non-admin cap: %v", err)
+	}
+
+	proc := &control.Proc{CheckExec: l.checkExecCaps}
+	for _, tc := range []struct {
+		name string
+		caps *auth.TaskCapabilities
+	}{
+		{"nil", nil},
+		{"Permitted", &auth.TaskCapabilities{PermittedCaps: netAdmin}},
+	} {
+		t.Run("control.ExecAsync/"+tc.name, func(t *testing.T) {
+			if _, _, _, err := control.ExecAsync(proc, &control.ExecArgs{Capabilities: tc.caps}); err == nil || !strings.Contains(err.Error(), "CAP_NET_ADMIN") {
+				t.Fatalf("control.ExecAsync(%s) error = %v, want CAP_NET_ADMIN rejection", tc.name, err)
+			}
+		})
+	}
+	if err := ungated.checkExecCaps(&control.ExecArgs{Capabilities: nil}); err != nil {
+		t.Fatalf("ungated checkExecCaps(nil) = %v, want nil", err)
+	}
+	if err := l.checkExecCaps(&control.ExecArgs{Capabilities: &auth.TaskCapabilities{}}); err != nil {
+		t.Fatalf("gated checkExecCaps(empty) = %v, want nil", err)
 	}
 }
 

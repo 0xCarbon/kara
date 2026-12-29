@@ -129,6 +129,33 @@ func TestDonationAcquisitionFailureRetainsEarlierFiles(t *testing.T) {
 	}
 }
 
+func TestCreateRejectsEgressWithCapNetAdminAndRetainsDonation(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "egress")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	rt, err := library.New(library.Options{Root: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := validAPISpec()
+	spec.Process.Capabilities = &specs.LinuxCapabilities{
+		Bounding: []string{"CAP_NET_ADMIN"},
+	}
+	_, err = rt.Create(library.CreateOptions{
+		ID:         "egress-cap-net-admin",
+		Spec:       spec,
+		EgressFile: f,
+	})
+	if err == nil || !strings.Contains(err.Error(), "CAP_NET_ADMIN") {
+		t.Fatalf("Create error = %v, want CAP_NET_ADMIN rejection", err)
+	}
+	if _, err := f.Stat(); err != nil {
+		t.Fatalf("rejected Create consumed caller's EgressFile: %v", err)
+	}
+}
+
 func TestConcurrentRuntimeCreate(t *testing.T) {
 	original := specutils.ExePath
 	t.Cleanup(func() { specutils.ExePath = original })

@@ -363,7 +363,7 @@ type Args struct {
 	// same order as mounts appear in the spec.
 	IOFiles []*os.File
 
-	// EgressFile is the AF_UNIX FD to the Oca egress flow gate, donated to
+	// EgressFile is the AF_UNIX FD to the egress flow gate, donated to
 	// the sandbox as --egress-fd. Nil when disabled.
 	EgressFile *os.File
 

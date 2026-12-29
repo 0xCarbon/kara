@@ -930,7 +930,7 @@ func New(args Args) (_ *Loader, retErr error) {
 		return nil, err
 	}
 	// Create root network namespace/stack.
-	netns, creator, err := newRootNetworkNamespace(args.Conf, tk, rootUserNs, l.k, args.EgressFD)
+	netns, creator, err := newRootNetworkNamespace(args.Conf, args.Spec, tk, rootUserNs, l.k, args.EgressFD)
 	if err != nil {
 		return nil, fmt.Errorf("creating network: %w", err)
 	}
@@ -1883,6 +1883,11 @@ func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid st
 	if err := l.checkSubcontainerHostFSAccess(conf, spec, goferMountConfs, devGoferFD != nil, cid); err != nil {
 		return err
 	}
+	if l.isEgressGatedLocked() {
+		if err := sentryapi.ValidateEgressGateSpec(spec); err != nil {
+			return err
+		}
+	}
 
 	// Create credentials. We reuse the root user namespace because the
 	// sentry currently supports only 1 mount namespace, which is tied to a
@@ -2245,6 +2250,12 @@ func (l *Loader) executeAsync(args *control.ExecArgs) (kernel.ThreadID, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
+	if l.isEgressGatedLocked() {
+		if err := validateEgressGateTaskCaps(args.Capabilities); err != nil {
+			return 0, err
+		}
+	}
+
 	tg, err := l.tryThreadGroupFromIDLocked(execID{cid: args.ContainerID})
 	if err != nil {
 		return 0, err
@@ -2569,7 +2580,58 @@ func (l *Loader) WaitExit() linux.WaitStatus {
 	return l.k.GlobalInit().ExitStatus()
 }
 
-func newRootNetworkNamespace(conf *config.Config, clock tcpip.Clock, userns *auth.UserNamespace, uid uniqueid.Provider, egressFD *int) (*inet.Namespace, *sandboxNetstackCreator, error) {
+func validateEgressGateTaskCaps(caps *auth.TaskCapabilities) error {
+	if caps == nil {
+		// auth.NewUserCredentials interprets a nil TaskCapabilities as granting
+		// all capabilities (including CAP_NET_ADMIN), so an egress-gated
+		// sandbox must require an explicit capability set.
+		return fmt.Errorf("--egress-fd requires explicit exec capabilities without CAP_NET_ADMIN")
+	}
+	netAdmin := auth.CapabilitySetOf(linux.CAP_NET_ADMIN)
+	if (caps.BoundingCaps|caps.EffectiveCaps|caps.InheritableCaps|caps.PermittedCaps|caps.AmbientCaps)&netAdmin != 0 {
+		return fmt.Errorf("--egress-fd is incompatible with CAP_NET_ADMIN")
+	}
+	return nil
+}
+
+func validateEgressGateCreds(creds *auth.Credentials) error {
+	if creds == nil {
+		return nil
+	}
+	netAdmin := auth.CapabilitySetOf(linux.CAP_NET_ADMIN)
+	if (creds.BoundingCaps|creds.EffectiveCaps|creds.InheritableCaps|creds.PermittedCaps|creds.AmbientCaps)&netAdmin != 0 {
+		return fmt.Errorf("--egress-fd is incompatible with restored task holding CAP_NET_ADMIN")
+	}
+	return nil
+}
+
+// +checklocksexclude:l.mu
+func (l *Loader) checkExecCaps(args *control.ExecArgs) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.isEgressGatedLocked() {
+		return validateEgressGateTaskCaps(args.Capabilities)
+	}
+	return nil
+}
+
+// +checklocks:l.mu
+func (l *Loader) isEgressGatedLocked() bool {
+	if l.egressGate != nil {
+		return true
+	}
+	if l.k == nil {
+		return false
+	}
+	if ns := l.k.RootNetworkNamespace(); ns != nil {
+		if st, ok := ns.Stack().(*netstack.Stack); ok && st.Stack.EgressGated() {
+			return true
+		}
+	}
+	return false
+}
+
+func newRootNetworkNamespace(conf *config.Config, spec *specs.Spec, clock tcpip.Clock, userns *auth.UserNamespace, uid uniqueid.Provider, egressFD *int) (*inet.Namespace, *sandboxNetstackCreator, error) {
 	// The egress gate must fail closed: reject any configuration whose
 	// egress would bypass it instead of silently accepting --egress-fd.
 	if egressFD != nil {
@@ -2585,6 +2647,9 @@ func newRootNetworkNamespace(conf *config.Config, clock tcpip.Clock, userns *aut
 		}
 		if conf.Netgofer.AllowLoopback() {
 			return nil, nil, fmt.Errorf("--egress-fd is incompatible with --netgofer=proxy-loopback (ungated loopback egress)")
+		}
+		if err := sentryapi.ValidateEgressGateSpec(spec); err != nil {
+			return nil, nil, err
 		}
 	}
 	// Create an empty network stack because the network namespace may be empty at

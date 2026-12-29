@@ -31,6 +31,7 @@ import (
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/library"
+	"gvisor.dev/gvisor/runsc/specutils"
 )
 
 func TestLibraryDonationOwnership(t *testing.T) {
@@ -62,6 +63,9 @@ func TestLibraryDonationOwnership(t *testing.T) {
 					defer peer.Close()
 				}
 				spec := testutil.NewSpecWithArgs("true")
+				if kind == "egress" {
+					specutils.DropCapability(spec.Process.Capabilities, "CAP_NET_ADMIN")
+				}
 				bundle, cleanup, err := testutil.SetupBundleDir(spec)
 				if err != nil {
 					t.Fatal(err)

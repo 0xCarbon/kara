@@ -11,6 +11,7 @@ go_library(
         "cgroups.go",
         "controller.go",
         "debug.go",
+        "egress.go",
         "events.go",
         "fs.go",
         "fscheckpoint.go",

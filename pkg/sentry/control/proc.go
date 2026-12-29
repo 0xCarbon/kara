@@ -37,7 +37,8 @@ import (
 
 // Proc includes task-related functions.
 type Proc struct {
-	Kernel *kernel.Kernel
+	Kernel    *kernel.Kernel
+	CheckExec func(*ExecArgs) error
 }
 
 // ExecArgs is the set of arguments to exec.
@@ -97,6 +98,11 @@ func ExecAsync(proc *Proc, args *ExecArgs) (*kernel.ThreadGroup, kernel.ThreadID
 // newly created thread group and its PID. If the stdio FDs are TTYs, then a
 // TTYFileOperations that wraps the TTY is also returned.
 func (proc *Proc) execAsync(args *ExecArgs) (*kernel.ThreadGroup, kernel.ThreadID, *host.TTYFileDescription, error) {
+	if proc.CheckExec != nil {
+		if err := proc.CheckExec(args); err != nil {
+			return nil, 0, nil, err
+		}
+	}
 	creds := auth.NewUserCredentials(
 		args.KUID,
 		args.KGID,
