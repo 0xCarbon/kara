@@ -81,13 +81,18 @@ jobs:
           test -d "${STAGE}/gvisor-bin"
           test -x "${STAGE}/gvisor-bin/gvisor_sentry"
           "${STAGE}/runsc" --version
-          "${STAGE}/runsc" help create | grep -q -- 'io-fds'
-          "${STAGE}/runsc" help create | grep -q -- 'egress-fd'
-          "${STAGE}/runsc" help create | grep -q -- 'ingress-fd'
-          "${STAGE}/runsc" help restore | grep -q -- 'io-fds'
-          "${STAGE}/runsc" help restore | grep -q -- 'egress-fd'
-          "${STAGE}/runsc" help restore | grep -q -- 'ingress-fd'
-          "${STAGE}/gvisor-bin/gvisor_sentry" help boot | grep -q -- 'egress-fd'
+          CREATE_HELP="$("${STAGE}/runsc" help create 2>&1)"
+          for flag in io-fds egress-fd ingress-fd; do
+            grep -q -- "${flag}" <<<"${CREATE_HELP}"
+          done
+          RESTORE_HELP="$("${STAGE}/runsc" help restore 2>&1)"
+          for flag in io-fds egress-fd ingress-fd background; do
+            grep -q -- "${flag}" <<<"${RESTORE_HELP}"
+          done
+          BOOT_HELP="$("${STAGE}/gvisor-bin/gvisor_sentry" help boot 2>&1)"
+          for flag in io-fds egress-fd ingress-fd; do
+            grep -q -- "${flag}" <<<"${BOOT_HELP}"
+          done
           TARBALL="dist/${TAG}-linux-amd64.tar.gz"
           tar -C "${STAGE}" -czf "${TARBALL}" .
           (cd dist && sha512sum "${TAG}-linux-amd64.tar.gz" > "${TAG}-linux-amd64.tar.gz.sha512")
