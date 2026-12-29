@@ -11,6 +11,7 @@ go_library(
         "cli.go",
         "help.go",
     ],
+    importpath = "gvisor.dev/gvisor/runsc/cli",
     visibility = [
         "//runsc:__subpackages__",
     ],
@@ -19,6 +20,7 @@ go_library(
         "//pkg/log",
         "//pkg/refs",
         "//pkg/sync",
+        "//runsc/autoplatform",
         "//runsc/cmd/util",
         "//runsc/config",
         "//runsc/flag",

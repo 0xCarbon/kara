@@ -47,6 +47,8 @@ func MakeResourceID(containerName string, fd int) checkpoint.ResourceID {
 }
 
 // beforeSave is invoked by stateify.
+//
+// +checklocksexclude:i.bufMu
 func (i *inode) beforeSave() {
 	if !i.savable {
 		panic("host.inode is not savable")
@@ -58,7 +60,7 @@ func (i *inode) beforeSave() {
 		// EBADF from the read.
 		i.bufMu.Lock()
 		defer i.bufMu.Unlock()
-		var buf [hostarch.PageSize]byte
+		buf := make([]byte, hostarch.PageSize)
 		for {
 			n, err := hostfd.Preadv2(int32(i.hostFD), safemem.BlockSeqOf(safemem.BlockFromSafeSlice(buf[:])), -1 /* offset */, 0 /* flags */)
 			if n != 0 {
@@ -81,7 +83,7 @@ func (i *inode) beforeSave() {
 func (i *inode) afterLoad(ctx context.Context) {
 	if !i.restorable {
 		log.Infof("Skipping host FD (%+v) that is not restorable", i.restoreKey)
-		i.hostFD = -1
+		i.invalidateHostFD()
 		return
 	}
 
@@ -91,8 +93,19 @@ func (i *inode) afterLoad(ctx context.Context) {
 		panic(fmt.Sprintf("no host FD available for %q, map: %#v", i.restoreKey, fdmap))
 	}
 	log.Debugf("Remapping host FD from %d to %d", i.hostFD, fd)
-	i.hostFD = fd
 	i.mmapFile.SetFD(fd)
+	if i.ReadRefs() == 0 {
+		// The inode was released before save. Only i.mmapFile, which can
+		// still have pinned pages, may use fd.
+		i.invalidateHostFD()
+		return
+	}
+	i.hostFD = fd
+	if i.hostSender != nil {
+		if err := i.hostSender.SetFD(fd); err != nil {
+			panic(fmt.Sprintf("host.inode.afterLoad: failed to set the endpoint of host FD %d: %v", fd, err))
+		}
+	}
 
 	if i.epollable {
 		if err := unix.SetNonblock(i.hostFD, true); err != nil {

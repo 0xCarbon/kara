@@ -62,7 +62,6 @@ go_test(
         "//pkg/tcpip",
         "//pkg/tcpip/checksum",
         "//pkg/tcpip/prependable",
-        "//pkg/tcpip/testutil",
         "@com_github_google_go_cmp//cmp:go_default_library",
     ],
 )
@@ -76,11 +75,11 @@ go_test(
         "mld_test.go",
         "ndp_test.go",
     ],
-    library = ":header",
+    embed = [":header"],
     deps = [
         "//pkg/buffer",
         "//pkg/tcpip",
-        "//pkg/tcpip/testutil",
         "@com_github_google_go_cmp//cmp:go_default_library",
+        "@com_github_google_go_cmp//cmp/cmpopts:go_default_library",
     ],
 )

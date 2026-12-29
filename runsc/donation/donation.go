@@ -32,16 +32,10 @@ func LogDonations(cmd *exec.Cmd) {
 	}
 }
 
-const multipleFDTransferred = -42
-
 // Agency keeps track of files that need to be donated to a child process.
 type Agency struct {
 	donations    []donation
 	closePending []*os.File
-	// transferred maps flag names to FD numbers.
-	// The special value `multipleFDTransferred` means this flag was used
-	// multiple times, so it cannot be mapped to a single FD.
-	transferred map[string]int
 }
 
 type donation struct {
@@ -65,13 +59,26 @@ func (f *Agency) DonateAndClose(flag string, files ...*os.File) {
 }
 
 // DonateLogFile is similar to DonateAndClose but handles the opening of
-// the file using specutils.OpenLogFile() for convenience. It's a noop, if
-// path is empty.
+// the file using log.OpenFile() for convenience. If flags includes
+// os.O_TRUNC, flags must be os.O_CREATE|os.O_WRONLY|os.O_TRUNC, and the file
+// is opened with specutils.OpenTruncatedLogFile(). It does nothing if
+// logPattern is empty.
 func (f *Agency) DonateLogFile(flag, logPattern string, flags int, opts log.FileOpts) error {
 	if len(logPattern) == 0 {
 		return nil
 	}
-	file, err := log.OpenFile(logPattern, flags, opts)
+	var (
+		file *os.File
+		err  error
+	)
+	switch {
+	case flags&os.O_TRUNC == 0:
+		file, err = log.OpenFile(logPattern, flags, opts)
+	case flags == os.O_CREATE|os.O_WRONLY|os.O_TRUNC:
+		file, err = specutils.OpenTruncatedLogFile(logPattern, opts)
+	default:
+		return fmt.Errorf("unsupported flags %#x for %q: os.O_TRUNC requires exact flags os.O_CREATE|os.O_WRONLY|os.O_TRUNC", flags, flag)
+	}
 	if err != nil {
 		return err
 	}
@@ -80,18 +87,19 @@ func (f *Agency) DonateLogFile(flag, logPattern string, flags int, opts log.File
 }
 
 // DonateDebugLogFile is similar to DonateAndClose but handles the opening of
-// the file using specutils.OpenDebugLogFile() for convenience. It's a noop, if
-// path is empty.
-func (f *Agency) DonateDebugLogFile(flag, logPattern string, opts log.FileOpts) error {
+// the file using specutils.OpenDebugLogFile() for convenience. It returns the
+// opened file, or nil if logPattern is empty. The returned file is owned by f
+// and closed by f.Close(); callers must not close it or use it after f.Close().
+func (f *Agency) DonateDebugLogFile(flag, logPattern string, opts log.FileOpts) (*os.File, error) {
 	if len(logPattern) == 0 {
-		return nil
+		return nil, nil
 	}
 	file, err := specutils.OpenDebugLogFile(logPattern, opts)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	f.DonateAndClose(flag, file)
-	return nil
+	return file, nil
 }
 
 // Transfer sets up all files and flags to cmd. It can be called multiple times
@@ -106,28 +114,11 @@ func (f *Agency) Transfer(cmd *exec.Cmd, nextFD int) int {
 				nextFD++
 			}
 			cmd.Args = append(cmd.Args, fmt.Sprintf("--%s=%d", d.flag, fd))
-			if f.transferred == nil {
-				f.transferred = make(map[string]int)
-			}
-			if _, alreadyExist := f.transferred[d.flag]; alreadyExist {
-				f.transferred[d.flag] = multipleFDTransferred
-			} else {
-				f.transferred[d.flag] = fd
-			}
 		}
 	}
 	// Reset donations made so far in case more transfers are needed.
 	f.donations = nil
 	return nextFD
-}
-
-// TransferredFD returns the FD number that the file donated under flag was
-// given in the child, or -1 if nothing or multiple FDs were donated with it.
-func (f *Agency) TransferredFD(flag string) int {
-	if fd, ok := f.transferred[flag]; ok && fd != multipleFDTransferred {
-		return fd
-	}
-	return -1
 }
 
 // DonateAndTransferCustomFiles sets up the flags for passing file descriptors from the

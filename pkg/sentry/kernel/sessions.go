@@ -151,9 +151,14 @@ func (pg *ProcessGroup) incRefWithParent(parentPG *ProcessGroup) {
 //
 // Precondition: callers must hold TaskSet.mu for writing.
 func (pg *ProcessGroup) decRefWithParent(parentPG *ProcessGroup) {
+	// POSIX signals a group's stopped members only when it becomes orphaned
+	// (compare kernel/exit.c:kill_orphaned_pgrp); a member leaving a group
+	// that was already orphaned must not signal it.
+	newlyOrphaned := false
 	// See incRefWithParent regarding parent == nil.
 	if pg != parentPG && (parentPG == nil || pg.session == parentPG.session) {
 		pg.ancestors--
+		newlyOrphaned = pg.ancestors == 0
 	}
 
 	alive := true
@@ -171,7 +176,7 @@ func (pg *ProcessGroup) decRefWithParent(parentPG *ProcessGroup) {
 		pg.session.processGroups.Remove(pg)
 		pg.session.DecRef()
 	})
-	if alive {
+	if alive && newlyOrphaned {
 		pg.handleOrphan()
 	}
 }
@@ -214,13 +219,14 @@ func (pg *ProcessGroup) handleOrphan() {
 	}
 
 	// Deliver appropriate signals to all thread groups.
-	pg.originator.pidns.owner.forEachThreadGroupLocked(func(tg *ThreadGroup, tgLeader *Task) {
+	pg.originator.pidns.owner.forEachThreadGroupLocked(func(tg *ThreadGroup, _ *Task) {
 		if tg.processGroup != pg {
 			return
 		}
 		tg.signalHandlers.mu.NestedLock(signalHandlersLockTg)
-		tgLeader.sendSignalLocked(SignalInfoPriv(linux.SIGHUP), true /* group */)
-		tgLeader.sendSignalLocked(SignalInfoPriv(linux.SIGCONT), true /* group */)
+		leader := tg.leader
+		_ = leader.sendSignalLocked(SignalInfoPriv(linux.SIGHUP), true /* group */)
+		_ = leader.sendSignalLocked(SignalInfoPriv(linux.SIGCONT), true /* group */)
 		tg.signalHandlers.mu.NestedUnlock(signalHandlersLockTg)
 	})
 
@@ -231,9 +237,22 @@ func (pg *ProcessGroup) Session() *Session {
 	return pg.session
 }
 
-// SendSignal sends a signal to all processes inside the process group. It is
-// analogous to kernel/signal.c:kill_pgrp.
+// SendSignal sends a signal to all processes inside the process group as the
+// sentry itself. It is analogous to kernel/signal.c:kill_pgrp with priv set.
 func (pg *ProcessGroup) SendSignal(info *linux.SignalInfo) error {
+	return pg.sendSignal(info, nil /* sender */)
+}
+
+// SendSignalFrom sends a signal to all processes inside the process group on
+// behalf of sender; see Task.SendSignalFrom.
+func (pg *ProcessGroup) SendSignalFrom(sender *Task, info *linux.SignalInfo) error {
+	return pg.sendSignal(info, sender)
+}
+
+// sendSignal sends a signal to all processes inside the process group. If
+// sender is nil, the signal is sent by the sentry itself and is forced for all
+// of them; see ThreadGroup.signalForcedFrom.
+func (pg *ProcessGroup) sendSignal(info *linux.SignalInfo, sender *Task) error {
 	tasks := pg.originator.TaskSet()
 	tasks.mu.RLock()
 	defer tasks.mu.RUnlock()
@@ -241,9 +260,10 @@ func (pg *ProcessGroup) SendSignal(info *linux.SignalInfo) error {
 	var lastErr error
 	for tg := range tasks.Root.tgids {
 		if tg.processGroup == pg {
+			forced := tg.signalForcedFrom(sender)
 			tg.signalHandlers.mu.Lock()
 			infoCopy := *info
-			if err := tg.leader.sendSignalLocked(&infoCopy, true /*group*/); err != nil {
+			if err := tg.leader.sendSignalTimerLocked(&infoCopy, true /*group*/, forced, nil); err != nil {
 				lastErr = err
 			}
 			tg.signalHandlers.mu.Unlock()
@@ -439,8 +459,8 @@ func (tg *ThreadGroup) CreateProcessGroup() error {
 
 // JoinProcessGroup joins an existing process group.
 //
-// This function will return EPERM if the Sessions are not the same or the
-// group does not exist.
+// This function will return EPERM if the ThreadGroup is a Session leader, the
+// Sessions are not the same or the group does not exist.
 func (tg *ThreadGroup) JoinProcessGroup(pidns *PIDNamespace, pgid ProcessGroupID) error {
 	pidns.owner.mu.Lock()
 	defer pidns.owner.mu.Unlock()
@@ -448,6 +468,11 @@ func (tg *ThreadGroup) JoinProcessGroup(pidns *PIDNamespace, pgid ProcessGroupID
 	// Check whether the process still exists or not.
 	if _, ok := pidns.tgids[tg]; !ok {
 		return linuxerr.ESRCH
+	}
+
+	// A Session leader cannot leave its process group.
+	if tg.processGroup.session.leader == tg {
+		return linuxerr.EPERM
 	}
 
 	// Lookup the ProcessGroup.

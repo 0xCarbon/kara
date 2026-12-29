@@ -15,9 +15,17 @@
 package netfilter
 
 import (
+	"bytes"
+	"fmt"
 	"testing"
 
+	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/marshal"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/syserr"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
@@ -30,23 +38,79 @@ func makeRule(target stack.Target, matchers ...stack.Matcher) stack.Rule {
 }
 
 func makeBuiltinChains(prerouting int) [stack.NumHooks]int {
-	return [stack.NumHooks]int{
-		stack.Prerouting:  prerouting,
-		stack.Input:       stack.HookUnset,
-		stack.Forward:     stack.HookUnset,
-		stack.Output:      stack.HookUnset,
-		stack.Postrouting: stack.HookUnset,
-	}
+	return makeHookEntries(map[stack.Hook]int{stack.Prerouting: prerouting})
 }
 
 func makeUnderflows(prerouting int) [stack.NumHooks]int {
-	return [stack.NumHooks]int{
-		stack.Prerouting:  prerouting,
+	return makeHookEntries(map[stack.Hook]int{stack.Prerouting: prerouting})
+}
+
+func makeHookEntries(entries map[stack.Hook]int) [stack.NumHooks]int {
+	hookEntries := [stack.NumHooks]int{
+		stack.Prerouting:  stack.HookUnset,
 		stack.Input:       stack.HookUnset,
 		stack.Forward:     stack.HookUnset,
 		stack.Output:      stack.HookUnset,
 		stack.Postrouting: stack.HookUnset,
 	}
+	for hook, ruleIdx := range entries {
+		hookEntries[hook] = ruleIdx
+	}
+	return hookEntries
+}
+
+func marshalReplace(table stack.Table, tableName string, ipv6 bool) []byte {
+	marshalRules := marshalEntries4
+	if ipv6 {
+		marshalRules = marshalEntries6
+	}
+	offsets := make([]uint32, len(table.Rules))
+	var offset uint32
+	for ruleIdx, rule := range table.Rules {
+		offsets[ruleIdx] = offset
+		offset += uint32(len(marshalRules([]stack.Rule{rule})))
+	}
+	for _, rule := range table.Rules {
+		if jump, ok := rule.Target.(*JumpTarget); ok {
+			jump.Offset = offsets[jump.RuleNum]
+		}
+	}
+	var info linux.IPTGetinfo
+	if ipv6 {
+		_, info = getEntries6(table, linux.TableName{})
+	} else {
+		_, info = getEntries4(table, linux.TableName{})
+	}
+	replace := linux.IPTReplace{
+		NumEntries: info.NumEntries,
+		Size:       info.Size,
+		HookEntry:  info.HookEntry,
+		Underflow:  info.Underflow,
+	}
+	copy(replace.Name[:], tableName)
+	return append(marshal.Marshal(&replace), marshalRules(table.Rules)...)
+}
+
+func marshalEntries4(rules []stack.Rule) []byte {
+	entries, _ := getEntries4(stack.Table{Rules: rules}, linux.TableName{})
+	var buf []byte
+	for i := range entries.Entrytable {
+		entry := make([]byte, entries.Entrytable[i].SizeBytes())
+		entries.Entrytable[i].MarshalBytes(entry)
+		buf = append(buf, entry...)
+	}
+	return buf
+}
+
+func marshalEntries6(rules []stack.Rule) []byte {
+	entries, _ := getEntries6(stack.Table{Rules: rules}, linux.TableName{})
+	var buf []byte
+	for i := range entries.Entrytable {
+		entry := make([]byte, entries.Entrytable[i].SizeBytes())
+		entries.Entrytable[i].MarshalBytes(entry)
+		buf = append(buf, entry...)
+	}
+	return buf
 }
 
 func TestCheckLoopsAndChainsDirectLoop(t *testing.T) {
@@ -82,8 +146,8 @@ func TestCheckLoopsAndChainsIndirectLoop(t *testing.T) {
 		BuiltinChains: makeBuiltinChains(0),
 		Underflows:    makeUnderflows(1),
 	}
-	if err := checkLoopsAndChains(table, false); err != syserr.ErrInvalidArgument {
-		t.Fatalf("checkLoopsAndChains expected %v for indirect jump loop, got %v", syserr.ErrInvalidArgument, err)
+	if err := checkLoopsAndChains(table, false); err != syserr.ErrLinkLoop {
+		t.Fatalf("checkLoopsAndChains expected %v for indirect jump loop, got %v", syserr.ErrLinkLoop, err)
 	}
 }
 
@@ -137,5 +201,756 @@ func TestCheckLoopsAndChainsValid(t *testing.T) {
 	}
 	if err := checkLoopsAndChains(table, false); err != nil {
 		t.Fatalf("checkLoopsAndChains expected nil for valid table, got %v", err)
+	}
+}
+
+func TestCheckLoopsAndChainsDropUnderflow(t *testing.T) {
+	table := stack.Table{
+		Rules: []stack.Rule{
+			makeRule(&JumpTarget{RuleNum: 3}),
+			makeRule(&dropTarget{}),
+			makeRule(&userChainTarget{}),
+			makeRule(&returnTarget{}),
+		},
+		BuiltinChains: makeBuiltinChains(0),
+		Underflows:    makeUnderflows(1),
+	}
+	if err := checkLoopsAndChains(table, false); err != nil {
+		t.Fatalf("checkLoopsAndChains expected nil for drop underflow, got %v", err)
+	}
+}
+
+func TestCheckLoopsAndChainsUnreachableLoop(t *testing.T) {
+	table := stack.Table{
+		Rules: []stack.Rule{
+			makeRule(&acceptTarget{}),
+			makeRule(&userChainTarget{}),
+			makeRule(&JumpTarget{RuleNum: 5}),
+			makeRule(&returnTarget{}),
+			makeRule(&userChainTarget{}),
+			makeRule(&JumpTarget{RuleNum: 2}),
+			makeRule(&returnTarget{}),
+		},
+		BuiltinChains: makeBuiltinChains(0),
+		Underflows:    makeUnderflows(0),
+	}
+	if err := checkLoopsAndChains(table, false); err != syserr.ErrInvalidArgument {
+		t.Fatalf("checkLoopsAndChains expected %v for unreachable jump loop, got %v", syserr.ErrInvalidArgument, err)
+	}
+}
+
+func TestCheckTargetHooks(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		table stack.Table
+		want  *syserr.Error
+	}{
+		{
+			name: "redirect on postrouting",
+			table: stack.Table{
+				Rules: []stack.Rule{
+					makeRule(&redirectTarget{}), // Rule 0: Postrouting
+					makeRule(&acceptTarget{}),   // Rule 1: Postrouting underflow
+				},
+				BuiltinChains: makeHookEntries(map[stack.Hook]int{stack.Postrouting: 0}),
+				Underflows:    makeHookEntries(map[stack.Hook]int{stack.Postrouting: 1}),
+			},
+			want: syserr.ErrInvalidArgument,
+		},
+		{
+			name: "redirect on output",
+			table: stack.Table{
+				Rules: []stack.Rule{
+					makeRule(&redirectTarget{}), // Rule 0: Output
+					makeRule(&acceptTarget{}),   // Rule 1: Output underflow
+				},
+				BuiltinChains: makeHookEntries(map[stack.Hook]int{stack.Output: 0}),
+				Underflows:    makeHookEntries(map[stack.Hook]int{stack.Output: 1}),
+			},
+		},
+		{
+			name: "snat on output",
+			table: stack.Table{
+				Rules: []stack.Rule{
+					makeRule(&snatTarget{}),   // Rule 0: Output
+					makeRule(&acceptTarget{}), // Rule 1: Output underflow
+				},
+				BuiltinChains: makeHookEntries(map[stack.Hook]int{stack.Output: 0}),
+				Underflows:    makeHookEntries(map[stack.Hook]int{stack.Output: 1}),
+			},
+			want: syserr.ErrInvalidArgument,
+		},
+		{
+			name: "snat on postrouting",
+			table: stack.Table{
+				Rules: []stack.Rule{
+					makeRule(&snatTarget{}),   // Rule 0: Postrouting
+					makeRule(&acceptTarget{}), // Rule 1: Postrouting underflow
+				},
+				BuiltinChains: makeHookEntries(map[stack.Hook]int{stack.Postrouting: 0}),
+				Underflows:    makeHookEntries(map[stack.Hook]int{stack.Postrouting: 1}),
+			},
+		},
+		{
+			name: "snat on input",
+			table: stack.Table{
+				Rules: []stack.Rule{
+					makeRule(&snatTarget{}),   // Rule 0: Input
+					makeRule(&acceptTarget{}), // Rule 1: Input underflow
+				},
+				BuiltinChains: makeHookEntries(map[stack.Hook]int{stack.Input: 0}),
+				Underflows:    makeHookEntries(map[stack.Hook]int{stack.Input: 1}),
+			},
+		},
+		{
+			name: "masquerade on prerouting",
+			table: stack.Table{
+				Rules: []stack.Rule{
+					makeRule(&masqueradeTarget{}), // Rule 0: Prerouting.
+					makeRule(&acceptTarget{}),     // Rule 1: Prerouting underflow.
+				},
+				BuiltinChains: makeHookEntries(map[stack.Hook]int{stack.Prerouting: 0}),
+				Underflows:    makeHookEntries(map[stack.Hook]int{stack.Prerouting: 1}),
+			},
+			want: syserr.ErrInvalidArgument,
+		},
+		{
+			name: "masquerade on postrouting",
+			table: stack.Table{
+				Rules: []stack.Rule{
+					makeRule(&masqueradeTarget{}), // Rule 0: Postrouting.
+					makeRule(&acceptTarget{}),     // Rule 1: Postrouting underflow.
+				},
+				BuiltinChains: makeHookEntries(map[stack.Hook]int{stack.Postrouting: 0}),
+				Underflows:    makeHookEntries(map[stack.Hook]int{stack.Postrouting: 1}),
+			},
+		},
+		{
+			name: "redirect in user chain from postrouting",
+			table: stack.Table{
+				Rules: []stack.Rule{
+					makeRule(&JumpTarget{RuleNum: 3}), // Rule 0: Postrouting -> jump to Rule 3
+					makeRule(&acceptTarget{}),         // Rule 1: Postrouting underflow
+					makeRule(&userChainTarget{}),      // Rule 2: user chain header
+					makeRule(&redirectTarget{}),       // Rule 3: user chain rule
+				},
+				BuiltinChains: makeHookEntries(map[stack.Hook]int{stack.Postrouting: 0}),
+				Underflows:    makeHookEntries(map[stack.Hook]int{stack.Postrouting: 1}),
+			},
+			want: syserr.ErrInvalidArgument,
+		},
+		{
+			name: "redirect in user chain from output",
+			table: stack.Table{
+				Rules: []stack.Rule{
+					makeRule(&JumpTarget{RuleNum: 3}), // Rule 0: Output -> jump to Rule 3
+					makeRule(&acceptTarget{}),         // Rule 1: Output underflow
+					makeRule(&userChainTarget{}),      // Rule 2: user chain header
+					makeRule(&redirectTarget{}),       // Rule 3: user chain rule
+				},
+				BuiltinChains: makeHookEntries(map[stack.Hook]int{stack.Output: 0}),
+				Underflows:    makeHookEntries(map[stack.Hook]int{stack.Output: 1}),
+			},
+		},
+		{
+			name: "dnat in user chain from prerouting and postrouting",
+			table: stack.Table{
+				Rules: []stack.Rule{
+					makeRule(&JumpTarget{RuleNum: 5}), // Rule 0: Prerouting -> jump to Rule 5
+					makeRule(&acceptTarget{}),         // Rule 1: Prerouting underflow
+					makeRule(&JumpTarget{RuleNum: 5}), // Rule 2: Postrouting -> jump to Rule 5
+					makeRule(&acceptTarget{}),         // Rule 3: Postrouting underflow
+					makeRule(&userChainTarget{}),      // Rule 4: user chain header
+					makeRule(&dnatTarget{}),           // Rule 5: user chain rule
+				},
+				BuiltinChains: makeHookEntries(map[stack.Hook]int{stack.Prerouting: 0, stack.Postrouting: 2}),
+				Underflows:    makeHookEntries(map[stack.Hook]int{stack.Prerouting: 1, stack.Postrouting: 3}),
+			},
+			want: syserr.ErrInvalidArgument,
+		},
+		{
+			name: "dnat in user chain from prerouting and output",
+			table: stack.Table{
+				Rules: []stack.Rule{
+					makeRule(&JumpTarget{RuleNum: 5}), // Rule 0: Prerouting -> jump to Rule 5
+					makeRule(&acceptTarget{}),         // Rule 1: Prerouting underflow
+					makeRule(&JumpTarget{RuleNum: 5}), // Rule 2: Output -> jump to Rule 5
+					makeRule(&acceptTarget{}),         // Rule 3: Output underflow
+					makeRule(&userChainTarget{}),      // Rule 4: user chain header
+					makeRule(&dnatTarget{}),           // Rule 5: user chain rule
+				},
+				BuiltinChains: makeHookEntries(map[stack.Hook]int{stack.Prerouting: 0, stack.Output: 2}),
+				Underflows:    makeHookEntries(map[stack.Hook]int{stack.Prerouting: 1, stack.Output: 3}),
+			},
+		},
+		{
+			name: "snat after dnat in user chain from prerouting",
+			table: stack.Table{
+				Rules: []stack.Rule{
+					makeRule(&JumpTarget{RuleNum: 3}), // Rule 0: Prerouting -> jump to Rule 3
+					makeRule(&acceptTarget{}),         // Rule 1: Prerouting underflow
+					makeRule(&userChainTarget{}),      // Rule 2: user chain header
+					makeRule(&dnatTarget{}),           // Rule 3: user chain rule
+					makeRule(&snatTarget{}),           // Rule 4: user chain rule
+				},
+				BuiltinChains: makeHookEntries(map[stack.Hook]int{stack.Prerouting: 0}),
+				Underflows:    makeHookEntries(map[stack.Hook]int{stack.Prerouting: 1}),
+			},
+			want: syserr.ErrInvalidArgument,
+		},
+		{
+			name: "owner on input",
+			table: stack.Table{
+				Rules: []stack.Rule{
+					makeRule(&acceptTarget{}, &OwnerMatcherV1{}), // Rule 0: Input
+					makeRule(&acceptTarget{}),                    // Rule 1: Input underflow
+				},
+				BuiltinChains: makeHookEntries(map[stack.Hook]int{stack.Input: 0}),
+				Underflows:    makeHookEntries(map[stack.Hook]int{stack.Input: 1}),
+			},
+			want: syserr.ErrInvalidArgument,
+		},
+		{
+			name: "owner revision 0 on forward",
+			table: stack.Table{
+				Rules: []stack.Rule{
+					makeRule(&acceptTarget{}, &OwnerMatcher{}), // Rule 0: Forward
+					makeRule(&acceptTarget{}),                  // Rule 1: Forward underflow
+				},
+				BuiltinChains: makeHookEntries(map[stack.Hook]int{stack.Forward: 0}),
+				Underflows:    makeHookEntries(map[stack.Hook]int{stack.Forward: 1}),
+			},
+			want: syserr.ErrInvalidArgument,
+		},
+		{
+			name: "owner on output and postrouting",
+			table: stack.Table{
+				Rules: []stack.Rule{
+					makeRule(&acceptTarget{}, &OwnerMatcherV1{}), // Rule 0: Output
+					makeRule(&acceptTarget{}),                    // Rule 1: Output underflow
+					makeRule(&acceptTarget{}, &OwnerMatcher{}),   // Rule 2: Postrouting
+					makeRule(&acceptTarget{}),                    // Rule 3: Postrouting underflow
+				},
+				BuiltinChains: makeHookEntries(map[stack.Hook]int{stack.Output: 0, stack.Postrouting: 2}),
+				Underflows:    makeHookEntries(map[stack.Hook]int{stack.Output: 1, stack.Postrouting: 3}),
+			},
+		},
+		{
+			name: "owner in user chain from prerouting",
+			table: stack.Table{
+				Rules: []stack.Rule{
+					makeRule(&JumpTarget{RuleNum: 3}),            // Rule 0: Prerouting -> jump to Rule 3
+					makeRule(&acceptTarget{}),                    // Rule 1: Prerouting underflow
+					makeRule(&userChainTarget{}),                 // Rule 2: user chain header
+					makeRule(&returnTarget{}, &OwnerMatcherV1{}), // Rule 3: user chain rule
+					makeRule(&returnTarget{}),                    // Rule 4: user chain return
+				},
+				BuiltinChains: makeHookEntries(map[stack.Hook]int{stack.Prerouting: 0}),
+				Underflows:    makeHookEntries(map[stack.Hook]int{stack.Prerouting: 1}),
+			},
+			want: syserr.ErrInvalidArgument,
+		},
+		{
+			name: "owner on a jump from input",
+			table: stack.Table{
+				Rules: []stack.Rule{
+					makeRule(&JumpTarget{RuleNum: 3}, &OwnerMatcherV1{}), // Rule 0: Input -> jump to Rule 3
+					makeRule(&acceptTarget{}),                            // Rule 1: Input underflow
+					makeRule(&userChainTarget{}),                         // Rule 2: user chain header
+					makeRule(&returnTarget{}),                            // Rule 3: user chain return
+				},
+				BuiltinChains: makeHookEntries(map[stack.Hook]int{stack.Input: 0}),
+				Underflows:    makeHookEntries(map[stack.Hook]int{stack.Input: 1}),
+			},
+			want: syserr.ErrInvalidArgument,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if err := checkTargetHooks(test.table, false); err != test.want {
+				t.Fatalf("checkTargetHooks expected %v, got %v", test.want, err)
+			}
+		})
+	}
+}
+
+func TestParseTargetTable(t *testing.T) {
+	filter := emptyIPv4Filter
+	filter.Protocol = header.TCPProtocolNumber
+	for _, test := range []struct {
+		name      string
+		target    target
+		tableName string
+		want      *syserr.Error
+	}{
+		{
+			name: "redirect in the filter table",
+			target: &redirectTarget{RedirectTarget: stack.RedirectTarget{
+				NetworkProtocol: header.IPv4ProtocolNumber,
+				Port:            9999,
+			}},
+			tableName: filterTable,
+			want:      syserr.ErrInvalidArgument,
+		},
+		{
+			name: "redirect in the nat table",
+			target: &redirectTarget{RedirectTarget: stack.RedirectTarget{
+				NetworkProtocol: header.IPv4ProtocolNumber,
+				Port:            9999,
+			}},
+			tableName: natTable,
+		},
+		{
+			name: "dnat in the filter table",
+			target: &dnatTarget{DNATTarget: stack.DNATTarget{
+				NetworkProtocol: header.IPv4ProtocolNumber,
+				Port:            9999,
+				ChangePort:      true,
+			}},
+			tableName: filterTable,
+			want:      syserr.ErrInvalidArgument,
+		},
+		{
+			name:      "snat in the raw table",
+			target:    &snatTarget{SNATTarget: stack.SNATTarget{NetworkProtocol: header.IPv4ProtocolNumber}},
+			tableName: rawTable,
+			want:      syserr.ErrInvalidArgument,
+		},
+		{
+			name:      "masquerade in the mangle table",
+			target:    &masqueradeTarget{MasqueradeTarget: stack.MasqueradeTarget{NetworkProtocol: header.IPv4ProtocolNumber}},
+			tableName: mangleTable,
+			want:      syserr.ErrInvalidArgument,
+		},
+		{
+			name:      "masquerade in the nat table",
+			target:    &masqueradeTarget{MasqueradeTarget: stack.MasqueradeTarget{NetworkProtocol: header.IPv4ProtocolNumber}},
+			tableName: natTable,
+		},
+		{
+			name: "reject in the filter table",
+			target: &rejectIPv4Target{RejectIPv4Target: stack.RejectIPv4Target{
+				RejectWith: stack.RejectIPv4WithICMPPortUnreachable,
+			}},
+			tableName: filterTable,
+		},
+		{
+			name:      "ct in the raw table",
+			target:    &ctTarget{CTTarget: stack.CTTarget{NetworkProtocol: header.IPv4ProtocolNumber}},
+			tableName: rawTable,
+		},
+		{
+			name:      "accept in the filter table",
+			target:    &acceptTarget{AcceptTarget: stack.AcceptTarget{NetworkProtocol: header.IPv4ProtocolNumber}},
+			tableName: filterTable,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if _, err := parseTarget(filter, marshalTarget(test.target), false /* ipv6 */, test.tableName); err != test.want {
+				t.Fatalf("parseTarget expected %v, got %v", test.want, err)
+			}
+		})
+	}
+}
+
+func TestModifyEntriesTableOrder(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		rules     []stack.Rule
+		tableName string
+		ipv6      bool
+	}{
+		{
+			name: "ct before an unsupported reject type in the filter table",
+			rules: []stack.Rule{
+				makeRule(&ctTarget{CTTarget: stack.CTTarget{NetworkProtocol: header.IPv4ProtocolNumber}}),
+				makeRule(&rejectIPv4Target{RejectIPv4Target: stack.RejectIPv4Target{
+					RejectWith: stack.RejectIPv4WithICMPHostUnreachable,
+				}}),
+			},
+			tableName: filterTable,
+		},
+		{
+			name: "unsupported ipv6 reject type in the nat table",
+			rules: []stack.Rule{
+				{
+					Filter: emptyIPv6Filter,
+					Target: &rejectIPv6Target{RejectIPv6Target: stack.RejectIPv6Target{
+						RejectWith: stack.RejectIPv6WithICMPAdminProhibited,
+					}},
+				},
+			},
+			tableName: natTable,
+			ipv6:      true,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var replace linux.IPTReplace
+			copy(replace.Name[:], test.tableName)
+			replace.NumEntries = uint32(len(test.rules))
+			stk := stack.New(stack.Options{})
+			var table stack.Table
+			var targets map[int][]byte
+			var err *syserr.Error
+			if test.ipv6 {
+				_, targets, err = modifyEntries6(nil /* mapper */, nil /* stk */, marshalEntries6(test.rules), &replace, &table)
+			} else {
+				_, targets, err = modifyEntries4(nil /* mapper */, nil /* stk */, marshalEntries4(test.rules), &replace, &table)
+			}
+			if err == nil {
+				err = parseTargets(stk, table.Rules, targets, test.ipv6, test.tableName)
+			}
+			if err != syserr.ErrInvalidArgument {
+				t.Fatalf("parseTargets expected %v, got %v", syserr.ErrInvalidArgument, err)
+			}
+		})
+	}
+}
+
+func TestModifyEntriesShortTarget(t *testing.T) {
+	entry := linux.IPTEntry{
+		TargetOffset: linux.SizeOfIPTEntry,
+		NextOffset:   linux.SizeOfIPTEntry + 8,
+	}
+	replace := linux.IPTReplace{NumEntries: 1}
+	var table stack.Table
+	if _, _, err := modifyEntries4(nil /* mapper */, nil /* stk */, append(marshal.Marshal(&entry), make([]byte, 8)...), &replace, &table); err != syserr.ErrInvalidArgument {
+		t.Fatalf("modifyEntries4 expected %v, got %v", syserr.ErrInvalidArgument, err)
+	}
+}
+
+func TestParseTargetsRejectHandler(t *testing.T) {
+	stk := stack.New(stack.Options{
+		NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+	})
+	for _, test := range []struct {
+		name   string
+		target target
+		ipv6   bool
+	}{
+		{
+			name: "ipv4 reject",
+			target: &rejectIPv4Target{RejectIPv4Target: stack.RejectIPv4Target{
+				RejectWith: stack.RejectIPv4WithICMPPortUnreachable,
+			}},
+		},
+		{
+			name: "ipv6 reject",
+			target: &rejectIPv6Target{RejectIPv6Target: stack.RejectIPv6Target{
+				RejectWith: stack.RejectIPv6WithICMPPortUnreachable,
+			}},
+			ipv6: true,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			filter := emptyIPv4Filter
+			if test.ipv6 {
+				filter = emptyIPv6Filter
+			}
+			rules := []stack.Rule{
+				{Filter: filter, Target: &acceptTarget{AcceptTarget: stack.AcceptTarget{NetworkProtocol: filter.NetworkProtocol()}}},
+				{Filter: filter},
+			}
+			if err := parseTargets(stk, rules, map[int][]byte{1: marshalTarget(test.target)}, test.ipv6, filterTable); err != nil {
+				t.Fatalf("parseTargets failed: %v", err)
+			}
+			switch target := rules[1].Target.(type) {
+			case *rejectIPv4Target:
+				if target.Handler == nil {
+					t.Fatalf("parseTargets left %T without a handler", target)
+				}
+			case *rejectIPv6Target:
+				if target.Handler == nil {
+					t.Fatalf("parseTargets left %T without a handler", target)
+				}
+			default:
+				t.Fatalf("parseTargets returned %T", target)
+			}
+		})
+	}
+}
+
+func TestSetEntriesParsesTargets(t *testing.T) {
+	filter := emptyIPv4Filter
+	filter.Protocol = header.TCPProtocolNumber
+	accept := &acceptTarget{AcceptTarget: stack.AcceptTarget{NetworkProtocol: header.IPv4ProtocolNumber}}
+	table := stack.Table{
+		Rules: []stack.Rule{
+			makeRule(accept),
+			makeRule(accept),
+			{
+				Filter: filter,
+				Target: &redirectTarget{RedirectTarget: stack.RedirectTarget{
+					NetworkProtocol: header.IPv4ProtocolNumber,
+					Port:            9999,
+				}},
+			},
+			makeRule(accept),
+			makeRule(accept),
+		},
+		BuiltinChains: makeHookEntries(map[stack.Hook]int{stack.Prerouting: 0, stack.Input: 1, stack.Output: 2, stack.Postrouting: 4}),
+		Underflows:    makeHookEntries(map[stack.Hook]int{stack.Prerouting: 0, stack.Input: 1, stack.Output: 3, stack.Postrouting: 4}),
+	}
+	stk := stack.New(stack.Options{})
+	if err := SetEntries(nil /* mapper */, stk, marshalReplace(table, natTable, false /* ipv6 */), false /* ipv6 */); err != nil {
+		t.Fatalf("SetEntries failed: %v", err)
+	}
+	target := stk.IPTables().GetTable(stack.NATID, false /* ipv6 */).Rules[2].Target
+	if _, ok := target.(*redirectTarget); !ok {
+		t.Fatalf("SetEntries installed %T, want *redirectTarget", target)
+	}
+}
+
+func TestSetEntriesTargetHooks(t *testing.T) {
+	filter := emptyIPv4Filter
+	filter.Protocol = header.TCPProtocolNumber
+	accept := &acceptTarget{AcceptTarget: stack.AcceptTarget{NetworkProtocol: header.IPv4ProtocolNumber}}
+	table := stack.Table{
+		Rules: []stack.Rule{
+			makeRule(accept),
+			makeRule(accept),
+			makeRule(accept),
+			{
+				Filter: filter,
+				Target: &redirectTarget{RedirectTarget: stack.RedirectTarget{
+					NetworkProtocol: header.IPv4ProtocolNumber,
+					Port:            9999,
+				}},
+			},
+			makeRule(accept),
+		},
+		BuiltinChains: makeHookEntries(map[stack.Hook]int{stack.Prerouting: 0, stack.Input: 1, stack.Output: 2, stack.Postrouting: 3}),
+		Underflows:    makeHookEntries(map[stack.Hook]int{stack.Prerouting: 0, stack.Input: 1, stack.Output: 2, stack.Postrouting: 4}),
+	}
+	if err := SetEntries(nil /* mapper */, stack.New(stack.Options{}), marshalReplace(table, natTable, false /* ipv6 */), false /* ipv6 */); err != syserr.ErrInvalidArgument {
+		t.Fatalf("SetEntries expected %v, got %v", syserr.ErrInvalidArgument, err)
+	}
+}
+
+func TestSetEntriesLoopOrder(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		target stack.Target
+		ipv6   bool
+		tcp    bool
+	}{
+		{
+			name: "unsupported reject type",
+			target: &rejectIPv4Target{RejectIPv4Target: stack.RejectIPv4Target{
+				RejectWith: stack.RejectIPv4WithICMPHostUnreachable,
+			}},
+			tcp: true,
+		},
+		{
+			name: "unsupported reject type with no protocol",
+			target: &rejectIPv4Target{RejectIPv4Target: stack.RejectIPv4Target{
+				RejectWith: stack.RejectIPv4WithICMPHostUnreachable,
+			}},
+		},
+		{
+			name: "unsupported ipv6 reject type",
+			target: &rejectIPv6Target{RejectIPv6Target: stack.RejectIPv6Target{
+				RejectWith: stack.RejectIPv6WithICMPAdminProhibited,
+			}},
+			ipv6: true,
+			tcp:  true,
+		},
+		{
+			name: "unsupported ipv6 reject type with no protocol",
+			target: &rejectIPv6Target{RejectIPv6Target: stack.RejectIPv6Target{
+				RejectWith: stack.RejectIPv6WithICMPAdminProhibited,
+			}},
+			ipv6: true,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			filter := emptyIPv4Filter
+			if test.ipv6 {
+				filter = emptyIPv6Filter
+			}
+			netProto := filter.NetworkProtocol()
+			var rules []stack.Rule
+			for _, target := range []stack.Target{
+				&acceptTarget{AcceptTarget: stack.AcceptTarget{NetworkProtocol: netProto}},
+				&acceptTarget{AcceptTarget: stack.AcceptTarget{NetworkProtocol: netProto}},
+				test.target,
+				&JumpTarget{RuleNum: 6, NetworkProtocol: netProto},
+				&acceptTarget{AcceptTarget: stack.AcceptTarget{NetworkProtocol: netProto}},
+				&userChainTarget{UserChainTarget: stack.UserChainTarget{Name: "a", NetworkProtocol: netProto}},
+				&JumpTarget{RuleNum: 9, NetworkProtocol: netProto},
+				&returnTarget{ReturnTarget: stack.ReturnTarget{NetworkProtocol: netProto}},
+				&userChainTarget{UserChainTarget: stack.UserChainTarget{Name: "b", NetworkProtocol: netProto}},
+				&JumpTarget{RuleNum: 6, NetworkProtocol: netProto},
+				&returnTarget{ReturnTarget: stack.ReturnTarget{NetworkProtocol: netProto}},
+			} {
+				rules = append(rules, stack.Rule{Filter: filter, Target: target})
+			}
+			if test.tcp {
+				rules[2].Filter.Protocol = header.TCPProtocolNumber
+				rules[2].Filter.CheckProtocol = true
+			}
+			table := stack.Table{
+				Rules:         rules,
+				BuiltinChains: makeHookEntries(map[stack.Hook]int{stack.Input: 0, stack.Forward: 1, stack.Output: 2}),
+				Underflows:    makeHookEntries(map[stack.Hook]int{stack.Input: 0, stack.Forward: 1, stack.Output: 4}),
+			}
+			if err := SetEntries(nil /* mapper */, stack.New(stack.Options{}), marshalReplace(table, filterTable, test.ipv6), test.ipv6); err != syserr.ErrLinkLoop {
+				t.Fatalf("SetEntries expected %v, got %v", syserr.ErrLinkLoop, err)
+			}
+		})
+	}
+}
+
+type testIDMapper struct{}
+
+// MapToKUID implements IDMapper.MapToKUID.
+func (testIDMapper) MapToKUID(uid auth.UID) auth.KUID { return auth.KUID(uid) }
+
+// MapToKGID implements IDMapper.MapToKGID.
+func (testIDMapper) MapToKGID(gid auth.GID) auth.KGID { return auth.KGID(gid) }
+
+type testPacketOwner struct{ uid, gid uint32 }
+
+// KUID implements tcpip.PacketOwner.KUID.
+func (o testPacketOwner) KUID() uint32 { return o.uid }
+
+// KGID implements tcpip.PacketOwner.KGID.
+func (o testPacketOwner) KGID() uint32 { return o.gid }
+
+func TestOwnerMatcherV1Match(t *testing.T) {
+	const uid, gid = 4242, 4343
+	type packet int
+	const (
+		forwarded packet = iota
+		noOwner
+		ownerMatches
+		ownerDiffers
+	)
+	for _, test := range []struct {
+		name   string
+		match  uint8
+		invert uint8
+		pkt    packet
+		want   bool
+	}{
+		{name: "--socket-exists, forwarded", match: linux.XT_OWNER_SOCKET, pkt: forwarded, want: false},
+		{name: "--socket-exists, no owner", match: linux.XT_OWNER_SOCKET, pkt: noOwner, want: true},
+		{name: "--socket-exists, socket", match: linux.XT_OWNER_SOCKET, pkt: ownerDiffers, want: true},
+		{name: "! --socket-exists, forwarded", match: linux.XT_OWNER_SOCKET, invert: linux.XT_OWNER_SOCKET, pkt: forwarded, want: true},
+		{name: "! --socket-exists, no owner", match: linux.XT_OWNER_SOCKET, invert: linux.XT_OWNER_SOCKET, pkt: noOwner, want: false},
+		{name: "! --socket-exists, socket", match: linux.XT_OWNER_SOCKET, invert: linux.XT_OWNER_SOCKET, pkt: ownerMatches, want: false},
+		{name: "--uid-owner, forwarded", match: linux.XT_OWNER_UID, pkt: forwarded, want: false},
+		{name: "--uid-owner, no owner", match: linux.XT_OWNER_UID, pkt: noOwner, want: false},
+		{name: "--uid-owner, matching socket", match: linux.XT_OWNER_UID, pkt: ownerMatches, want: true},
+		{name: "--uid-owner, other socket", match: linux.XT_OWNER_UID, pkt: ownerDiffers, want: false},
+		{name: "! --uid-owner, no owner", match: linux.XT_OWNER_UID, invert: linux.XT_OWNER_UID, pkt: noOwner, want: true},
+		{name: "! --uid-owner, other socket", match: linux.XT_OWNER_UID, invert: linux.XT_OWNER_UID, pkt: ownerDiffers, want: true},
+		{name: "--gid-owner, no owner", match: linux.XT_OWNER_GID, pkt: noOwner, want: false},
+		{name: "! --gid-owner, matching socket", match: linux.XT_OWNER_GID, invert: linux.XT_OWNER_GID, pkt: ownerMatches, want: false},
+		{name: "--socket-exists --uid-owner, no owner", match: linux.XT_OWNER_SOCKET | linux.XT_OWNER_UID, pkt: noOwner, want: false},
+		{name: "--socket-exists --uid-owner, matching socket", match: linux.XT_OWNER_SOCKET | linux.XT_OWNER_UID, pkt: ownerMatches, want: true},
+		{name: "! --socket-exists ! --uid-owner, other socket", match: linux.XT_OWNER_SOCKET | linux.XT_OWNER_UID, invert: linux.XT_OWNER_SOCKET | linux.XT_OWNER_UID, pkt: ownerDiffers, want: false},
+		{name: "--socket-exists --uid-owner, other socket", match: linux.XT_OWNER_SOCKET | linux.XT_OWNER_UID, pkt: ownerDiffers, want: false},
+		{name: "! --socket-exists --uid-owner, forwarded", match: linux.XT_OWNER_SOCKET | linux.XT_OWNER_UID, invert: linux.XT_OWNER_SOCKET, pkt: forwarded, want: false},
+	} {
+		for _, hook := range []stack.Hook{stack.Output, stack.Postrouting} {
+			if test.pkt == forwarded && hook == stack.Output {
+				continue
+			}
+			t.Run(fmt.Sprintf("%s, %v", test.name, hook), func(t *testing.T) {
+				info := linux.XTOwnerMatchInfo{
+					UIDMin: uid, UIDMax: uid,
+					GIDMin: gid, GIDMax: gid,
+					Match: test.match, Invert: test.invert,
+				}
+				matchers, err := parseMatchers(testIDMapper{}, nil, emptyIPv4Filter, testEntryMatch(matcherNameOwner, 1, &info))
+				if err != nil {
+					t.Fatalf("parseMatchers(%+v) failed: %v", info, err)
+				}
+				pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{IsForwardedPacket: test.pkt == forwarded})
+				defer pkt.DecRef()
+				switch test.pkt {
+				case ownerMatches:
+					pkt.Owner = testPacketOwner{uid: uid, gid: gid}
+				case ownerDiffers:
+					pkt.Owner = testPacketOwner{uid: uid + 1, gid: gid + 1}
+				}
+				if got, hotdrop := matchers[0].Match(hook, pkt, "", ""); got != test.want || hotdrop {
+					t.Errorf("Match() = (%t, hotdrop %t), want (%t, hotdrop false)", got, hotdrop, test.want)
+				}
+			})
+		}
+	}
+}
+
+func TestOwnerMatcherHooks(t *testing.T) {
+	const uid = 4242
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{})
+	defer pkt.DecRef()
+	pkt.Owner = testPacketOwner{uid: uid}
+	for _, matcher := range []stack.Matcher{
+		&OwnerMatcher{uid: uid, matchUID: true},
+		&OwnerMatcherV1{uid: uid, match: linux.XT_OWNER_UID},
+	} {
+		for hook := stack.Hook(0); hook < stack.NumHooks; hook++ {
+			supported := hook == stack.Output || hook == stack.Postrouting
+			if got, hotdrop := matcher.Match(hook, pkt, "", ""); got != supported || hotdrop == supported {
+				t.Errorf("%T.Match(%v) = (%t, hotdrop %t), want (%t, hotdrop %t)", matcher, hook, got, hotdrop, supported, !supported)
+			}
+		}
+	}
+}
+
+func testEntryMatch(name string, revision uint8, data marshal.Marshallable) []byte {
+	buf := marshalEntryMatch(name, marshal.Marshal(data))
+	var entry linux.XTEntryMatch
+	entry.UnmarshalUnsafe(buf)
+	entry.Revision = revision
+	entry.MarshalUnsafe(buf)
+	return buf
+}
+
+func TestMatchRoundTrip(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		buf  []byte
+	}{
+		{
+			name: "owner --socket-exists",
+			buf:  testEntryMatch(matcherNameOwner, 1, &linux.XTOwnerMatchInfo{Match: linux.XT_OWNER_SOCKET}),
+		},
+		{
+			name: "owner ! --socket-exists --uid-owner ! --gid-owner",
+			buf: testEntryMatch(matcherNameOwner, 1, &linux.XTOwnerMatchInfo{
+				UIDMin: 4242, UIDMax: 4242,
+				GIDMin: 4343, GIDMax: 4343,
+				Match:  linux.XT_OWNER_SOCKET | linux.XT_OWNER_UID | linux.XT_OWNER_GID,
+				Invert: linux.XT_OWNER_SOCKET | linux.XT_OWNER_GID,
+			}),
+		},
+		{
+			name: "mark",
+			buf:  testEntryMatch(matcherNameMark, markRevision, &linux.XTMarkMtinfo1{Mark: 1, Mask: 0xffffffff}),
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			matchers, err := parseMatchers(testIDMapper{}, nil, emptyIPv4Filter, test.buf)
+			if err != nil {
+				t.Fatalf("parseMatchers(%x) failed: %v", test.buf, err)
+			}
+			if got := marshalMatcher(matchers[0]); !bytes.Equal(got, test.buf) {
+				t.Errorf("marshalMatcher(parseMatchers(%x)) = %x", test.buf, got)
+			}
+		})
+	}
+}
+
+func TestOwnerMatchUnsupportedFlags(t *testing.T) {
+	for _, info := range []linux.XTOwnerMatchInfo{
+		{UIDMin: 4242, UIDMax: 4242, Match: linux.XT_OWNER_UID | 1<<4},
+		{GIDMin: 4343, GIDMax: 4343, Match: linux.XT_OWNER_GID | linux.XT_OWNER_SUPPL_GROUPS},
+	} {
+		if _, err := parseMatchers(testIDMapper{}, nil, emptyIPv4Filter, testEntryMatch(matcherNameOwner, 1, &info)); err == nil {
+			t.Errorf("parseMatchers(%+v) succeeded, want an error", info)
+		}
 	}
 }

@@ -21,13 +21,19 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iterator>
+#include <limits>
 
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "test/syscalls/linux/unix_domain_socket_test_util.h"
 #include "test/util/capability_util.h"
 #include "test/util/file_descriptor.h"
+#include "test/util/posix_error.h"
 #include "test/util/socket_util.h"
 #include "test/util/test_util.h"
 
@@ -109,7 +115,7 @@ void RawSocketICMPTest::TearDown() {
 }
 
 TEST_F(RawSocketICMPTest, IPv6ChecksumNotSupported) {
-  int v;
+  int v = 0;
   EXPECT_THAT(setsockopt(s_, SOL_IPV6, IPV6_CHECKSUM, &v, sizeof(v)),
               SyscallFailsWithErrno(ENOPROTOOPT));
   socklen_t len = sizeof(v);
@@ -240,7 +246,7 @@ TEST_F(RawSocketICMPTest, RawAndPingSockets) {
   // So we only run the test with gVisor and not hostinet, and even then require
   // CAP_NET_RAW.
   // See https://lwn.net/Articles/443051/
-  SKIP_IF(!IsRunningOnGvisor() || IsRunningWithHostinet() ||
+  SKIP_IF(GvisorPlatform() == Platform::kNative || IsRunningWithHostinet() ||
           ASSERT_NO_ERRNO_AND_VALUE(
               HaveRawIPSocketCapability(AF_INET, IPPROTO_ICMP)));
 
@@ -296,7 +302,7 @@ TEST_F(RawSocketICMPTest, ShortEchoRawAndPingSockets) {
   // So we only run the test with gVisor and not hostinet, and even then require
   // CAP_NET_RAW.
   // See https://lwn.net/Articles/443051/
-  SKIP_IF(!IsRunningOnGvisor() || IsRunningWithHostinet() ||
+  SKIP_IF(GvisorPlatform() == Platform::kNative || IsRunningWithHostinet() ||
           ASSERT_NO_ERRNO_AND_VALUE(
               HaveRawIPSocketCapability(AF_INET, IPPROTO_ICMP)));
 
@@ -343,7 +349,7 @@ TEST_F(RawSocketICMPTest, ShortEchoReplyRawAndPingSockets) {
   // So we only run the test with gVisor and not hostinet, and even then require
   // CAP_NET_RAW.
   // See https://lwn.net/Articles/443051/
-  SKIP_IF(!IsRunningOnGvisor() || IsRunningWithHostinet() ||
+  SKIP_IF(GvisorPlatform() == Platform::kNative || IsRunningWithHostinet() ||
           ASSERT_NO_ERRNO_AND_VALUE(
               HaveRawIPSocketCapability(AF_INET, IPPROTO_ICMP)));
 

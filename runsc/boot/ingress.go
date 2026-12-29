@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"time"
 
@@ -28,6 +29,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/runsc/boot/ingress"
+	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/config"
 )
 
@@ -36,18 +38,7 @@ const ingressDialTimeout = 5 * time.Second
 // ValidateIngressFD checks whether the selected network supports ingress.
 // A nil descriptor disables ingress; descriptor zero is a valid donation.
 func ValidateIngressFD(conf *config.Config, ingressFD *int) error {
-	if ingressFD == nil {
-		return nil
-	}
-	if *ingressFD < 0 {
-		return fmt.Errorf("invalid ingress FD %d", *ingressFD)
-	}
-	switch conf.Network {
-	case config.NetworkSandbox, config.NetworkNone:
-		return nil
-	default:
-		return fmt.Errorf("--ingress-fd requires network=sandbox or network=none; %s networking has no sandbox netstack to dial", conf.Network)
-	}
+	return sentryapi.ValidateIngressFD(conf, ingressFD)
 }
 
 // newIngressRelay consumes donatedFD. currentKernel must return the Loader's
@@ -85,10 +76,10 @@ func ingressNetstackDialer(currentKernel func() *kernel.Kernel) ingress.Dialer {
 		if !ok {
 			return nil, fmt.Errorf("ingress: no sandbox netstack")
 		}
-		addr := tcpip.AddrFrom16(target)
+		addr := netip.AddrFrom16(target).Unmap()
 		network := ipv6.ProtocolNumber
-		if v4 := addr.To4(); v4.Len() == 4 {
-			addr, network = v4, ipv4.ProtocolNumber
+		if addr.Is4() {
+			network = ipv4.ProtocolNumber
 		}
 		ctx, cancel := context.WithTimeout(ctx, ingressDialTimeout)
 		defer cancel()

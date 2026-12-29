@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -33,31 +34,30 @@ import (
 	"testing"
 	"time"
 
+	"github.com/creack/pty"
 	"github.com/moby/sys/capability"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
-	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/hostos"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/seccheck"
-	"gvisor.dev/gvisor/pkg/state/pretty"
 	"gvisor.dev/gvisor/pkg/state/statefile"
 	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/runsc/specutils"
 	"gvisor.dev/gvisor/test/runner/gtest"
 	"gvisor.dev/gvisor/test/trace/config"
 	"gvisor.dev/gvisor/test/uds"
-
-	"github.com/creack/pty"
 )
 
 var (
 	debug              = flag.Bool("debug", false, "enable debug logs")
+	hostNofile         = flag.Uint64("host-nofile", 0, "minimum host descriptor limit required by the test (zero preserves the inherited limit)")
 	oneSandbox         = flag.Bool("one-sandbox", false, "run all test cases in one sandbox")
 	strace             = flag.Bool("strace", false, "enable strace logs")
 	platform           = flag.String("platform", "ptrace", "platform to run on")
 	platformSupport    = flag.String("platform-support", "", "String passed to the test as GVISOR_PLATFORM_SUPPORT environment variable. Used to determine which syscall tests are expected to work with the current platform.")
 	network            = flag.String("network", "none", "network stack to run on (sandbox, host, none)")
+	limitPorts         = flag.Bool("limit-ephemeral-ports", false, "constrain the private network namespace's ephemeral port range for exhaustion tests")
 	useTmpfs           = flag.Bool("use-tmpfs", false, "mounts tmpfs for /tmp")
 	fusefs             = flag.Bool("fusefs", false, "mounts a fusefs for /tmp")
 	fileAccess         = flag.String("file-access", "exclusive", "mounts root in exclusive or shared mode")
@@ -70,13 +70,14 @@ var (
 	addHostUDS       = flag.Bool("add-host-uds", false, "expose a tree of UDS to test communication with the host")
 	addHostConnector = flag.Bool("add-host-connector", false, "create goroutines that connect to bound UDS that will be created by sandbox")
 	addHostFIFO      = flag.Bool("add-host-fifo", false, "expose a tree of FIFO to test communication with the host")
+	addHostRandom    = flag.Bool("add-host-random", false, "bind the host /dev/random at its usual path")
 	addHostTTY       = flag.Bool("add-host-tty", false, "expose the host's TTY at /dev/tty")
+	addHostVFIO      = flag.Bool("add-host-vfio", false, "expose the VFIO group named by TEST_VFIO_GROUP")
 	ioUring          = flag.Bool("iouring", false, "Enables IO_URING API for asynchronous I/O")
 	leakCheck        = flag.Bool("leak-check", false, "check for reference leaks")
 	waitForPid       = flag.Duration("delay-for-debugger", 0, "Print out the sandbox PID and wait for the specified duration to start the test. This is useful for attaching a debugger to the runsc-sandbox process.")
 	save             = flag.Bool("save", false, "enables save restore")
 	saveResume       = flag.Bool("save-resume", false, "enables save resume")
-	netstackSR       = flag.Bool("netstack-sr", false, "enables netstack s/r")
 	nftables         = flag.Bool("nftables", false, "enables nftables")
 	kvmUseCPUNums    = flag.Bool("kvm-use-cpu-nums", false, "use cpu numbers in kvm platform")
 	inSandboxCgroup  = flag.String("in-sandbox-cgroup", "v1", "cgroup setup to use inside the sandbox (v1 or v2)")
@@ -95,9 +96,6 @@ const (
 	// hostPTYHostFD is the FD number on the host that is passed to the sandbox.
 	// FDs passed via ExtraFiles start at 3.
 	hostPTYHostFD = 3
-
-	// uniqueXMLSuffix is the suffix for individual per-testcase XML outputs.
-	uniqueXMLSuffix = ".unique.xml"
 )
 
 // getSetupContainerPath returns the path to the setup_container binary.
@@ -110,6 +108,33 @@ func getSetupContainerPath() string {
 		fatalf("cannot find setup_container: %v", err)
 	}
 	return setupContainer
+}
+
+func runscCommand(args ...string) *exec.Cmd {
+	cmd := exec.Command(specutils.ExePath, args...)
+	cmd.Env = append(os.Environ(), "GOMAXPROCS=2")
+	if *save {
+		// In a race build, each multithreaded Go process sleeps for
+		// atexit_sleep_ms (1000 by default) before it exits successfully, and
+		// each save/restore cycle ends several processes. Inherited settings
+		// come last, so they take precedence.
+		gorace := "atexit_sleep_ms=0"
+		if inherited, ok := os.LookupEnv("GORACE"); ok {
+			gorace += " " + inherited
+		}
+		cmd.Env = append(cmd.Env, "GORACE="+gorace)
+	}
+	return cmd
+}
+
+// wrapInSetupContainer configures the already-owned namespaces before exec.
+func wrapInSetupContainer(cmd *exec.Cmd) {
+	cmd.Path = getSetupContainerPath()
+	args := []string{cmd.Path}
+	if *limitPorts {
+		args = append(args, "--limit-ephemeral-ports")
+	}
+	cmd.Args = append(args, cmd.Args...)
 }
 
 func removeShardAndXMLEnvVars(env []string, tc *gtest.TestCase) []string {
@@ -126,7 +151,7 @@ func removeShardAndXMLEnvVars(env []string, tc *gtest.TestCase) []string {
 		// Provide a dynamically generated, unique output file path for each test case execution
 		// so their individual C++ metadata and results are preserved. They will be collated later.
 		if origXML, ok := unix.Getenv("XML_OUTPUT_FILE"); ok && len(origXML) > 0 {
-			safeName := strings.ReplaceAll(tc.Name, "/", "_")
+			safeName := url.PathEscape(tc.FullName())
 			env = append(env, fmt.Sprintf("XML_OUTPUT_FILE=%s.%s%s", origXML, safeName, uniqueXMLSuffix))
 		}
 	}
@@ -244,9 +269,7 @@ func runTestCaseNative(testBin string, tc *gtest.TestCase, args []string, t *tes
 	}
 
 	if *container || (cmd.SysProcAttr.Cloneflags&unix.CLONE_NEWNET != 0) {
-		// setup_container takes in its target argv as positional arguments.
-		cmd.Path = getSetupContainerPath()
-		cmd.Args = append([]string{cmd.Path}, cmd.Args...)
+		wrapInSetupContainer(cmd)
 		cmd.SysProcAttr.Cloneflags |= unix.CLONE_NEWUSER | unix.CLONE_NEWNET | unix.CLONE_NEWIPC | unix.CLONE_NEWUTS | unix.CLONE_NEWNS
 		// Set current user/group as root inside the namespace.
 		cmd.SysProcAttr.UidMappings = []syscall.SysProcIDMap{
@@ -263,8 +286,7 @@ func runTestCaseNative(testBin string, tc *gtest.TestCase, args []string, t *tes
 	}
 
 	if err := cmd.Run(); err != nil {
-		ws := err.(*exec.ExitError).Sys().(syscall.WaitStatus)
-		t.Errorf("test %q exited with status %d, want 0", tc.FullName(), ws.ExitStatus())
+		t.Errorf("test %q failed: %v", tc.FullName(), err)
 	}
 }
 
@@ -292,37 +314,41 @@ func printOne(dir string, file string, html bool, postfix string) {
 	if err != nil {
 		return
 	}
-	r, m, err := statefile.NewReader(f, nil)
+	m, err := statefile.MetadataUnsafe(f)
+	f.Close()
 	if err != nil {
 		return
 	}
-	defer r.Close()
-	w, err := os.Create(dir + postfix)
+	outPath := dir + postfix
+	w, err := os.Create(outPath)
 	if err != nil {
 		return
 	}
-	defer w.Close()
-
-	cu := cleanup.Make(func() {
-		os.Remove(dir + postfix)
-	})
-	defer cu.Clean()
-	if html {
-		// Print just the HTML stream.
-		if err := pretty.PrintHTML(w, r); err != nil {
-			return
-		}
-	} else {
+	if !html {
 		// Print the metadata first.
 		if _, err := fmt.Fprintf(w, "%v\n", m); err != nil {
-			return
-		}
-		// Then print the rest of the text.
-		if err := pretty.PrintText(w, r); err != nil {
+			w.Close()
+			os.Remove(outPath)
 			return
 		}
 	}
-	cu.Release()
+	args := []string{"statefile"}
+	if html {
+		args = append(args, "-html")
+	}
+	args = append(args, "--", file)
+	var stderr bytes.Buffer
+	cmd := runscCommand(args...)
+	cmd.Stdout = w
+	cmd.Stderr = &stderr
+	err = cmd.Run()
+	closeErr := w.Close()
+	if err != nil || closeErr != nil {
+		if err != nil {
+			log.Warningf("Failed to print statefile %s: %v (%s)", file, err, bytes.TrimSpace(stderr.Bytes()))
+		}
+		os.Remove(outPath)
+	}
 }
 
 func prepareSave(args []string, undeclaredOutputsDir string, index int) ([]string, string, error) {
@@ -339,7 +365,7 @@ func prepareSave(args []string, undeclaredOutputsDir string, index int) ([]strin
 func deleteSandbox(args []string, id string) error {
 	deleteArgs := append(args, "delete", "-force=true", id)
 	log.Infof("Executing: %v", append([]string{specutils.ExePath}, deleteArgs...))
-	deleteCmd := exec.Command(specutils.ExePath, deleteArgs...)
+	deleteCmd := runscCommand(deleteArgs...)
 	if err := deleteCmd.Run(); err != nil {
 		return fmt.Errorf("delete error: %v", err)
 	}
@@ -352,7 +378,8 @@ func deleteSandbox(args []string, id string) error {
 //
 // Returns an error if the sandboxed application exits non-zero.
 func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
-	var hostTTYFile *os.File
+	var extraFiles []*os.File
+	var passFDArgs []string
 
 	if *addHostTTY {
 		ptmx, pts, err := pty.Open()
@@ -361,8 +388,36 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 		}
 		defer ptmx.Close()
 		defer pts.Close()
-		hostTTYFile = pts
+		extraFiles = append(extraFiles, pts)
+		passFDArgs = append(passFDArgs, fmt.Sprintf("--pass-fd=%d:%d", hostPTYHostFD, hostPTYGuestFD))
 		spec.Process.Env = append(spec.Process.Env, fmt.Sprintf("TEST_HOST_PTY_FD=%d", hostPTYGuestFD))
+	}
+
+	if *overlay {
+		for _, kv := range spec.Process.Env {
+			xmlPath, ok := strings.CutPrefix(kv, "XML_OUTPUT_FILE=")
+			if !ok || xmlPath == "" {
+				continue
+			}
+			// Opening the report on the host keeps its writes out of the
+			// overlay. Keep it open across every checkpoint/restore, and let
+			// GTest reopen it through procfs when writing its final report.
+			xmlFile, err := os.Create(xmlPath)
+			if err != nil {
+				return fmt.Errorf("creating XML report: %w", err)
+			}
+			defer xmlFile.Close()
+			// Use the first guest descriptor after stdio, before tests allocate
+			// their own descriptors (including close_range test ranges).
+			const xmlGuestFD = 3
+			passFDArgs = append(passFDArgs, fmt.Sprintf("--pass-fd=%d:%d", 3+len(extraFiles), xmlGuestFD))
+			extraFiles = append(extraFiles, xmlFile)
+			spec.Process.Env = filterEnv(spec.Process.Env, []string{"XML_OUTPUT_FILE", "GTEST_OUTPUT", "GUNIT_OUTPUT"})
+			spec.Process.Env = append(spec.Process.Env,
+				fmt.Sprintf("XML_OUTPUT_FILE=/proc/self/fd/%d", xmlGuestFD),
+				fmt.Sprintf("GTEST_OUTPUT=xml:/proc/self/fd/%d", xmlGuestFD))
+			break
+		}
 	}
 
 	bundleDir, cleanup, err := testutil.SetupBundleDir(spec)
@@ -390,6 +445,7 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 		"-allow-packet-socket-write=true",
 		fmt.Sprintf("-panic-signal=%d", unix.SIGTERM),
 		fmt.Sprintf("-iouring=%t", *ioUring),
+		"-landlock=enabled",
 		"-watchdog-action=panic",
 		"-platform", *platform,
 		"-file-access", *fileAccess,
@@ -404,7 +460,24 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 		args = append(args, "-net-raw")
 	}
 	if *overlay {
-		args = append(args, "-overlay2=all:dir=/tmp")
+		// Writable backing files on the gofer's root mount can prevent its
+		// read-only remount. Keep them on the test scratch mount.
+		dir := testutil.TmpDir()
+		if strings.ContainsAny(dir, ":,") {
+			// The overlay2 flag reserves ':' and ','. Give scratch a path
+			// that the flag can represent without changing the backing mount.
+			aliasDir, err := os.MkdirTemp("/tmp", "overlay-")
+			if err != nil {
+				return err
+			}
+			defer os.RemoveAll(aliasDir)
+			alias := filepath.Join(aliasDir, "scratch")
+			if err := os.Symlink(dir, alias); err != nil {
+				return err
+			}
+			dir = alias
+		}
+		args = append(args, "-overlay2=all:dir="+dir)
 	} else {
 		args = append(args, "-overlay2=none")
 	}
@@ -422,6 +495,9 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 	}
 	if *addHostFIFO {
 		args = append(args, "-host-fifo=open")
+	}
+	if *addHostRandom {
+		args = append(args, "-character-device-policy=passthrough")
 	}
 	if *leakCheck {
 		args = append(args, "-ref-leak-mode=log-names")
@@ -485,9 +561,6 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 
 		// Create the state file.
 		if *save || *saveResume {
-			if *netstackSR {
-				args = append(args, "--save-restore-netstack=true")
-			}
 			saveArgs = args
 			args, currentSaveDir, err = prepareSave(args, undeclaredOutputsDir, 0)
 			if err != nil {
@@ -524,17 +597,17 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 	var cmdArgs []string
 	if *waitForPid != 0 {
 		createArgs := append(args, "create")
-		if hostTTYFile != nil {
-			createArgs = append(createArgs, fmt.Sprintf("--pass-fd=%d:%d", hostPTYHostFD, hostPTYGuestFD))
-		}
+		createArgs = append(createArgs, passFDArgs...)
 		createArgs = append(createArgs, "-pid-file", filepath.Join(testLogDir, "pid"), "--bundle", bundleDir, id)
 		defer os.Remove(filepath.Join(testLogDir, "pid"))
 		log.Infof("Executing: %v", append([]string{specutils.ExePath}, createArgs...))
-		createCmd := exec.Command(specutils.ExePath, createArgs...)
-		if hostTTYFile != nil {
-			createCmd.ExtraFiles = append(createCmd.ExtraFiles, hostTTYFile)
-		}
+		createCmd := runscCommand(createArgs...)
+		createCmd.ExtraFiles = extraFiles
 		createCmd.SysProcAttr = sysProcAttr
+		if *limitPorts {
+			createCmd.SysProcAttr.Cloneflags |= unix.CLONE_NEWNET
+			wrapInSetupContainer(createCmd)
+		}
 		createCmd.Stdout = os.Stdout
 		createCmd.Stderr = os.Stderr
 		if err := createCmd.Run(); err != nil {
@@ -568,21 +641,18 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 		cmdArgs = append(args, "start", id)
 	} else {
 		cmdArgs = append(args, "run")
-		if hostTTYFile != nil {
-			cmdArgs = append(cmdArgs, fmt.Sprintf("--pass-fd=%d:%d", hostPTYHostFD, hostPTYGuestFD))
-		}
+		cmdArgs = append(cmdArgs, passFDArgs...)
 		cmdArgs = append(cmdArgs, "--bundle", bundleDir, id)
 	}
 	log.Infof("Executing: %v", append([]string{specutils.ExePath}, cmdArgs...))
-	cmd := exec.Command(specutils.ExePath, cmdArgs...)
-	if hostTTYFile != nil && *waitForPid == 0 {
-		cmd.ExtraFiles = append(cmd.ExtraFiles, hostTTYFile)
+	cmd := runscCommand(cmdArgs...)
+	if *waitForPid == 0 {
+		cmd.ExtraFiles = extraFiles
 	}
 	cmd.SysProcAttr = sysProcAttr
 	if *container || *network == "host" || (cmd.SysProcAttr.Cloneflags&unix.CLONE_NEWNET != 0) {
 		cmd.SysProcAttr.Cloneflags |= unix.CLONE_NEWNET
-		cmd.Path = getSetupContainerPath()
-		cmd.Args = append([]string{cmd.Path}, cmd.Args...)
+		wrapInSetupContainer(cmd)
 	}
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -603,7 +673,7 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 		dArgs = append(dArgs, "debug", "--stacks", id)
 		log.Infof("Executing: %v", append([]string{specutils.ExePath}, dArgs...))
 		go func(dArgs []string) {
-			debug := exec.Command(specutils.ExePath, dArgs...)
+			debug := runscCommand(dArgs...)
 			debug.Stdout = os.Stdout
 			debug.Stderr = os.Stderr
 			debug.Run()
@@ -622,7 +692,7 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 			fmt.Sprintf("--signal=%d", unix.SIGTERM),
 			id)
 		log.Infof("Executing: %v", append([]string{specutils.ExePath}, dArgs...))
-		signal := exec.Command(specutils.ExePath, dArgs...)
+		signal := runscCommand(dArgs...)
 		signal.Stdout = os.Stdout
 		signal.Stderr = os.Stderr
 		signal.Run()
@@ -665,14 +735,16 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 				os.RemoveAll(currentRestoreDir)
 				return fmt.Errorf("prepareSave error: %v", err)
 			}
-			restoreArgs = append(restoreArgs, "restore", "--image-path", currentRestoreDir, "--bundle", bundleDir, id)
+			restoreArgs = append(restoreArgs, "restore")
+			restoreArgs = append(restoreArgs, passFDArgs...)
+			restoreArgs = append(restoreArgs, "--image-path", currentRestoreDir, "--bundle", bundleDir, id)
 			log.Infof("Executing: %v", append([]string{specutils.ExePath}, restoreArgs...))
-			restoreCmd := exec.Command(specutils.ExePath, restoreArgs...)
+			restoreCmd := runscCommand(restoreArgs...)
+			restoreCmd.ExtraFiles = extraFiles
 			restoreCmd.SysProcAttr = sysProcAttr
 			if *container || *network == "host" || (restoreCmd.SysProcAttr.Cloneflags&unix.CLONE_NEWNET != 0) {
 				restoreCmd.SysProcAttr.Cloneflags |= unix.CLONE_NEWNET
-				restoreCmd.Path = getSetupContainerPath()
-				restoreCmd.Args = append([]string{restoreCmd.Path}, restoreCmd.Args...)
+				wrapInSetupContainer(restoreCmd)
 			}
 			restoreCmd.Stdout = os.Stdout
 			restoreCmd.Stderr = os.Stderr
@@ -704,7 +776,7 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 			}
 			waitArgs := append(args, "wait", id)
 			log.Infof("Executing: %v", append([]string{specutils.ExePath}, waitArgs...))
-			waitCmd := exec.Command(specutils.ExePath, waitArgs...)
+			waitCmd := runscCommand(waitArgs...)
 			waitCmd.SysProcAttr = sysProcAttr
 			waitCmd.Stderr = os.Stderr
 
@@ -777,6 +849,7 @@ func isWarning(line string) bool {
 	case strings.Contains(line, "is not permitted, dropping it."):
 	case strings.Contains(line, "sndPrepopulatedMsg failed"):
 	case strings.Contains(line, "TSC snapshot unavailable"):
+	case strings.Contains(line, "No TSC snapshot is available, unable to save TSC"):
 	case strings.Contains(line, "copy up failed to copy up contents"):
 	case strings.Contains(line, "populate failed for"):
 	case strings.Contains(line, "ASAN is enabled: syscall filters less restrictive"):
@@ -821,10 +894,11 @@ func isWarning(line string) bool {
 
 	// Caused by properties of the host that runsc doesn't necessarily control.
 	case strings.Contains(line, "Host limit is lower than recommended"):
+	case strings.Contains(line, "Cannot seal the code and the read-only data of the Sentry"):
 
-	// TODO(gvisor.dev/issue/11649): Systrap needs to roll back created
-	// patches for traced procs.
-	case strings.Contains(line, "LIKELY ERROR: Attached tracer to process with patched syscalls"):
+	// TODO(gvisor.dev/issue/13542): Disabling arm64 PAC fails and generates a warning on kernels
+	// before 5.13.
+	case strings.Contains(line, "Unable to disable pointer authentication"):
 
 	// Performance-related warnings.
 	case performanceWarningRegexp.MatchString(line):
@@ -925,7 +999,7 @@ func setupHostFifoTree(spec *specs.Spec) (cleanup func(), err error) {
 
 	// Individual attach points for each pipe to test mounts that attach
 	// directly to the pipe.
-	for _, name := range []string{"in", "out"} {
+	for _, name := range []string{"in", "out", "idle"} {
 		spec.Mounts = append(spec.Mounts, specs.Mount{
 			Destination: filepath.Join("/tmp/pipes-attach", name),
 			Source:      filepath.Join(fifoDir, name),
@@ -959,6 +1033,16 @@ func runTestCaseRunsc(testBin string, tc *gtest.TestCase, args []string, t *test
 	// Mark the root as writeable, as some tests attempt to
 	// write to the rootfs, and expect EACCES, not EROFS.
 	spec.Root.Readonly = false
+	if *limitPorts {
+		// Join the namespace prepared by setup_container instead of creating
+		// another empty namespace when the sandbox starts.
+		spec.Linux = &specs.Linux{
+			Namespaces: []specs.LinuxNamespace{{
+				Type: specs.NetworkNamespace,
+				Path: "/proc/self/ns/net",
+			}},
+		}
+	}
 
 	// Test spec comes with pre-defined mounts that we don't want. Reset it.
 	spec.Mounts = nil
@@ -1066,6 +1150,42 @@ func runTestCaseRunsc(testBin string, tc *gtest.TestCase, args []string, t *test
 		defer cleanup()
 	}
 
+	if *addHostRandom {
+		spec.Mounts = append(spec.Mounts, specs.Mount{
+			Destination: "/dev/random",
+			Source:      "/dev/random",
+			Type:        "bind",
+		})
+	}
+
+	if *addHostVFIO {
+		group := os.Getenv("TEST_VFIO_GROUP")
+		if !regexp.MustCompile(`^/dev/vfio/[0-9]+$`).MatchString(group) {
+			t.Fatalf("TEST_VFIO_GROUP must name a numeric /dev/vfio group, got %q", group)
+		}
+		if spec.Linux == nil {
+			spec.Linux = new(specs.Linux)
+		}
+		for _, path := range []string{"/dev/vfio/vfio", group} {
+			var stat unix.Stat_t
+			if err := unix.Stat(path, &stat); err != nil {
+				t.Fatalf("stat %s: %v", path, err)
+			}
+			if stat.Mode&unix.S_IFMT != unix.S_IFCHR {
+				t.Fatalf("%s is not a character device", path)
+			}
+			spec.Linux.Devices = append(spec.Linux.Devices, specs.LinuxDevice{
+				Path:  path,
+				Type:  "c",
+				Major: int64(unix.Major(stat.Rdev)),
+				Minor: int64(unix.Minor(stat.Rdev)),
+			})
+		}
+		// A VFIO device need not be a TPU. This test uses the open device
+		// descriptors directly and does not need TPU-specific PCI sysfs.
+		spec.Mounts = append(spec.Mounts, specs.Mount{Destination: "/sys", Type: "tmpfs"})
+	}
+
 	// Add cgroup mount to enable cgroups for all tests.
 	spec.Mounts = append(spec.Mounts, specs.Mount{
 		Destination: "/sys/fs/cgroup",
@@ -1113,6 +1233,22 @@ func main() {
 	log.SetLevel(log.Info)
 	if *debug {
 		log.SetLevel(log.Debug)
+	}
+
+	if *hostNofile != 0 {
+		// Raise the host allowance before creating user namespaces. Raising a
+		// guest limit later cannot raise the sentry's host descriptor limit.
+		var limit unix.Rlimit
+		if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &limit); err != nil {
+			fatalf("getting host RLIMIT_NOFILE: %v", err)
+		}
+		limit.Cur = max(limit.Cur, *hostNofile)
+		limit.Max = max(limit.Max, *hostNofile)
+		// Set even unchanged values so Go preserves them across child exec.
+		if err := unix.Setrlimit(unix.RLIMIT_NOFILE, &limit); err != nil {
+			fatalf("setting host RLIMIT_NOFILE to %+v: %v", limit, err)
+		}
+		log.Infof("Host RLIMIT_NOFILE: soft=%d hard=%d", limit.Cur, limit.Max)
 	}
 
 	if *platform != "native" {
@@ -1212,45 +1348,6 @@ func main() {
 	}
 
 	testing.Main(matchString, tests, nil, nil)
-}
-
-func collateXMLs(origXML string) error {
-	matches, err := filepath.Glob(origXML + ".*" + uniqueXMLSuffix)
-	if err != nil {
-		return fmt.Errorf("failed to glob individual XML files: %v", err)
-	}
-	if len(matches) == 0 {
-		return nil
-	}
-
-	f, err := os.Create(origXML)
-	if err != nil {
-		return fmt.Errorf("failed to create collated XML file %s: %v", origXML, err)
-	}
-	defer f.Close()
-	fmt.Fprintln(f, `<?xml version="1.0" encoding="UTF-8"?><testsuites name="AllTests"><testsuite name="Collated">`)
-
-	for _, m := range matches {
-		data, err := os.ReadFile(m)
-		if err != nil {
-			return fmt.Errorf("failed to read unique XML file %s: %v", m, err)
-		}
-		s := string(data)
-		start := strings.Index(s, "<testcase")
-		end := strings.LastIndex(s, "</testcase>")
-
-		if start >= 0 && end >= 0 {
-			fmt.Fprintln(f, s[start:end+len("</testcase>")])
-		} else if start >= 0 {
-			end = strings.Index(s[start:], "/>")
-			if end >= 0 {
-				fmt.Fprintln(f, s[start:start+end+2])
-			}
-		}
-	}
-
-	fmt.Fprintln(f, `</testsuite></testsuites>`)
-	return nil
 }
 
 func enableAllTraces(dir string) (string, error) {

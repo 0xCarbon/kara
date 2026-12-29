@@ -43,6 +43,7 @@ go_library(
         "ip.go",
         "ipc.go",
         "keyctl.go",
+        "landlock.go",
         "limits.go",
         "linux.go",
         "membarrier.go",
@@ -78,6 +79,8 @@ go_library(
         "sem_arm64.go",
         "shm.go",
         "signal.go",
+        "signal_amd64.go",
+        "signal_arm64.go",
         "signalfd.go",
         "socket.go",
         "splice.go",
@@ -111,5 +114,5 @@ go_test(
     srcs = [
         "netfilter_test.go",
     ],
-    library = ":linux",
+    embed = [":linux"],
 )

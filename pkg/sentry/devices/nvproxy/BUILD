@@ -42,6 +42,8 @@ go_template_instance(
 go_library(
     name = "nvproxy",
     srcs = [
+        "capset_usage.go",
+        "dmabuf_mmap.go",
         "fds_mutex.go",
         "frontend.go",
         "frontend_mmap.go",
@@ -61,6 +63,7 @@ go_library(
         "seccomp_filters.go",
         "uvm.go",
         "uvm_mmap.go",
+        "uvm_tools.go",
         "uvm_unsafe.go",
         "version.go",
     ],
@@ -103,9 +106,10 @@ go_library(
 go_test(
     name = "nvproxy_test",
     srcs = ["nvproxy_test.go"],
-    library = ":nvproxy",
+    embed = [":nvproxy"],
     deps = [
         "//pkg/abi/nvgpu",
+        "//pkg/log",
         "//pkg/seccomp",
         "//pkg/sentry/devices/nvproxy/nvconf",
         "@org_golang_x_sys//unix:go_default_library",

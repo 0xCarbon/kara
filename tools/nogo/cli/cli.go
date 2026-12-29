@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"go/format"
+	"go/types"
 	"io"
 	"os"
 	"path"
@@ -29,6 +30,7 @@ import (
 	"text/template" // NOLINT
 
 	"github.com/google/subcommands"
+	"golang.org/x/mod/modfile"
 	"golang.org/x/term"
 	yaml "gopkg.in/yaml.v2"
 	"gvisor.dev/gvisor/runsc/flag"
@@ -44,7 +46,7 @@ func openOutput(filename string, def *os.File) (*os.File, error) {
 		if def != nil {
 			return def, nil
 		}
-		filename = "/dev/null" // Sink.
+		filename = os.DevNull // Sink.
 	}
 	f, err := os.OpenFile(filename, os.O_WRONLY|os.O_TRUNC|os.O_CREATE, 0644)
 	if err != nil {
@@ -65,7 +67,7 @@ func closeOutput(w io.Writer) {
 	}
 }
 
-// failure exits with the given failure message.
+// failure prints the given failure message and returns a failure status.
 func failure(fmtStr string, v ...any) subcommands.ExitStatus {
 	fmt.Fprintf(os.Stderr, fmtStr+"\n", v...)
 	return subcommands.ExitFailure
@@ -316,7 +318,7 @@ func loadFindings(filename string) (check.FindingSet, error) {
 	inputFindings, err := check.ExtractFindingsFrom(r, false /* json */)
 	if err != nil {
 		// Seek to reread the file.
-		if _, err := r.Seek(0, os.SEEK_SET); err != nil {
+		if _, err := r.Seek(0, io.SeekStart); err != nil {
 			return nil, fmt.Errorf("unable to reseek in findings %q: %w", filename, err)
 		}
 		// Attempt to interpret as a json input.
@@ -423,9 +425,10 @@ func (f *Filter) Execute(ctx context.Context, fs *flag.FlagSet, args ...any) sub
 
 // Render implements subcommands.Command for the "render" command.
 type Render struct {
-	Template string
-	Output   string
-	Format   bool
+	Template    string
+	StdlibFacts string
+	Output      string
+	Format      bool
 }
 
 // Name implements subcommands.Command.Name.
@@ -440,17 +443,16 @@ func (*Render) Synopsis() string {
 
 // Usage implements subcommands.Command.Usage.
 func (*Render) Usage() string {
-	return `render <srcs...>
+	return `render -stdlib-facts <file> -template <file>
 
-	Loads all data and renders all known facts. Note that render is not
-	currently compatible with binary analyzers, and these facts will not
-	be included (unless they come from dependencies).
+	Renders Go runtime constants and offsets from the standard library fact bundle.
 
 `
 }
 
 // SetFlags implements subcommands.Command.SetFlags.
 func (r *Render) SetFlags(fs *flag.FlagSet) {
+	fs.StringVar(&r.StdlibFacts, "stdlib-facts", "", "standard library fact bundle (required)")
 	fs.StringVar(&r.Template, "template", "", "text template file for rendering (required)")
 	fs.StringVar(&r.Output, "output", "", "output file for rendering (or empty for stdout)")
 	fs.BoolVar(&r.Format, "format", false, "whether output should be formatted")
@@ -458,12 +460,9 @@ func (r *Render) SetFlags(fs *flag.FlagSet) {
 
 // Execute implements subcommands.Command.Execute.
 func (r *Render) Execute(ctx context.Context, fs *flag.FlagSet, args ...any) subcommands.ExitStatus {
-	// Open the output file.
-	output, err := openOutput(r.Output, os.Stdout)
-	if err != nil {
-		return failure("opening output: %v", err)
+	if r.StdlibFacts == "" || r.Template == "" || fs.NArg() != 0 {
+		return failure("render requires -stdlib-facts and -template, with no positional arguments")
 	}
-	defer closeOutput(output)
 
 	// Open the input file.
 	//
@@ -478,7 +477,14 @@ func (r *Render) Execute(ctx context.Context, fs *flag.FlagSet, args ...any) sub
 	newContents := replacePattern.ReplaceAll(contents, []byte("$1"))
 
 	// Process the facts.
-	funcMap, data, funcErr := check.TemplateFuncs("main", fs.Args())
+	bundle, err := facts.BundleFrom(r.StdlibFacts)
+	if err != nil {
+		return failure("reading standard library facts: %v", err)
+	}
+	// The templates use package facts, so only the package path is needed.
+	pkg := types.NewPackage("main", "main")
+	pkg.SetImports([]*types.Package{types.NewPackage("runtime", "runtime")})
+	funcMap, funcErr := facts.ResolveFuncs(pkg, nil, bundle)
 	if funcErr != nil {
 		return failure("facts error: %v", funcErr)
 	}
@@ -491,7 +497,7 @@ func (r *Render) Execute(ctx context.Context, fs *flag.FlagSet, args ...any) sub
 
 	// Render as a template.
 	var buf bytes.Buffer
-	if err := t.Execute(&buf, data); err != nil {
+	if err := t.Execute(&buf, pkg); err != nil {
 		return failure("during render: %v", err)
 	}
 
@@ -505,6 +511,13 @@ func (r *Render) Execute(ctx context.Context, fs *flag.FlagSet, args ...any) sub
 		newContents = buf.Bytes()
 	}
 
+	// Open the output file.
+	output, err := openOutput(r.Output, os.Stdout)
+	if err != nil {
+		return failure("opening output: %v", err)
+	}
+	defer closeOutput(output)
+
 	// Write out the result.
 	if _, err := io.Copy(output, bytes.NewReader(newContents)); err != nil {
 		return failure("output error: %v", err)
@@ -512,9 +525,6 @@ func (r *Render) Execute(ctx context.Context, fs *flag.FlagSet, args ...any) sub
 
 	return subcommands.ExitSuccess
 }
-
-// goVersionRe matches a `go VERSION` line in go.mod, capturing VERSION.
-var goVersionRe = regexp.MustCompile(`^go\s+(\S+)`)
 
 // resolveGOVERSION sets flags.GOVERSION from flags.GOVERSIONModFile, if necessary.
 func resolveGOVERSION() error {
@@ -531,11 +541,14 @@ func resolveGOVERSION() error {
 		return err
 	}
 
-	m := goVersionRe.FindStringSubmatch(string(b))
-	if len(m) != 2 {
-		return fmt.Errorf("go line not found in go.mod:\n%s", string(b))
+	m, err := modfile.Parse(flags.GOVERSIONModFile, b, nil)
+	if err != nil {
+		return err
 	}
-	flags.GOVERSION = m[1]
+	if m.Go == nil {
+		return fmt.Errorf("go directive not found in %s", flags.GOVERSIONModFile)
+	}
+	flags.GOVERSION = "go" + m.Go.Version
 	return nil
 }
 
@@ -549,7 +562,7 @@ func Main() {
 	subcommands.Register(subcommands.FlagsCommand(), "")
 	flag.CommandLine.Parse(os.Args[1:])
 	if err := resolveGOVERSION(); err != nil {
-		failure("error resolving GOVERSION: %v", err)
+		os.Exit(int(failure("error resolving GOVERSION: %v", err)))
 	}
 	os.Exit(int(subcommands.Execute(context.Background())))
 }

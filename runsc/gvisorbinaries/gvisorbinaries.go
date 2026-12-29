@@ -17,10 +17,6 @@
 //
 // A sidecar is resolved on disk in a "gvisor-bin/" directory located next to
 // the main binary.
-// TODO(gvisor.dev/issue/13718): Each binary is also embedded in this package
-// itself, which can be extracted and exec'd when the on-disk copy is not
-// available. This will go away after some time in order to lighten up the
-// size of the runsc binary.
 //
 // # Release enforcement
 //
@@ -59,7 +55,6 @@ import (
 	"syscall"
 
 	"golang.org/x/sys/unix"
-
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/runsc/config"
@@ -71,9 +66,12 @@ import (
 const (
 	metricServerName            = "runsc-metric-server"
 	checkpointGoferName         = "checkpointgofer"
+	netgoferName                = "runsc-netgofer"
 	gvisorSentryName            = "gvisor_sentry"
 	gvisorSentryPluginStackName = "gvisor_sentry_plugin_stack"
 	prewarmerName               = "gvisor-sentry-prewarmer"
+	fdParkingName               = "runsc-fd-parking"
+	procUmounterName            = "gvisor-proc-umounter"
 )
 
 // binDirName is the name of the directory holding sidecar binaries.
@@ -113,18 +111,12 @@ func cutSkip(val, prefix string) (string, bool) {
 // Set from config flag.
 var ReleaseEnforcementPolicy = config.SidecarReleaseNever
 
-// UsagePolicy controls whether Exec/ForkExec and other sidecar invocations
-// will fall back to embedded copies when on-disk binaries are not available.
-// Set from config flag.
-var UsagePolicy = config.SidecarUsageDefault
-
 // Resolver selects sidecars and their launch policies for one configuration.
 // Use ForConfig for independent embedded runtimes. It snapshots the supplied
 // fields and is safe to share between goroutines. Environment overrides retain
 // their documented process-wide meaning.
 type Resolver struct {
 	executablePath string
-	usagePolicy    config.SidecarUsagePolicy
 	releasePolicy  config.SidecarReleasePolicy
 }
 
@@ -133,22 +125,20 @@ type Resolver struct {
 func ForConfig(conf *config.Config) Resolver {
 	return Resolver{
 		executablePath: specutils.ExecutablePath(conf),
-		usagePolicy:    conf.SidecarUsagePolicy,
 		releasePolicy:  conf.SidecarReleaseEnforcementPolicy,
 	}
 }
 
 func defaultResolver() Resolver {
-	return Resolver{usagePolicy: UsagePolicy, releasePolicy: ReleaseEnforcementPolicy}
+	return Resolver{releasePolicy: ReleaseEnforcementPolicy}
 }
 
 func (r Resolver) dir() (string, error) {
 	if r.executablePath == "" {
 		return Dir()
 	}
-	return resolveDirForExecutable(r.executablePath)
+	return DirForExecutable(r.executablePath)
 }
-
 // WithEnforceRelease returns envv with `GVISOR_ENFORCE_RELEASE` set for
 // sidecar processes. Exec and ForkExec apply it automatically
 // Callers that spawn a sidecar through other means (manual `exec.Cmd`)
@@ -244,15 +234,13 @@ func VerifyMatchingRelease(b *Binary) {
 }
 
 // The sidecar binaries that runsc may need to execute.
-// Their embedded fallbacks are not wired here directly to avoid import cycles.
-//
-// TODO(gvisor.dev/issue/13718): once embedded sidecar binaries are removed,
-// delete the embedded fallback entirely.
 var (
 	// MetricServer is the `runsc metric-server` sidecar binary.
 	MetricServer = Binary{Name: metricServerName}
 	// CheckpointGofer is the checkpoint gofer sidecar binary.
 	CheckpointGofer = Binary{Name: checkpointGoferName}
+	// Netgofer is the netgofer sidecar binary.
+	Netgofer = Binary{Name: netgoferName}
 	// GvisorSentry is the sentry (kernel) sidecar binary.
 	GvisorSentry = Binary{Name: gvisorSentryName}
 	// GvisorSentryPluginStack is the sentry sidecar binary with a plugin
@@ -261,10 +249,16 @@ var (
 	GvisorSentryPluginStack = Binary{Name: gvisorSentryPluginStackName}
 	// GvisorSentryPrewarmer is the C binary that runs ahead of `GvisorSentry`.
 	GvisorSentryPrewarmer = Binary{Name: prewarmerName}
+	// FDParking is the C binary that holds ("parks") host FDs for a sandbox
+	// until the sandbox process has exited. See `//runsc/fdparking`.
+	FDParking = Binary{Name: fdParkingName}
+	// ProcUmounter is the C binary that the gofer and the Sentry spawn to
+	// unmount /proc once they no longer need it.
+	ProcUmounter = Binary{Name: procUmounterName}
 )
 
 // All lists every sidecar present in a standard installation.
-var All = []*Binary{&MetricServer, &CheckpointGofer, &GvisorSentry, &GvisorSentryPrewarmer}
+var All = []*Binary{&MetricServer, &CheckpointGofer, &Netgofer, &GvisorSentry, &GvisorSentryPrewarmer, &FDParking, &ProcUmounter}
 
 // Options is the set of options used to execute a sidecar binary.
 type Options struct {
@@ -294,22 +288,6 @@ func (o *Options) String() string {
 type Binary struct {
 	// Name is the filename of the binary.
 	Name string
-
-	// embeddedExec/embeddedForkExec, if set, can run a copy of the binary that
-	// is embedded in the main binary.
-	//
-	// TODO(gvisor.dev/issue/13718): remove along with the embed package once
-	// embedded sidecar binaries are gone.
-	embeddedExec     func(Options) error
-	embeddedForkExec func(Options) (int, error)
-}
-
-// DeclareEmbedded sets embedded exec/forkexec handlers.
-//
-// TODO(gvisor.dev/issue/13718): remove.
-func (b *Binary) DeclareEmbedded(execFn func(Options) error, forkExecFn func(Options) (int, error)) {
-	b.embeddedExec = execFn
-	b.embeddedForkExec = forkExecFn
 }
 
 // Memoized result of `resolveDir`.
@@ -321,20 +299,21 @@ var (
 
 // resolveDir resolves the directory in which sidecar binaries are located.
 func resolveDir() (string, error) {
-	return resolveDirForExecutable(specutils.ExePath)
+	return DirForExecutable(specutils.ExePath)
 }
 
-func resolveDirForExecutable(executablePath string) (string, error) {
+// DirForExecutable resolves sidecars for the given runsc executable.
+func DirForExecutable(executable string) (string, error) {
 	if dir := os.Getenv(sidecarBinariesDirEnv); dir != "" {
 		return dir, nil
 	}
-	dir := filepath.Join(filepath.Dir(executablePath), binDirName)
+	dir := filepath.Join(filepath.Dir(executable), binDirName)
 	if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
 		return dir, nil
 	}
-	exe, err := filepath.EvalSymlinks(executablePath)
+	exe, err := filepath.EvalSymlinks(executable)
 	if err != nil {
-		return "", fmt.Errorf("cannot resolve path to runsc binary %q: %w", executablePath, err)
+		return "", fmt.Errorf("cannot resolve path to runsc binary %q: %w", executable, err)
 	}
 	return filepath.Join(filepath.Dir(exe), binDirName), nil
 }
@@ -391,36 +370,7 @@ func (r Resolver) notAvailableError(b *Binary) error {
 	if err != nil {
 		return err
 	}
-	if r.usagePolicy == config.SidecarUsageStrict {
-		return fmt.Errorf("sidecar binary %q not found (expected at %q) and --sidecar-usage-policy is set to STRICT; install it per https://gvisor.dev/docs/user_guide/install/ instructions", b.Name, p)
-	}
 	return fmt.Errorf("sidecar binary %q not found (expected at %q); install it per https://gvisor.dev/docs/user_guide/install/ instructions", b.Name, p)
-}
-
-// WarnUnavailable logs an appropriate warning when the sidecar binary is not found on disk.
-func (b *Binary) WarnUnavailable(action string) {
-	defaultResolver().WarnUnavailable(b, action)
-}
-
-// WarnUnavailable logs a missing-sidecar warning using this resolver's policy.
-func (r Resolver) WarnUnavailable(b *Binary, action string) {
-	expected, err := r.expectedPath(b)
-	if err != nil {
-		expected = filepath.Join(binDirName, b.Name)
-	}
-	switch r.usagePolicy {
-	case config.SidecarUsageStrict:
-		log.Warningf("Sidecar binary %q not found (expected at %q) and --sidecar-usage-policy is set to STRICT.", b.Name, expected)
-	case config.SidecarUsageLegacyEmbedded:
-		log.Warningf("%s; embedded sidecar binaries are deprecated and will stop working after 2026-10. This slows down gVisor startup. Please install sidecar binaries as per https://gvisor.dev/docs/user_guide/install/", action)
-	case config.SidecarUsageDefault:
-		log.Warningf("%s; embedded sidecar binaries are deprecated and will be removed in a future release. Please install sidecar binaries per https://gvisor.dev/docs/user_guide/install/ or set `--sidecar-usage-policy=LEGACY_DEPRECATED_SLOW_EMBEDDED_FALLBACK` as a temporary option to restore functionality (this slows down gVisor startup and will stop working after 2026-10).", action)
-	}
-}
-
-// TODO(gvisor.dev/issue/13718): remove along with the embedded fallback.
-func (r Resolver) warnEmbeddedDeprecated(b *Binary, opts *Options) {
-	r.WarnUnavailable(b, fmt.Sprintf("Executing embedded copy of sidecar %q (%v)", b.Name, opts))
 }
 
 // Exec resolves the binary and replaces the current process with it. It only
@@ -435,10 +385,6 @@ func (r Resolver) Exec(b *Binary, opts Options) error {
 	if p, err := r.Path(b); err == nil {
 		log.Infof("sidecar %q found: executing %s (%v)", b.Name, p, &opts)
 		return execDisk(p, opts)
-	}
-	if r.usagePolicy.AllowEmbeddedFallback() && b.embeddedExec != nil {
-		r.warnEmbeddedDeprecated(b, &opts)
-		return b.embeddedExec(opts)
 	}
 	return r.notAvailableError(b)
 }
@@ -455,10 +401,6 @@ func (r Resolver) ForkExec(b *Binary, opts Options) (int, error) {
 	if p, err := r.Path(b); err == nil {
 		log.Infof("sidecar %q: executing %s (%v)", b.Name, p, &opts)
 		return forkExecDisk(p, opts)
-	}
-	if r.usagePolicy.AllowEmbeddedFallback() && b.embeddedForkExec != nil {
-		r.warnEmbeddedDeprecated(b, &opts)
-		return b.embeddedForkExec(opts)
 	}
 	return 0, r.notAvailableError(b)
 }

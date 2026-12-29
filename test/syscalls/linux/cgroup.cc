@@ -15,12 +15,19 @@
 // All tests in this file rely on being about to mount and unmount cgroupfs,
 // which isn't expected to work, or be safe on a general linux system.
 
+#include <fcntl.h>
 #include <limits.h>
+#include <linux/capability.h>
 #include <linux/magic.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sys/inotify.h>
 #include <sys/mount.h>
+#include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -114,6 +121,8 @@ class NoopThreads {
   absl::Notification exit_;
   bool joined_ = false;
 };
+
+void* DummyThreadBody(void* unused) { return nullptr; }
 
 TEST(Cgroup, MountsForAllControllers) {
   SKIP_IF(!CgroupsAvailable());
@@ -356,6 +365,28 @@ TEST(Cgroup, MigrateInvalidPID) {
   EXPECT_THAT(c.WriteControlFile("tasks", "-1"), PosixErrorIs(EINVAL));
   EXPECT_THAT(c.WriteControlFile("tasks", "not-a-number"),
               PosixErrorIs(EINVAL));
+
+  Cgroup child = ASSERT_NO_ERRNO_AND_VALUE(c.CreateChild("child"));
+  auto restore = Cleanup([&] {
+    EXPECT_NO_ERRNO(c.WriteIntegerControlFile("cgroup.procs", 0));
+    EXPECT_NO_ERRNO(child.Delete());
+  });
+  for (absl::string_view control : {"cgroup.procs", "tasks"}) {
+    const int64_t id = control == "tasks" ? syscall(SYS_gettid) : getpid();
+    // The latter two values alias the calling task if narrowed to pid_t before
+    // validation. A rejected write must not migrate it into the child.
+    for (int64_t invalid : {int64_t{INT_MAX} + 1, (int64_t{1} << 32) + id,
+                            id - (int64_t{1} << 32)}) {
+      SCOPED_TRACE(absl::StrCat(control, ": ", invalid));
+      ASSERT_NO_ERRNO(c.WriteIntegerControlFile("cgroup.procs", 0));
+      EXPECT_THAT(child.WriteIntegerControlFile(control, invalid),
+                  PosixErrorIs(EINVAL));
+      EXPECT_NO_ERRNO(c.ContainsCallingProcess());
+      EXPECT_NO_ERRNO(c.ContainsCallingThread());
+      EXPECT_TRUE(ASSERT_NO_ERRNO_AND_VALUE(child.Procs()).empty());
+      EXPECT_TRUE(ASSERT_NO_ERRNO_AND_VALUE(child.Tasks()).empty());
+    }
+  }
 }
 
 // Regression test for b/222278194.
@@ -399,7 +430,8 @@ TEST(Cgroup, CantRenameControlFile) {
   SKIP_IF(!CgroupsAvailable());
   Cgroup c = Cgroup::RootCgroup("/sys/fs/cgroup/cpu");
 
-  const std::string control_file_path = c.Relpath("cgroup.procs");
+  [[maybe_unused]] const std::string control_file_path =
+      c.Relpath("cgroup.procs");
   EXPECT_THAT(
       rename(c.Relpath("cgroup.procs").c_str(), c.Relpath("foo").c_str()),
       SyscallFailsWithErrno(ENOTDIR));
@@ -498,6 +530,67 @@ TEST(Cgroup, NamedHierarchies) {
   EXPECT_TRUE(entries.contains("name=h2"));
   EXPECT_NO_ERRNO(c1.ContainsCallingProcess());
   EXPECT_NO_ERRNO(c2.ContainsCallingProcess());
+}
+
+TEST(Cgroup, NamedHierarchyFork) {
+  SKIP_IF(!CgroupsAvailable());
+
+  Mounter m(ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir()));
+  Cgroup root = ASSERT_NO_ERRNO_AND_VALUE(m.MountCgroupfs("none,name=h1"));
+  Cgroup sub = ASSERT_NO_ERRNO_AND_VALUE(root.CreateChild("sub"));
+  auto restore_parent = Cleanup([&] {
+    EXPECT_NO_ERRNO(root.Enter(getpid()));
+    EXPECT_NO_ERRNO(sub.Delete());
+  });
+  ASSERT_NO_ERRNO(sub.Enter(getpid()));
+
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  FileDescriptor rfd(fds[0]);
+  FileDescriptor wfd(fds[1]);
+
+  pid_t child = fork();
+  if (child == 0) {
+    close(wfd.get());
+    char token;
+    (void)RetryEINTR(read)(rfd.get(), &token, sizeof(token));
+    _exit(0);
+  }
+  ASSERT_GT(child, 0);
+  auto reap_child = Cleanup([&] {
+    wfd.reset();
+    int status = 0;
+    EXPECT_THAT(RetryEINTR(waitpid)(child, &status, 0),
+                SyscallSucceedsWithValue(child));
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+        << "status=" << status;
+  });
+  rfd.reset();
+
+  absl::flat_hash_set<pid_t> procs = ASSERT_NO_ERRNO_AND_VALUE(sub.Procs());
+  EXPECT_THAT(procs, Contains(child));
+
+  absl::flat_hash_map<std::string, PIDCgroupEntry> entries =
+      ASSERT_NO_ERRNO_AND_VALUE(ProcPIDCgroupEntries(child));
+  ASSERT_TRUE(entries.contains("name=h1"));
+  EXPECT_EQ(entries.at("name=h1").path, "/sub");
+
+  ASSERT_NO_ERRNO(root.Enter(child));
+  procs = ASSERT_NO_ERRNO_AND_VALUE(sub.Procs());
+  EXPECT_THAT(procs, Not(Contains(child)));
+  absl::flat_hash_set<pid_t> root_procs =
+      ASSERT_NO_ERRNO_AND_VALUE(root.Procs());
+  EXPECT_THAT(root_procs, Contains(child));
+}
+
+TEST(Cgroup, NamedHierarchyRemount) {
+  SKIP_IF(!CgroupsAvailable());
+
+  Mounter m(ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir()));
+  Cgroup c = ASSERT_NO_ERRNO_AND_VALUE(m.MountCgroupfs("none,name=h1"));
+  ASSERT_NO_ERRNO(m.Unmount(c));
+  // Once the hierarchy is gone, its name is free for reuse.
+  EXPECT_NO_ERRNO(m.MountCgroupfs("none,name=h1"));
 }
 
 TEST(Cgroup, NoneExclusiveWithAnyController) {
@@ -1016,13 +1109,21 @@ TEST(PIDsCgroup, SetInvalidLimit) {
               PosixErrorIs(EINVAL, _));
   EXPECT_THAT(child.WriteControlFile("pids.max", "-3894732"),
               PosixErrorIs(EINVAL, _));
-  // This value is much larger than the maximum allowed value of ~ 1<<22.
+  // PID_MAX_LIMIT + 1 (PIDS_MAX = 4 * 1024 * 1024 + 1) and larger values are
+  // rejected with EINVAL.
+  EXPECT_THAT(child.WriteIntegerControlFile("pids.max", (4 * 1024 * 1024) + 1),
+              PosixErrorIs(EINVAL, _));
   EXPECT_THAT(child.WriteIntegerControlFile("pids.max", LLONG_MAX - 1),
               PosixErrorIs(EINVAL, _));
 
   // The initial valid limit should remain unchanged.
   EXPECT_THAT(child.ReadIntegerControlFile("pids.max"),
               IsPosixErrorOkAndHolds(1234));
+
+  // PID_MAX_LIMIT (4 * 1024 * 1024) is the maximum valid numeric limit.
+  EXPECT_NO_ERRNO(child.WriteIntegerControlFile("pids.max", 4 * 1024 * 1024));
+  EXPECT_THAT(child.ReadIntegerControlFile("pids.max"),
+              IsPosixErrorOkAndHolds(4 * 1024 * 1024));
 }
 
 TEST(PIDsCgroup, CanLowerLimitBelowCurrentCharge) {
@@ -1036,6 +1137,59 @@ TEST(PIDsCgroup, CanLowerLimitBelowCurrentCharge) {
               IsPosixErrorOkAndHolds(Gt(0)));
   // Try set limit to zero.
   EXPECT_NO_ERRNO(child.WriteIntegerControlFile("pids.max", 0));
+}
+
+TEST(PIDsCgroup, LimitEnforced) {
+  SKIP_IF(!CgroupsAvailable());
+
+  Cgroup c = Cgroup::RootCgroup("/sys/fs/cgroup/pids");
+  Cgroup child = ASSERT_NO_ERRNO_AND_VALUE(c.CreateChild("child"));
+  ASSERT_NO_ERRNO(child.Enter(getpid()));
+
+  // Set limit so we have room for one more task.
+  const int64_t baseline =
+      ASSERT_NO_ERRNO_AND_VALUE(child.ReadIntegerControlFile("pids.current"));
+  ASSERT_NO_ERRNO(child.WriteIntegerControlFile("pids.max", baseline + 1));
+
+  // Spawning a thread should succeed.
+  NoopThreads t1(1);
+  ASSERT_THAT(child.ReadIntegerControlFile("pids.current"),
+              IsPosixErrorOkAndHolds(baseline + 1));
+
+  // Attempting to spawn another thread should fail.
+  for (int i = 0; i < 3; ++i) {
+    pthread_t pt;
+    int res = pthread_create(&pt, nullptr, &DummyThreadBody, nullptr);
+    if (res == 0) {
+      pthread_join(pt, nullptr);
+    }
+    ASSERT_EQ(res, EAGAIN);
+  }
+  ASSERT_THAT(child.ReadIntegerControlFile("pids.current"),
+              IsPosixErrorOkAndHolds(baseline + 1));
+
+  // Exit the first thread and try create a thread again, which should succeed.
+  ASSERT_NO_ERRNO(child.PollControlFileForChangeAfter(
+      "pids.current", absl::Seconds(30), [&t1]() { t1.Join(); }));
+  ASSERT_THAT(child.ReadIntegerControlFile("pids.current"),
+              IsPosixErrorOkAndHolds(baseline));
+  NoopThreads t2(1);
+  EXPECT_THAT(child.ReadIntegerControlFile("pids.current"),
+              IsPosixErrorOkAndHolds(baseline + 1));
+
+  // Increase the limit and try again.
+  ASSERT_NO_ERRNO(child.WriteIntegerControlFile("pids.max", baseline + 2));
+  NoopThreads t3(1);
+  EXPECT_THAT(child.ReadIntegerControlFile("pids.current"),
+              IsPosixErrorOkAndHolds(baseline + 2));
+
+  // Reset the limit to "max" and verify we can spawn another thread.
+  ASSERT_NO_ERRNO(child.WriteControlFile("pids.max", "max"));
+  EXPECT_THAT(child.ReadControlFile("pids.max"),
+              IsPosixErrorOkAndHolds("max\n"));
+  NoopThreads t4(1);
+  EXPECT_THAT(child.ReadIntegerControlFile("pids.current"),
+              IsPosixErrorOkAndHolds(baseline + 3));
 }
 
 TEST(DevicesCgroup, ControlFilesExist) {

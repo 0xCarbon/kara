@@ -20,28 +20,32 @@
 //	  dentry.dirMu
 //	    inode.dirMu
 //	    inodeBucket.mu
+//	      *** "memmap.Mappable locks taken by Translate" below this point
+//	      inode.inlineTailMu
 //	    filesystem.cacheMu
 package erofs
 
 import (
 	"fmt"
 	"os"
-	"runtime"
 	"strconv"
 	"sync/atomic"
 
 	"golang.org/x/sys/unix"
-
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/erofs"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/gomaxprocs"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/refs"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
 )
@@ -83,6 +87,12 @@ type filesystem struct {
 
 	// mf implements memmap.File for this image.
 	mf imageMemmapFile
+
+	// memoryFile is the application memory file. memoryFile is immutable.
+	memoryFile *pgalloc.MemoryFile `state:"nosave"`
+
+	// zeroPage is a page of memoryFile that backs mappings of sparse holes.
+	zeroPage memmap.FileRange
 
 	// useReadForIO indicates that file I/O should be driven by read syscalls
 	// from the image file descriptor instead of the image mapping.
@@ -145,7 +155,8 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		f.Close()
 		return nil, nil, err
 	}
-	cu.Add(func() { image.Close() })
+	imageCu := cleanup.Make(func() { image.Close() })
+	defer imageCu.Clean()
 
 	iopts, ok := opts.InternalData.(InternalFilesystemOptions)
 	if opts.InternalData != nil && !ok {
@@ -158,6 +169,12 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		return nil, nil, err
 	}
 
+	memoryFile := pgalloc.MemoryFileFromContext(ctx)
+	if memoryFile == nil {
+		ctx.Warningf("erofs.FilesystemType.GetFilesystem: CtxMemoryFile is nil")
+		return nil, nil, linuxerr.EINVAL
+	}
+
 	devMinor, err := vfsObj.GetAnonBlockDevMinor()
 	if err != nil {
 		return nil, nil, err
@@ -167,6 +184,7 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		mopts:             opts.Data,
 		iopts:             iopts,
 		image:             image,
+		memoryFile:        memoryFile,
 		devMinor:          devMinor,
 		useReadForIO:      useReadForIO,
 		mf:                imageMemmapFile{image: image},
@@ -174,8 +192,14 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	}
 	fs.vfsfs.Init(vfsObj, &fstype, fs)
 	cu.Add(func() { fs.vfsfs.DecRef(ctx) })
+	imageCu.Release()
 
-	fs.inodeBuckets = make([]inodeBucket, runtime.GOMAXPROCS(0))
+	fs.zeroPage, err = fs.memoryFile.Allocate(uint64(hostarch.PageSize), pgalloc.AllocOpts{Kind: usage.PageCache, MemCgID: pgalloc.MemoryCgroupIDFromContext(ctx)})
+	if err != nil {
+		return nil, nil, err
+	}
+
+	fs.inodeBuckets = make([]inodeBucket, gomaxprocs.Base())
 	for i := range fs.inodeBuckets {
 		fs.inodeBuckets[i].init()
 	}
@@ -232,6 +256,9 @@ func (fs *filesystem) Release(ctx context.Context) {
 	if fs.root != nil {
 		fs.root.DecRef(ctx)
 	}
+	if fs.zeroPage.Length() != 0 {
+		fs.memoryFile.DecRef(fs.zeroPage)
+	}
 	fs.image.Close()
 	fs.vfsfs.VirtualFilesystem().PutAnonBlockDevMinor(fs.devMinor)
 }
@@ -243,7 +270,7 @@ func (fs *filesystem) statFS() linux.Statfs {
 		NameLength:   erofs.MaxNameLen,
 		BlockSize:    blockSize,
 		FragmentSize: blockSize,
-		Blocks:       uint64(fs.image.Blocks()),
+		Blocks:       fs.image.TotalBlocks(),
 	}
 }
 
@@ -308,6 +335,7 @@ func (fs *filesystem) inodeBucket(nid uint64) *inodeBucket {
 // +stateify savable
 type inode struct {
 	erofs.Inode
+	memmap.MappableNoHugepages
 
 	// inodeRefs is the reference count.
 	inodeRefs
@@ -334,11 +362,23 @@ type inode struct {
 	// +checklocks:mapsMu
 	mappings memmap.MappingSet
 
+	// inlineTailMu protects inlineTail.
+	inlineTailMu sync.Mutex `state:"nosave"`
+
+	// inlineTail is the range of fs.memoryFile that holds a copy of the
+	// file's tail-packed inline data, or an empty range until the tail is
+	// first mapped. Translations of other file data are into fs.mf.
+	// +checklocks:inlineTailMu
+	inlineTail memmap.FileRange
+
 	// locks supports POSIX and BSD style locks.
 	locks vfs.FileLocks
 
 	// Inotify watches for this inode.
 	watches vfs.Watches
+
+	// landlock holds the Landlock object of this inode.
+	landlock vfs.LandlockFileSlot
 }
 
 // getInode returns the inode identified by nid. A reference on inode is also
@@ -378,6 +418,11 @@ func (i *inode) DecRef(ctx context.Context) {
 	defer ib.mu.Unlock()
 	i.inodeRefs.DecRef(func() {
 		ib.removeInodeLocked(nid) // +checklocksforce: ib.mu is locked above.
+		i.inlineTailMu.Lock()
+		if i.inlineTail.Length() != 0 {
+			i.fs.memoryFile.DecRef(i.inlineTail)
+		}
+		i.inlineTailMu.Unlock()
 	})
 }
 
@@ -737,6 +782,11 @@ func (d *dentry) Watches() *vfs.Watches {
 	return &d.inode.watches
 }
 
+// LandlockSlot implements vfs.DentryImpl.LandlockSlot.
+func (d *dentry) LandlockSlot() vfs.LandlockSlot {
+	return &d.inode.landlock
+}
+
 // OnZeroWatches implements vfs.DentryImpl.OnZeroWatches.
 func (d *dentry) OnZeroWatches(ctx context.Context) {
 	// If no watches are left on this dentry, try caching it.
@@ -748,12 +798,22 @@ func (d *dentry) open(ctx context.Context, rp *vfs.ResolvingPath, opts *vfs.Open
 	if err := d.inode.checkPermissions(rp.Credentials(), ats); err != nil {
 		return nil, err
 	}
+	if ft := d.inode.fileType(); opts.FileExec && ft != linux.S_IFREG && ft != linux.S_IFLNK {
+		// Only regular files may be executed, and exec opens of special files
+		// fail with EACCES rather than the ENXIO below, as in Linux's
+		// fs/namei.c:may_open(). Symlinks are exempt so that they produce
+		// ELOOP, also per may_open().
+		return nil, linuxerr.EACCES
+	}
+	if d.inode.fileType() == linux.S_IFREG && ats.MayWrite() {
+		return nil, linuxerr.EROFS
+	}
+	if err := rp.CheckOpenExistingFile(ctx, &d.vfsd, linux.FileMode(d.inode.fileType()), false /* copiesUpForWrite */, opts); err != nil {
+		return nil, err
+	}
 
 	switch d.inode.fileType() {
 	case linux.S_IFREG:
-		if ats&vfs.MayWrite != 0 {
-			return nil, linuxerr.EROFS
-		}
 		var fd regularFileFD
 		fd.LockFD.Init(&d.inode.locks)
 		if err := fd.vfsfd.Init(&fd, opts.Flags, rp.Credentials(), rp.Mount(), &d.vfsd, &vfs.FileDescriptionOptions{AllowDirectIO: true}); err != nil {
@@ -762,14 +822,6 @@ func (d *dentry) open(ctx context.Context, rp *vfs.ResolvingPath, opts *vfs.Open
 		return &fd.vfsfd, nil
 
 	case linux.S_IFDIR:
-		// Can't open directories with O_CREAT.
-		if opts.Flags&linux.O_CREAT != 0 {
-			return nil, linuxerr.EISDIR
-		}
-		// Can't open directories writably.
-		if ats&vfs.MayWrite != 0 {
-			return nil, linuxerr.EISDIR
-		}
 		if opts.Flags&linux.O_DIRECT != 0 {
 			return nil, linuxerr.EINVAL
 		}

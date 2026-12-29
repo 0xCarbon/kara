@@ -14,28 +14,41 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Generates compile_commands.json from Bazel aquery output."""
+
 import argparse
 import json
 import os
-from pathlib import Path
+import pathlib
+import shlex
 import subprocess
 import sys
 
 
-def _bazel(*args):
-  """Runs bazel, returning its stdout."""
+def _bazel(bazel, options, command, *args):
+  """Runs a bazel command with the given options, returning its stdout."""
 
   return subprocess.run(
-      ("bazel",) + args, check=True, text=True, stdout=subprocess.PIPE
+      bazel + [command] + options + list(args),
+      check=True,
+      text=True,
+      stdout=subprocess.PIPE,
   ).stdout
 
 
-def _compile_actions(targets):
+def _compile_actions(bazel, options, targets):
   """Yields the C++ compile actions for the targets' dependencies."""
 
   query = 'mnemonic("CppCompile", deps({}))'.format(" union ".join(targets))
   return json.loads(
-      _bazel("aquery", "--output=jsonproto", "--noshow_progress", query)
+      _bazel(
+          bazel,
+          options,
+          "aquery",
+          "--output=jsonproto",
+          "--noshow_progress",
+          query,
+      )
   )["actions"]
 
 
@@ -44,32 +57,57 @@ def main():
       description="Generates compile_commands.json for gVisor's C++ code."
   )
   parser.add_argument(
+      "--bazel",
+      default="bazel",
+      help=(
+          "Bazel command, including any startup options (default: %(default)s)."
+      ),
+  )
+  parser.add_argument(
+      "--bazel-options",
+      default="",
+      help="Options passed through to Bazel calls.",
+  )
+  parser.add_argument(
+      "--output",
+      type=pathlib.Path,
+      default=pathlib.Path(__file__).resolve().parent.parent / "compile_commands.json",
+      help="Path to the compilation database.",
+  )
+  parser.add_argument(
       "targets",
       nargs="*",
-      default=["//test/..."],
+      default=["//test/...", "//tools/..."],
       help="Bazel targets to index (default: %(default)s).",
   )
   args = parser.parse_args()
+  path = args.output.resolve()
   targets = args.targets
+  bazel = shlex.split(args.bazel)
+  options = shlex.split(args.bazel_options)
 
-  workspace = Path(__file__).parent.parent.resolve()
+  workspace = pathlib.Path(__file__).parent.parent.resolve()
   os.chdir(workspace)
 
   _bazel(
+      bazel,
+      options,
       "build",
       "--aspects=//tools:cc_compile_inputs.bzl%cc_compile_inputs",
       "--output_groups=cc_compile_inputs",
       *targets,
   )
-  execroot = Path(_bazel("info", "execution_root").strip())
+  execroot = pathlib.Path(
+      _bazel(bazel, options, "info", "execution_root").strip()
+  )
 
   database = []
   seen = set()
-  for action in _compile_actions(targets):
+  for action in _compile_actions(bazel, options, targets):
     arguments = action["arguments"]
     if "-c" not in arguments:
       continue
-    source = Path(arguments[arguments.index("-c") + 1])
+    source = pathlib.Path(arguments[arguments.index("-c") + 1])
 
     # Skip third-party code.
     if "external" in source.parts:
@@ -92,8 +130,7 @@ def main():
         "arguments": arguments,
     })
 
-  path = os.path.join(workspace, "compile_commands.json")
-  with open(path, "w") as out:
+  with path.open("w") as out:
     json.dump(database, out, indent=4)
   print(f"generated {path}: {len(database)} entries")
   return 0

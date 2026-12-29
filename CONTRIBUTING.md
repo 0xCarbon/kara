@@ -2,17 +2,29 @@
 
 Want to contribute? Great! First, read this page.
 
-## Contributor License Agreement
+For questions about development, use the [#gvisor-dev][slack-gvisor-dev] channel
+in the CNCF Slack workspace. Before you can join the channel, get an invitation
+from the self-service page at [slack.cncf.io][cncf-slack-invite] and accept it
+in your email.
 
-Contributions to this project must be accompanied by a Contributor License
-Agreement. You (or your employer) retain the copyright to your contribution;
-this simply gives us permission to use and redistribute your contributions as
-part of the project. Head over to <https://cla.developers.google.com/> to see
-your current agreements on file or to sign a new one.
+## Developer Certificate of Origin
 
-You generally only need to submit a CLA once, so if you've already submitted one
-(even if it was for a different project), you probably don't need to do it
-again.
+Contributions to this project must be signed off under the
+[Developer Certificate of Origin][dco] (DCO). You retain the copyright to your
+contribution. The sign-off certifies that you wrote the contribution, or that
+you otherwise have the right to submit it under the project's open source
+license.
+
+To sign off, add a `Signed-off-by` line to each commit message. The line must
+use your real name, and the same email address as the commit author:
+
+```
+Signed-off-by: Jane Doe <jane.doe@example.com>
+```
+
+Git adds this line for you when you use `git commit -s`. To sign off on your
+last commit after you made it, use `git commit --amend -s`. To sign off on your
+last N commits, use `git rebase --signoff HEAD~N`.
 
 ## AI tool Use
 
@@ -32,24 +44,8 @@ quality, and maintainability. **AI should augment your abilities, not replace
 your critical judgment.** Contributors should ensure their work meets a high
 standard before seeking review, respecting maintainers' time, and must be
 **prepared to discuss and justify their contributions** during the review
-process.
-
-#### Label AI-assisted Work
-
-**Transparently label all contributions containing substantial AI-generated
-content.** This should be done in the pull request description, commit message,
-or any standard authorship area, for example, by adding
-
-`Assisted-by: <name of the AI tool used>`
-
-to your commit message.
-
-Such transparency is crucial for the community to understand and build best
-practices around AI tool usage. This policy includes, but is not limited to:
-
--   Code changes in a pull request
--   Issues or security vulnerabilities
--   Comments and feedback on pull requests or issues
+process. AI tools must not add `Signed-off-by` lines: only a human can certify
+the [Developer Certificate of Origin](#developer-certificate-of-origin).
 
 ## Editor Setup
 
@@ -66,10 +62,13 @@ clangd compilation database is generated. Afterwards, language server features
 the box" for both Go and C++. VSCode's terminal will open in the dev container,
 where you can run `bazel build`, `bazel test`, and so on to work on gVisor.
 
-For example, you can build and run `runsc` in the dev container as follows:
+For example, you can build and run `runsc` in the dev container as follows. The
+`//:release` target builds `runsc` together with the `gvisor-bin/` directory of
+sidecar binaries, such as the Sentry, that `runsc` runs:
 
 ```
-bazel run //runsc -- --rootless do bash
+bazel build //:release
+bazel-bin/release/runsc --rootless --ignore-cgroups do bash
 ```
 
 Alternatively, it is possible to develop gVisor without a dev container. For the
@@ -80,14 +79,9 @@ run, and test gVisor in a container, which is handled automatically using
 `make`. For example, to build and run `runsc`:
 
 ```
-make copy TARGETS=//runsc DESTINATION=./runsc-dev
-./runsc-dev --rootless do bash
-```
-
-For non-interactive commands, `make run` can be used as a shorthand as follows:
-
-```
-make run TARGETS=//runsc ARGS="--rootless do echo hello world"
+mkdir -p runsc-dev
+make copy TARGETS=//:release DESTINATION=./runsc-dev
+./runsc-dev/runsc --rootless --ignore-cgroups do bash
 ```
 
 In addition, for language server support in C++ files (e.g. the syscall tests):
@@ -100,7 +94,11 @@ should work.
 For LSP integration in other editors, ensure that the environment variable
 `GOPACKAGESDRIVER=tools/gopackagesdriver.sh` is passed along to `gopls`. Also,
 ensure `--allow-config` is passed to `clangd`, which will allow gVisor's
-`.clangd` configuration to take effect.
+`.clangd` configuration to take effect. The Go package driver targets Linux on
+the host CPU architecture by default. Set `GOOS=darwin` to analyze native macOS
+packages, or set `GOARCH` to analyze a different architecture. Set these
+variables rather than `--platforms` so the driver selects source files and
+builds for the same target.
 
 #### Using GOPATH (not recommended)
 
@@ -172,7 +170,8 @@ Rules:
     *   `@com_github_opencontainers_runtime_spec//specs_go:go_default_library`
         (Go import `github.com/opencontainers/runtime-spec/specs_go`).
 
-*   For performance reasons, `runsc boot` may not run the `netpoller` goroutine.
+*   For performance reasons, the Sentry (`gvisor_sentry boot`) may not run the
+    `netpoller` goroutine.
 
 ## Code reviews
 
@@ -180,14 +179,12 @@ Before sending code reviews, run `bazel test ...` to ensure tests are passing.
 
 Code changes are accepted via [pull request][github].
 
-When iterating on a pull request, please amend your commit rather than creating
-new commits on the same branch. Our merge bot applies all commits from the
-branch to master and does not yet support squash merging. If you'd like to
-submit a pull request with multiple commits, please ensure they are independent,
-logical units of work that can be applied separately.
+A pull request can contain multiple commits. To update a pull request, push new
+commits to its branch. You do not need to amend or squash them.
 
-When approved, the change will be submitted by a team member and automatically
-merged into the repository.
+When the pull request is approved, a maintainer merges it into master with
+"Squash and merge". The pull request title and description are the default
+commit message, so keep the title and description accurate.
 
 ## Presubmit checks
 
@@ -196,10 +193,10 @@ Accessing check logs may require membership in the
 
 ## Bug IDs
 
-Some TODOs and NOTEs sprinkled throughout the code have associated IDs of the
-form `b/1234`. These correspond to bugs in our internal bug tracker. Eventually
-these bugs will be moved to the GitHub Issues, but until then they can simply be
-ignored.
+Some TODOs and NOTEs in the code have associated IDs of the form `b/1234`. These
+refer to bugs in Google's internal bug tracker. You can ignore these IDs. Report
+new bugs as [GitHub issues][github-issues]. Report security issues as described
+in [SECURITY.md](SECURITY.md).
 
 ## Build and test with Docker
 
@@ -233,15 +230,11 @@ git checkout origin/master
 bazel run //:gazelle -- update-repos -from_file=go.mod
 ```
 
-## The small print
-
-Contributions made by corporations are covered by a different agreement than the
-one above, the
-[Software Grant and Corporate Contributor License Agreement][gccla].
-
-[gcla]: https://cla.developers.google.com/about/google-individual
-[gccla]: https://cla.developers.google.com/about/google-corporate
-[github]: https://github.com/google/gvisor/compare
+[dco]: https://developercertificate.org/
+[github]: https://github.com/gvisor/gvisor/compare
+[github-issues]: https://github.com/gvisor/gvisor/issues
+[cncf-slack-invite]: https://slack.cncf.io/
+[slack-gvisor-dev]: https://cloud-native.slack.com/archives/C0CCZ4S4V62
 [gvisor-dev-list]: https://groups.google.com/forum/#!forum/gvisor-dev
 [go]: https://go.dev/doc/install
 [bazelisk]: https://github.com/bazelbuild/bazelisk

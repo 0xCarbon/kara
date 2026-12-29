@@ -27,18 +27,13 @@ import (
 
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/mount"
-
-	// Needed for go:embed
-	_ "embed"
+	"gvisor.dev/gvisor/pkg/test/testutil"
 )
 
 // Flags.
 var (
 	setCOSGPU = flag.Bool("cos-gpu", false, "set to configure GPU settings for COS, as opposed to Docker")
 )
-
-//go:embed run_sniffer_copy
-var runSnifferBinary []byte
 
 const (
 	// ioctlSnifferMountPath is the in-container path at which the ioctl sniffer is mounted.
@@ -58,7 +53,15 @@ const (
 func GPURunOpts(sniffGPUOpts SniffGPUOpts) (RunOpts, error) {
 	var mounts []mount.Mount
 	if sniffGPUOpts.DisableSnifferReason == "" {
-		// Extract the sniffer binary to a temporary location.
+		snifferPath, err := testutil.FindFile("tools/ioctl_sniffer/run_sniffer")
+		if err != nil {
+			return RunOpts{}, fmt.Errorf("locating the ioctl sniffer: %w", err)
+		}
+		runSnifferBinary, err := os.ReadFile(snifferPath)
+		if err != nil {
+			return RunOpts{}, fmt.Errorf("reading the ioctl sniffer: %w", err)
+		}
+		// Copy the runfile to a path visible to the Docker daemon.
 		runSniffer, err := os.CreateTemp("", "run_sniffer.*")
 		if err != nil {
 			return RunOpts{}, fmt.Errorf("failed to create temporary file: %w", err)
@@ -306,7 +309,13 @@ func NewCudaVersionFromOutput(out string) (*CudaVersion, error) {
 
 // MaxSuportedCUDAVersion returns the maximum supported by the host machine.
 func MaxSuportedCUDAVersion(ctx context.Context, t *testing.T) (*CudaVersion, error) {
-	c := MakeContainer(ctx, t)
+	return MaxSuportedCUDAVersionWithImage(ctx, t, "gpu/cuda-tests")
+}
+
+// MaxSuportedCUDAVersionWithImage returns the maximum supported CUDA version by the host machine,
+// executing nvidia-smi inside the given image.
+func MaxSuportedCUDAVersionWithImage(ctx context.Context, tb testing.TB, image string) (*CudaVersion, error) {
+	c := MakeContainer(ctx, tb)
 	defer c.CleanUp(ctx)
 	opts, err := GPURunOpts(SniffGPUOpts{
 		DisableSnifferReason: "Get CUDA Version",
@@ -315,11 +324,18 @@ func MaxSuportedCUDAVersion(ctx context.Context, t *testing.T) (*CudaVersion, er
 	if err != nil {
 		return nil, fmt.Errorf("could not create opts: %w", err)
 	}
-	opts.Image = "gpu/cuda-tests"
+	opts.Image = image
+	opts.Entrypoint = []string{"nvidia-smi"}
+	opts.Env = append(opts.Env,
+		"PATH=/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+		"LD_LIBRARY_PATH=/usr/local/nvidia/lib64:/usr/local/nvidia/lib:/usr/local/cuda/lib64",
+	)
+	// Clear sniffGPUOpts so c.config doesn't inspect the image and restore its default Cmd.
+	opts.sniffGPUOpts = nil
 
-	out, err := c.Run(ctx, opts, "nvidia-smi")
+	out, err := c.Run(ctx, opts)
 	if err != nil {
-		return nil, fmt.Errorf("failed to run container: %w", err)
+		return nil, fmt.Errorf("failed to run container: %w (output: %q)", err, out)
 	}
 
 	return NewCudaVersionFromOutput(out)

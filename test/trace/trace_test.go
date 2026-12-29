@@ -16,6 +16,8 @@
 package trace
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"os/exec"
@@ -164,8 +166,8 @@ func validatePoints(t *testing.T, msgs []test.Message, matchers map[pb.MessageTy
 }
 
 func checkTimeNs(ns int64) error {
-	if ns <= int64(cutoffTime.Nanosecond()) {
-		return fmt.Errorf("time: got: %d (%v), should not be less than %d (%v)", ns, time.Unix(0, ns), cutoffTime.Nanosecond(), cutoffTime)
+	if ns <= cutoffTime.UnixNano() {
+		return fmt.Errorf("time: got: %d (%v), should be greater than %d (%v)", ns, time.Unix(0, ns), cutoffTime.UnixNano(), cutoffTime)
 	}
 	return nil
 }
@@ -349,12 +351,13 @@ func checkSyscallRead(msg test.Message) error {
 		// Although negative FD is possible, it doesn't happen in the test.
 		return fmt.Errorf("read negative FD: %d", p.Fd)
 	}
-	if p.HasOffset {
-		// Workload always uses 20 for read offsets (account for partial reads).
-		if lower, upper := int64(20), int64(120); p.Offset < lower && p.Offset > upper {
+	if p.HasOffset && strings.HasSuffix(p.FdPath, "/read-write.txt") {
+		// runReadWrite uses 20 for read offsets (account for partial reads).
+		// Other files, such as shared libraries, can be read at any offset.
+		if lower, upper := int64(20), int64(120); p.Offset < lower || p.Offset > upper {
 			return fmt.Errorf("invalid offset, got: %d, want: [%d, %d]", p.Offset, lower, upper)
 		}
-	} else if p.Offset != 0 {
+	} else if !p.HasOffset && p.Offset != 0 {
 		return fmt.Errorf("offset should be 0: %+v", &p)
 	}
 	if p.Flags != 0 && p.Flags != unix.RWF_HIPRI {
@@ -375,12 +378,12 @@ func checkSyscallWrite(msg test.Message) error {
 		// Although negative FD is possible, it doesn't happen in the test.
 		return fmt.Errorf("write negative FD: %d", p.Fd)
 	}
-	if p.HasOffset {
-		// Workload always uses 10 for write offsets (account for partial writes).
-		if lower, upper := int64(10), int64(110); p.Offset < lower && p.Offset > upper {
+	if p.HasOffset && strings.HasSuffix(p.FdPath, "/read-write.txt") {
+		// runReadWrite uses 10 for write offsets (account for partial writes).
+		if lower, upper := int64(10), int64(110); p.Offset < lower || p.Offset > upper {
 			return fmt.Errorf("invalid offset, got: %d, want: [%d, %d]", p.Offset, lower, upper)
 		}
-	} else if p.Offset != 0 {
+	} else if !p.HasOffset && p.Offset != 0 {
 		return fmt.Errorf("offset should be 0: %+v", &p)
 	}
 	if p.Flags != 0 && p.Flags != unix.RWF_HIPRI {
@@ -418,11 +421,11 @@ func checkSentryExec(msg test.Message) error {
 		return err
 	}
 
-	if want := "/bin/true"; !strings.Contains(p.BinaryPath, want) && p.Argv[0] != "test_memfd" {
-		return fmt.Errorf("wrong BinaryPath, got: %q, want substring: %q", p.BinaryPath, want)
-	}
 	if len(p.Argv) == 0 {
 		return fmt.Errorf("empty Argv")
+	}
+	if want := "/bin/true"; !strings.Contains(p.BinaryPath, want) && p.Argv[0] != "test_memfd" {
+		return fmt.Errorf("wrong BinaryPath, got: %q, want substring: %q", p.BinaryPath, want)
 	}
 
 	// workload.cc fires distinct execution workloads:
@@ -500,18 +503,12 @@ func checkSentryExec(msg test.Message) error {
 		// expected SHA256.
 		binaryPathForSha256 = "/bin/true"
 	}
-	out, err := exec.Command("sha256sum", binaryPathForSha256).CombinedOutput()
+	binary, err := os.ReadFile(binaryPathForSha256)
 	if err != nil {
-		return fmt.Errorf("Not able to calculate SHA256sum: %v", err)
+		return fmt.Errorf("Not able to read %q: %v", binaryPathForSha256, err)
 	}
-	want, _, _ := strings.Cut(string(out), " ")
-
-	got := ""
-	for _, b := range p.BinarySha256 {
-		got += fmt.Sprintf("%02x", b)
-	}
-	if want != got {
-		return fmt.Errorf("BinarySHA256, got: %q, want: %q", got, want)
+	if want := sha256.Sum256(binary); !bytes.Equal(p.BinarySha256, want[:]) {
+		return fmt.Errorf("BinarySHA256, got: %x, want: %x", p.BinarySha256, want)
 	}
 
 	if p.BinaryOverlayfsUpper {
@@ -697,11 +694,26 @@ func checkSyscallChdir(msg test.Message) error {
 	if err := checkContextData(p.ContextData); err != nil {
 		return err
 	}
-	if p.Fd < 3 && p.Fd != unix.AT_FDCWD { // Constant used for all file-related syscalls.
-		return fmt.Errorf("invalid FD: %d", p.Fd)
-	}
-	if want := "trace_test.abc"; !strings.Contains(p.Pathname, want) {
-		return fmt.Errorf("wrong Pathname, got: %q, want: %q", p.Pathname, want)
+	switch p.Sysno {
+	case unix.SYS_CHDIR:
+		if p.Fd != unix.AT_FDCWD {
+			return fmt.Errorf("invalid FD: %d", p.Fd)
+		}
+		if want := "trace_test.abc"; !strings.Contains(p.Pathname, want) {
+			return fmt.Errorf("wrong Pathname, got: %q, want: %q", p.Pathname, want)
+		}
+	case unix.SYS_FCHDIR:
+		if p.Fd < 3 {
+			return fmt.Errorf("invalid FD: %d", p.Fd)
+		}
+		if p.Pathname != "" {
+			return fmt.Errorf("unexpected Pathname: %q", p.Pathname)
+		}
+		if want := "/trace_test.abc"; !strings.HasSuffix(p.FdPath, want) {
+			return fmt.Errorf("wrong FdPath, got: %q, want suffix: %q", p.FdPath, want)
+		}
+	default:
+		return fmt.Errorf("invalid syscall number: %d", p.Sysno)
 	}
 
 	return nil

@@ -25,6 +25,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -47,8 +48,20 @@ const (
 	procRoot = "/proc"
 )
 
+// cgroupRootInfo contains info on the cgroups mount from /proc/self/mountinfo.
+type cgroupRootInfo struct {
+	// path is the cgroupfs root.
+	path string
+
+	// nsdelegate is whether the cgroupfs mount has the `nsdelegate` option.
+	nsdelegate bool
+}
+
+// defaultCgroupRoot is used when no cgroup mount is found.
+var defaultCgroupRoot = cgroupRootInfo{path: "/sys/fs/cgroup"}
+
 var (
-	cgroupRootInternal string
+	cgroupRootInternal cgroupRootInfo
 	cgroupRootOnce     sync.Once
 )
 
@@ -57,22 +70,29 @@ func cgroupRoot() string {
 	cgroupRootOnce.Do(func() {
 		cgroupRootInternal = findCgroupRoot()
 	})
-	return cgroupRootInternal
+	return cgroupRootInternal.path
 }
 
-// findCgroupRoot parses /proc/self/mountinfo to dynamically detect the cgroup root path.
+// HasNSDelegate returns whether cgroup2 is mounted with the `nsdelegate`
+// option. Only meaningful when `IsOnlyV2` is true.
+func HasNSDelegate() bool {
+	cgroupRoot() // Populates `cgroupRootInternal`.
+	return cgroupRootInternal.nsdelegate
+}
+
+// findCgroupRoot parses /proc/self/mountinfo to dynamically detect the cgroup root.
 // It defaults to "/sys/fs/cgroup" if detection fails.
-func findCgroupRoot() string {
+func findCgroupRoot() cgroupRootInfo {
 	f, err := os.Open(filepath.Join(procRoot, "self/mountinfo"))
 	if err != nil {
-		return "/sys/fs/cgroup"
+		return defaultCgroupRoot
 	}
 	defer f.Close()
 
 	return parseCgroupRoot(f)
 }
 
-func parseCgroupRoot(r io.Reader) string {
+func parseCgroupRoot(r io.Reader) cgroupRootInfo {
 	scanner := bufio.NewScanner(r)
 	for scanner.Scan() {
 		fields := strings.Fields(scanner.Text())
@@ -81,19 +101,26 @@ func parseCgroupRoot(r io.Reader) string {
 		}
 		fstype := fields[len(fields)-3]
 		if fstype == cgroupv1FsName || fstype == cgroupv2FsName {
+			// The last field holds the superblock options.
+			info := cgroupRootInfo{
+				nsdelegate: fstype == cgroupv2FsName && slices.Contains(strings.Split(fields[len(fields)-1], ","), "nsdelegate"),
+			}
 			mountPoint := fields[4]
 			// If mountPoint is a controller subdirectory (e.g., /sys/fs/cgroup/memory,
-			// /sys/fs/cgroup/cpu,cpuacct, or /sys/fs/cgroup/unified), return its parent
-			// directory as the cgroup root. Otherwise, return mountPoint directly
+			// /sys/fs/cgroup/cpu,cpuacct, or /sys/fs/cgroup/unified), use its parent
+			// directory as the cgroup root. Otherwise, use mountPoint directly
 			// (e.g., /sys/fs/cgroup or /dev/cgroup).
 			base := filepath.Base(mountPoint)
-			if _, ok := controllers[base]; ok || base == "unified" || strings.Contains(base, ",") {
-				return filepath.Dir(mountPoint)
+			name := strings.TrimPrefix(base, "name=")
+			if _, ok := controllers[name]; ok || base == "unified" || strings.Contains(base, ",") {
+				info.path = filepath.Dir(mountPoint)
+			} else {
+				info.path = mountPoint
 			}
-			return mountPoint
+			return info
 		}
 	}
-	return "/sys/fs/cgroup"
+	return defaultCgroupRoot
 }
 
 var controllers = map[string]controller{
@@ -108,11 +135,18 @@ var controllers = map[string]controller{
 
 	// These controllers either don't have anything in the OCI spec or is
 	// irrelevant for a sandbox.
-	"cpuacct":    &noop{},
-	"devices":    &noop{},
-	"freezer":    &noop{},
+	"borglet": &noop{},
+	"cpuacct": &noop{},
+	"devices": &noop{},
+	"freezer": &noop{},
+	"io":      &noop{},
+	"job":     &noop{},
+	"misc":    &noop{},
+	// Optional: runsc functions correctly without v1 netcg or /dev/cgroup/net.
+	"net":        &noop{},
 	"perf_event": &noop{},
 	"rdma":       &noop{},
+	"rlimit":     &noop{},
 	"systemd":    &noop{},
 }
 
@@ -282,7 +316,7 @@ func loadPathsHelper(cgroup, mountinfo io.Reader, unified bool) (map[string]stri
 	for scanner.Scan() {
 		// Format: ID:[name=]controller1,controller2:path
 		// Example: 2:cpu,cpuacct:/user.slice
-		tokens := strings.Split(scanner.Text(), ":")
+		tokens := strings.SplitN(scanner.Text(), ":", 3)
 		if len(tokens) != 3 {
 			return nil, fmt.Errorf("invalid cgroups file, line: %q", scanner.Text())
 		}
@@ -367,6 +401,10 @@ type Cgroup interface {
 	Update(res *specs.LinuxResources) error
 	Uninstall() error
 	Join() (func(), error)
+	// AllowDevices lets processes in the cgroup access the devices matched by
+	// rules, besides those allowed by earlier calls from any process. Other
+	// devices are denied.
+	AllowDevices(rules []DeviceRule) error
 	CloneIntoCgroup() (*os.File, error)
 	CPUQuota() (int64, error)
 	CPUPeriod() (int64, error)
@@ -407,6 +445,34 @@ func NewFromPath(cgroupsPath string, useSystemd bool) (Cgroup, error) {
 // cgroup path to be in the form `slice:prefix:name`.
 func NewFromPid(pid int, useSystemd bool) (Cgroup, error) {
 	return new(strconv.Itoa(pid), "", useSystemd)
+}
+
+// NewSelf loads the cgroup of the current process for inspection. Unlike
+// NewFromPid, it preserves the leaf cgroup path on cgroup v2 rather than
+// resolving its parent directory.
+func NewSelf() (Cgroup, error) {
+	parents, err := loadPaths("self")
+	if err != nil {
+		return nil, fmt.Errorf("finding current cgroups: %w", err)
+	}
+	return newSelf(parents, IsOnlyV2(), cgroupRoot())
+}
+
+func newSelf(parents map[string]string, isV2 bool, root string) (Cgroup, error) {
+	if isV2 {
+		p, ok := parents[cgroup2Key]
+		if !ok {
+			return nil, ErrInvalidGroupPath
+		}
+		return &cgroupV2{
+			Mountpoint: root,
+			Path:       p,
+		}, nil
+	}
+	return &cgroupV1{
+		Parents: parents,
+		Own:     make(map[string]bool),
+	}, nil
 }
 
 // LikelySystemdPath returns true if the path looks like a systemd path. This is
@@ -477,6 +543,38 @@ func new(pid, cgroupsPath string, useSystemd bool) (Cgroup, error) {
 	}
 	log.Debugf("New cgroup for pid: %s, %T: %+v", pid, cg, cg)
 	return cg, nil
+}
+
+// OwnsCPULimit returns whether `Install` set `cg`'s CPU limit, i.e. it created
+// the cgroup rather than finding it pre-configured.
+func OwnsCPULimit(cg Cgroup) bool {
+	switch c := cg.(type) {
+	case *cgroupSystemd:
+		return true
+	case *cgroupV2:
+		return slices.Contains(c.Own, c.MakePath(""))
+	case *cgroupV1:
+		return c.Own["cpu"]
+	default:
+		return false
+	}
+}
+
+// InstallSubcontainerCompatDir creates the host-side cgroup directory for a
+// subcontainer so cAdvisor (and other inotify-based tools) can discover it,
+// populating the container_spec_* limit files from res when non-nil. The
+// directory is tracked by cg for removal at Uninstall.
+//
+// systemd v2 is routed through installCompatDir, which mkdirs directly instead
+// of registering a process-less transient unit. cgroupfs (v1 / non-systemd v2)
+// delegates to Install, which already creates the directory and writes the
+// same files. The compat cgroup is process-less, so these limits have no
+// accounting effect; runtime counters stay zero (see #13067).
+func InstallSubcontainerCompatDir(cg Cgroup, res *specs.LinuxResources) error {
+	if sd, ok := cg.(*cgroupSystemd); ok {
+		return sd.installCompatDir(res)
+	}
+	return cg.Install(res)
 }
 
 // CgroupJSON is a wrapper for Cgroup that can be encoded to JSON.
@@ -643,7 +741,7 @@ func createController(c Cgroup, name string) (bool, error) {
 	path := c.MakePath(name)
 	log.Debugf("Creating cgroup %q: %q", name, path)
 	if err := os.MkdirAll(path, 0755); err != nil {
-		return errors.Is(err, unix.EROFS), err
+		return errors.Is(err, unix.EROFS) || errors.Is(err, unix.EACCES), err
 	}
 	return false, nil
 }
@@ -665,7 +763,7 @@ func (c *cgroupV1) Uninstall() error {
 		// might get EBUSY, so we retry for a few seconds until it succeeds.
 		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
-		b := backoff.WithContext(backoff.NewConstantBackOff(100*time.Millisecond), ctx)
+		b := backoff.WithContext(rmdirBackOff(), ctx)
 		fn := func() error {
 			err := unix.Rmdir(path)
 			if os.IsNotExist(err) {
@@ -742,6 +840,9 @@ func (c *cgroupV1) CPUQuota() (int64, error) {
 	path := c.MakePath("cpu")
 	quota, err := getInt(path, "cpu.cfs_quota_us")
 	if err != nil {
+		if os.IsNotExist(err) {
+			return -1, nil
+		}
 		return -1, err
 	}
 	return int64(quota), nil
@@ -752,6 +853,9 @@ func (c *cgroupV1) CPUPeriod() (int64, error) {
 	path := c.MakePath("cpu")
 	period, err := getInt(path, "cpu.cfs_period_us")
 	if err != nil {
+		if os.IsNotExist(err) {
+			return -1, nil
+		}
 		return -1, err
 	}
 	return int64(period), nil
@@ -866,7 +970,22 @@ func (*memory) set(spec *specs.LinuxResources, path string) error {
 }
 
 type cpu struct {
-	mandatory
+}
+
+func (*cpu) optional() bool {
+	return true
+}
+
+func (*cpu) skip(spec *specs.LinuxResources) error {
+	if spec != nil && spec.CPU != nil &&
+		((spec.CPU.Shares != nil && *spec.CPU.Shares != 0) ||
+			(spec.CPU.Quota != nil && *spec.CPU.Quota > 0) ||
+			(spec.CPU.Period != nil && *spec.CPU.Period != 0) ||
+			(spec.CPU.RealtimePeriod != nil && *spec.CPU.RealtimePeriod != 0) ||
+			(spec.CPU.RealtimeRuntime != nil && *spec.CPU.RealtimeRuntime > 0)) {
+		return fmt.Errorf("cpu controller is missing but limits are set in OCI spec")
+	}
+	return nil
 }
 
 func (*cpu) set(spec *specs.LinuxResources, path string) error {
@@ -930,7 +1049,22 @@ func (*blockIO) optional() bool {
 }
 
 func (*blockIO) skip(spec *specs.LinuxResources) error {
-	if spec != nil && spec.BlockIO != nil {
+	if spec == nil || spec.BlockIO == nil {
+		return nil
+	}
+
+	// Docker always populates BlockIO, even when no I/O limits are set
+	// (empty object, or Weight explicitly set to 0). Treat those as
+	// "no limits" so runsc still starts when the blkio controller is
+	// absent from the host.
+	b := spec.BlockIO
+	if (b.Weight != nil && *b.Weight != 0) ||
+		(b.LeafWeight != nil && *b.LeafWeight != 0) ||
+		len(b.WeightDevice) > 0 ||
+		len(b.ThrottleReadBpsDevice) > 0 ||
+		len(b.ThrottleWriteBpsDevice) > 0 ||
+		len(b.ThrottleReadIOPSDevice) > 0 ||
+		len(b.ThrottleWriteIOPSDevice) > 0 {
 		return fmt.Errorf("blkio controller is missing but limits are set in OCI spec")
 	}
 	return nil
@@ -1098,11 +1232,23 @@ func RunInCgroup(cg Cgroup, fn func(cloneIntoCgroupFD *os.File) error) error {
 		defer cgroupFD.Close()
 		return fn(cgroupFD)
 	}
-	log.Warningf("Cannot clone children directly into cgroup %q: %v. Joining it instead. This slows down gVisor startup and checkpoint/restore.", cg.MakePath(""), err)
+	log.Warningf("PERF: Cannot clone children directly into cgroup %q: %v. Joining it instead. This slows down gVisor startup and checkpoint/restore.", cg.MakePath(""), err)
 	restore, err := cg.Join()
 	if err != nil {
 		return err
 	}
 	defer restore()
 	return fn(nil)
+}
+
+// rmdirBackOff returns the wait times between attempts to remove cgroup
+// directories.
+func rmdirBackOff() backoff.BackOff {
+	b := backoff.NewExponentialBackOff()
+	b.InitialInterval = 500 * time.Microsecond
+	b.Multiplier = 1.25
+	b.RandomizationFactor = 0
+	b.MaxInterval = 20 * time.Millisecond
+	b.MaxElapsedTime = 0
+	return b
 }

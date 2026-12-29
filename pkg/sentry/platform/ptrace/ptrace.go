@@ -46,10 +46,10 @@ package ptrace
 
 import (
 	"math"
+	"sync/atomic"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	pkgcontext "gvisor.dev/gvisor/pkg/context"
-	"gvisor.dev/gvisor/pkg/fd"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/hostmm"
@@ -83,6 +83,9 @@ type context struct {
 	// interrupt is the interrupt context.
 	interrupt interrupt.Forwarder
 
+	// thread is the subprocess thread this context used for its last switch.
+	thread atomic.Pointer[thread]
+
 	// mu protects the following fields.
 	mu sync.Mutex
 
@@ -104,7 +107,15 @@ type context struct {
 func (*PTrace) NewContext(ctx pkgcontext.Context) platform.Context {
 	c := new(context)
 	c.archContext.init(ctx)
+	c.interrupt.Dst = c
 	return c
+}
+
+// NotifyInterrupt implements interrupt.Receiver.NotifyInterrupt.
+func (c *context) NotifyInterrupt() {
+	if t := c.thread.Load(); t != nil {
+		t.NotifyInterrupt()
+	}
 }
 
 // Switch runs the provided context in the given address space.
@@ -168,6 +179,12 @@ restart:
 	// See if this can be handled as a CPUID instruction.
 	if linux.Signal(si.Signo) == linux.SIGSEGV && platform.TryCPUIDEmulate(ctx, mm, ac) {
 		goto restart
+	}
+
+	// Only page faults carry an access type. Other SIGSEGVs, e.g. general
+	// protection faults (SI_KERNEL), are delivered as plain signals.
+	if si.Code != linux.SEGV_MAPERR && si.Code != linux.SEGV_ACCERR {
+		return &si, hostarch.NoAccess, platform.ErrContextSignal
 	}
 
 	// Got a page fault. Ideally, we'd get real fault type here, but ptrace
@@ -284,7 +301,7 @@ func (*PTrace) MaxUserAddress() hostarch.Addr {
 }
 
 // NewAddressSpace returns a new subprocess.
-func (p *PTrace) NewAddressSpace() (platform.AddressSpace, error) {
+func (p *PTrace) NewAddressSpace(opts platform.AddressSpaceOptions) (platform.AddressSpace, error) {
 	return newSubprocess(globalPool.master.createStub)
 }
 
@@ -297,17 +314,6 @@ type constructor struct{}
 
 func (*constructor) New(opts platform.Options) (platform.Platform, error) {
 	return NewWithOptions(opts)
-}
-
-func (*constructor) OpenDevice(_ string) (*fd.FD, error) {
-	return nil, nil
-}
-
-// Flags implements platform.Constructor.Flags().
-func (*constructor) Requirements() platform.Requirements {
-	return platform.Requirements{
-		RequiresCapSysPtrace: true,
-	}
 }
 
 func init() {

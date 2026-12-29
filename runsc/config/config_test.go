@@ -17,12 +17,37 @@ package config
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"gvisor.dev/gvisor/runsc/flag"
 )
+
+func TestDeviceCgroupPolicy(t *testing.T) {
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	RegisterFlags(fs)
+	f := fs.Lookup("device-cgroup")
+	if f.DefValue != "enforce" {
+		t.Errorf("default device cgroup policy = %q, want enforce", f.DefValue)
+	}
+	for _, value := range []string{"best-effort", "skip", "enforce"} {
+		if err := fs.Set(f.Name, value); err != nil {
+			t.Fatalf("setting --device-cgroup=%s: %v", value, err)
+		}
+		c, err := NewFromFlags(fs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := c.DeviceCgroup.String(); got != value {
+			t.Errorf("device cgroup policy = %q, want %q", got, value)
+		}
+	}
+	if err := fs.Set(f.Name, "off"); err == nil {
+		t.Error("setting --device-cgroup=off succeeded")
+	}
+}
 
 func TestDefault(t *testing.T) {
 	testFlags := flag.NewFlagSet("test", flag.ContinueOnError)
@@ -37,11 +62,38 @@ func TestDefault(t *testing.T) {
 	if c.GoferNetworkNamespace != GoferNetworkNamespaceNull {
 		t.Errorf("GoferNetworkNamespace=%q, want null", c.GoferNetworkNamespace)
 	}
+	if c.UseNetworkProxy() {
+		t.Errorf("UseNetworkProxy()=true, want false")
+	}
 
 	// All defaults doesn't require setting flags.
 	flags := c.ToFlags()
 	if len(flags) > 0 {
 		t.Errorf("default flags not set correctly for: %s", flags)
+	}
+}
+
+func TestRegisterFlagsXDPIsolation(t *testing.T) {
+	first := flag.NewFlagSet("first", flag.ContinueOnError)
+	RegisterFlags(first)
+	if err := first.Set("EXPERIMENTAL-xdp", "ns"); err != nil {
+		t.Fatal(err)
+	}
+
+	second := flag.NewFlagSet("second", flag.ContinueOnError)
+	RegisterFlags(second)
+	fl := second.Lookup("EXPERIMENTAL-xdp")
+	if got := fl.DefValue; got != "off" {
+		t.Errorf("second FlagSet default = %q, want off", got)
+	}
+	if got := fl.Value.String(); got != "off" {
+		t.Errorf("second FlagSet value = %q, want off", got)
+	}
+	if err := second.Set("EXPERIMENTAL-xdp", "redirect:eth0"); err != nil {
+		t.Fatal(err)
+	}
+	if got := first.Lookup("EXPERIMENTAL-xdp").Value.String(); got != "ns" {
+		t.Errorf("first FlagSet value = %q, want ns", got)
 	}
 }
 
@@ -82,6 +134,87 @@ func TestFromFlags(t *testing.T) {
 	}
 	if want := GoferNetworkNamespaceHost; c.GoferNetworkNamespace != want {
 		t.Errorf("GoferNetworkNamespace=%v, want: %v", c.GoferNetworkNamespace, want)
+	}
+
+	if err := testFlags.Lookup("network").Value.Set("sandbox"); err != nil {
+		t.Errorf("Flag set: %v", err)
+	}
+	if err := testFlags.Lookup("network-proxy-path").Value.Set("/run/netproxy.sock"); err != nil {
+		t.Errorf("Flag set: %v", err)
+	}
+	if err := testFlags.Lookup("gctrace").Value.Set("1"); err != nil {
+		t.Errorf("Flag set: %v", err)
+	}
+	c, err = NewFromFlags(testFlags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "/run/netproxy.sock"; c.NetworkProxyPath != want || !c.UseNetworkProxy() {
+		t.Errorf("NetworkProxyPath=%q UseNetworkProxy()=%v, want %q and true", c.NetworkProxyPath, c.UseNetworkProxy(), want)
+	}
+	if want := 1; c.GCTrace != want {
+		t.Errorf("GCTrace=%d, want %d", c.GCTrace, want)
+	}
+
+	if err := testFlags.Lookup("network-proxy-path").Value.Set(""); err != nil {
+		t.Errorf("Flag set: %v", err)
+	}
+	if err := testFlags.Lookup("netgofer").Value.Set("proxy"); err != nil {
+		t.Errorf("Flag set: %v", err)
+	}
+	c, err = NewFromFlags(testFlags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := NetgoferModeProxy; c.Netgofer != want || !c.UseNetworkProxy() || c.Netgofer.AllowLoopback() {
+		t.Errorf("Netgofer=%v UseNetworkProxy()=%v AllowLoopback()=%v, want %v, true, false", c.Netgofer, c.UseNetworkProxy(), c.Netgofer.AllowLoopback(), want)
+	}
+
+	if err := testFlags.Lookup("netgofer").Value.Set("proxy-loopback"); err != nil {
+		t.Errorf("Flag set: %v", err)
+	}
+	c, err = NewFromFlags(testFlags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Netgofer != NetgoferModeProxyLoopback || !c.Netgofer.Enabled() || !c.Netgofer.AllowLoopback() {
+		t.Errorf("Netgofer=%v Enabled()=%v AllowLoopback()=%v, want NetgoferModeProxyLoopback, true, true", c.Netgofer, c.Netgofer.Enabled(), c.Netgofer.AllowLoopback())
+	}
+	if err := testFlags.Lookup("netgofer").Value.Set("proxy"); err != nil {
+		t.Fatal(err)
+	}
+	if err := testFlags.Lookup("passt-binary").Value.Set("/usr/bin/passt"); err != nil {
+		t.Fatal(err)
+	}
+	c, err = NewFromFlags(testFlags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "/usr/bin/passt"; c.PasstBinary != want || c.Netgofer != NetgoferModeProxy {
+		t.Errorf("PasstBinary=%q Netgofer=%v, want %q and %v", c.PasstBinary, c.Netgofer, want, NetgoferModeProxy)
+	}
+	if err := testFlags.Lookup("netgofer").Value.Set("off"); err != nil {
+		t.Fatal(err)
+	}
+	c, err = NewFromFlags(testFlags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "/usr/bin/passt"; c.PasstBinary != want || c.UseNetworkProxy() {
+		t.Errorf("PasstBinary=%q UseNetworkProxy()=%v, want %q and false", c.PasstBinary, c.UseNetworkProxy(), want)
+	}
+	if err := testFlags.Lookup("passt-binary").Value.Set(""); err != nil {
+		t.Fatal(err)
+	}
+	if err := testFlags.Lookup("rdmaproxy").Value.Set("true"); err != nil {
+		t.Fatal(err)
+	}
+	c, err = NewFromFlags(testFlags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.RDMAProxy || c.UseNetworkProxy() {
+		t.Errorf("RDMAProxy=%v UseNetworkProxy()=%v, want true and false", c.RDMAProxy, c.UseNetworkProxy())
 	}
 }
 
@@ -250,14 +383,29 @@ func TestInvalidFlags(t *testing.T) {
 			error: "expected format is --overlay2",
 		},
 		{
-			name:  "sidecar-usage-policy",
-			value: "invalid",
-			error: "invalid value \"invalid\"; must be DEFAULT, STRICT, or LEGACY_DEPRECATED_SLOW_EMBEDDED_FALLBACK",
-		},
-		{
 			name:  "sidecar-release-enforcement-policy",
 			value: "invalid",
 			error: "invalid value \"invalid\"; must be NEVER, ALWAYS, or IF_RELEASE_BUILD",
+		},
+		{
+			name:  "sidecar-usage-policy",
+			value: "invalid",
+			error: "invalid value \"invalid\"; must be DEFAULT or STRICT",
+		},
+		{
+			name:  "sidecar-usage-policy",
+			value: "LEGACY_DEPRECATED_SLOW_EMBEDDED_FALLBACK",
+			error: "the embedded sidecar fallback has been removed",
+		},
+		{
+			name:  "netgofer",
+			value: "invalid",
+			error: "invalid netgofer mode",
+		},
+		{
+			name:  "uts-namespace-policy",
+			value: "invalid",
+			error: "invalid UTS namespace policy",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -276,6 +424,16 @@ func TestValidationFail(t *testing.T) {
 		flags map[string]string
 		error string
 	}{
+		{
+			name:  "heap rate without profile",
+			flags: map[string]string{"profile-heap-rate": "1"},
+			error: "profile-heap-rate flag requires enabling profiling",
+		},
+		{
+			name:  "negative heap rate",
+			flags: map[string]string{"profile": "true", "profile-heap-rate": "-1"},
+			error: "profile-heap-rate must be >= 0",
+		},
 		{
 			name: "shared+overlay",
 			flags: map[string]string{
@@ -354,6 +512,131 @@ func TestValidationFail(t *testing.T) {
 			},
 			error: "overlay flag has been replaced with overlay2 flag",
 		},
+		{
+			name: "rdmaproxy+network-proxy-path",
+			flags: map[string]string{
+				"rdmaproxy":          "true",
+				"network-proxy-path": "/run/netproxy.sock",
+			},
+			error: "rdmaproxy flag is incompatible with netgofer and network-proxy-path flags",
+		},
+		{
+			name: "rdmaproxy+netgofer",
+			flags: map[string]string{
+				"rdmaproxy": "true",
+				"netgofer":  "proxy",
+			},
+			error: "rdmaproxy flag is incompatible with netgofer and network-proxy-path flags",
+		},
+		{
+			name: "network-proxy-path+network:none",
+			flags: map[string]string{
+				"network-proxy-path": "/run/netproxy.sock",
+				"network":            "none",
+			},
+			error: "network-proxy-path flag is only supported with sandbox networking",
+		},
+		{
+			name: "network-proxy-path+network:host",
+			flags: map[string]string{
+				"network-proxy-path": "/run/netproxy.sock",
+				"network":            "host",
+			},
+			error: "network-proxy-path flag is only supported with sandbox networking",
+		},
+		{
+			name: "network-proxy-path:relative",
+			flags: map[string]string{
+				"network-proxy-path": "relative/netproxy.sock",
+			},
+			error: "network-proxy-path must be an absolute path",
+		},
+		{
+			name: "network-proxy-path:abstract",
+			flags: map[string]string{
+				"network-proxy-path": "@netproxy",
+			},
+			error: "network-proxy-path must be an absolute path",
+		},
+		{
+			name: "network-proxy-path+xdp",
+			flags: map[string]string{
+				"network-proxy-path": "/run/netproxy.sock",
+				"EXPERIMENTAL-xdp":   "ns",
+			},
+			error: "network-proxy-path flag is incompatible with XDP",
+		},
+		{
+			name: "platform_device_path:malformed-pair",
+			flags: map[string]string{
+				"platform_device_path": "kvm=/dev/kvm,/dev/other",
+			},
+			error: "expected format is --platform_device_path",
+		},
+		{
+			name: "platform_device_path:duplicate-platform",
+			flags: map[string]string{
+				"platform_device_path": "kvm=/dev/kvm,kvm=/dev/kvm2",
+			},
+			error: "names platform \"kvm\" more than once",
+		},
+		{
+			name: "platform_device_path:auto-single-path",
+			flags: map[string]string{
+				"platform":             PlatformAuto,
+				"platform_device_path": "/dev/kvm2",
+			},
+			error: "--platform=auto accepts only --platform_device_path={platform}={path}",
+		},
+		{
+			name: "netgofer+network:none",
+			flags: map[string]string{
+				"netgofer": "proxy",
+				"network":  "none",
+			},
+			error: "netgofer flag is only supported with sandbox networking",
+		},
+		{
+			name: "netgofer+network:host",
+			flags: map[string]string{
+				"netgofer": "proxy",
+				"network":  "host",
+			},
+			error: "netgofer flag is only supported with sandbox networking",
+		},
+		{
+			name: "netgofer+xdp",
+			flags: map[string]string{
+				"netgofer":         "proxy",
+				"EXPERIMENTAL-xdp": "ns",
+			},
+			error: "netgofer flag is incompatible with XDP",
+		},
+		{
+			name: "netgofer+network-proxy-path",
+			flags: map[string]string{
+				"netgofer":           "proxy",
+				"network-proxy-path": "/run/netproxy.sock",
+			},
+			error: "netgofer and network-proxy-path flags cannot both be set",
+		},
+		{
+			name: "passt-binary:relative",
+			flags: map[string]string{
+				"passt-binary": "passt",
+			},
+			error: "passt-binary must be an absolute path",
+		},
+		{
+			name:  "gctrace:negative",
+			flags: map[string]string{"gctrace": "-1"},
+			error: "gctrace must be in [0,",
+		},
+		{
+			name:  "gctrace:overflow",
+			flags: map[string]string{"gctrace": "2147483648"},
+			error: "gctrace must be in [0,",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			testFlags := flag.NewFlagSet("test", flag.ContinueOnError)
@@ -370,6 +653,57 @@ func TestValidationFail(t *testing.T) {
 	}
 }
 
+func TestPlatformDeviceFor(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		flag     string
+		platform string
+		want     string
+	}{
+		{name: "unset", flag: "", platform: "kvm", want: ""},
+		{name: "single path applies to any platform", flag: "/dev/kvm2", platform: "kvm", want: "/dev/kvm2"},
+		{name: "single path applies to platform without device", flag: "/dev/kvm2", platform: "systrap", want: "/dev/kvm2"},
+		{name: "pair matches", flag: "kvm=/dev/kvm2,other=/dev/other2", platform: "other", want: "/dev/other2"},
+		{name: "pair for other platform is ignored", flag: "kvm=/dev/kvm2", platform: "other", want: ""},
+		{name: "unknown platform name is tolerated", flag: "nosuch=/dev/nosuch,kvm=/dev/kvm2", platform: "kvm", want: "/dev/kvm2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testFlags := flag.NewFlagSet("test", flag.ContinueOnError)
+			RegisterFlags(testFlags)
+			if err := testFlags.Lookup("platform_device_path").Value.Set(tc.flag); err != nil {
+				t.Fatalf("platform_device_path=%q: %v", tc.flag, err)
+			}
+			c, err := NewFromFlags(testFlags)
+			if err != nil {
+				t.Fatalf("NewFromFlags() failed: %v", err)
+			}
+			if got := c.PlatformDeviceFor(tc.platform); got != tc.want {
+				t.Errorf("PlatformDeviceFor(%q) with --platform_device_path=%q = %q, want %q", tc.platform, tc.flag, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPlatformAutoAcceptsDevicePairs(t *testing.T) {
+	testFlags := flag.NewFlagSet("test", flag.ContinueOnError)
+	RegisterFlags(testFlags)
+	for name, val := range map[string]string{
+		"platform":             PlatformAuto,
+		"platform_device_path": "kvm=/dev/kvm2",
+	} {
+		if err := testFlags.Lookup(name).Value.Set(val); err != nil {
+			t.Fatalf("%s=%q: %v", name, val, err)
+		}
+	}
+	c, err := NewFromFlags(testFlags)
+	if err != nil {
+		t.Fatalf("NewFromFlags() failed: %v", err)
+	}
+	if got, want := c.PlatformDeviceFor("kvm"), "/dev/kvm2"; got != want {
+		t.Errorf("PlatformDeviceFor(%q) = %q, want %q", "kvm", got, want)
+	}
+}
+
 func TestOverride(t *testing.T) {
 	testFlags := flag.NewFlagSet("test", flag.ContinueOnError)
 	RegisterFlags(testFlags)
@@ -378,6 +712,18 @@ func TestOverride(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.AllowFlagOverride = true
+
+	t.Run("XDP", func(t *testing.T) {
+		if err := c.Override(testFlags, "EXPERIMENTAL-xdp", "ns", false); err != nil {
+			t.Fatal(err)
+		}
+		if got := c.XDP; got != (XDP{Mode: XDPModeNS}) {
+			t.Errorf("Override XDP = %+v, want ns", got)
+		}
+		if flags := c.ToFlags(); !slices.Contains(flags, "--EXPERIMENTAL-xdp=ns") {
+			t.Errorf("ToFlags() = %v, want --EXPERIMENTAL-xdp=ns", flags)
+		}
+	})
 
 	t.Run("string", func(t *testing.T) {
 		c.RootDir = "foobar"
@@ -522,6 +868,16 @@ func TestOverrideAllowlist(t *testing.T) {
 		{
 			flag:  "profile",
 			value: "123",
+			error: "flag override disabled",
+		},
+		{
+			flag:  "network-proxy-path",
+			value: "/run/netproxy.sock",
+			error: "flag override disabled",
+		},
+		{
+			flag:  "passt-binary",
+			value: "/tmp/passt",
 			error: "flag override disabled",
 		},
 		{
@@ -696,7 +1052,7 @@ func TestOverrideDeferredValidation(t *testing.T) {
 func TestBundles(t *testing.T) {
 	noChange := func(t *testing.T, old, new *Config) {
 		t.Helper()
-		if diff := cmp.Diff(old, new, cmp.AllowUnexported(Config{}, Overlay2{})); diff != "" {
+		if diff := cmp.Diff(old, new, cmp.AllowUnexported(Config{}, Overlay2{}, SandboxCPUPolicy{})); diff != "" {
 			t.Errorf("different configs:\n%+v\nvs\n%+v\nDiff:\n%s", old, new, diff)
 		}
 	}
@@ -915,7 +1271,7 @@ func TestBundleValidate(t *testing.T) {
 			bundle: Bundle(map[string]string{"debug": "invalid"}),
 			verify: func(err error) error {
 				// Error differs in open-source version, and internally at Google
-				// https://github.com/google/gvisor/pull/11722#issuecomment-2877847616
+				// https://github.com/gvisor/gvisor/pull/11722#issuecomment-2877847616
 				wantOss := "parse error"
 				wantInternal := `parsing "invalid": invalid syntax`
 				if !strings.Contains(err.Error(), wantOss) && !strings.Contains(err.Error(), wantInternal) {
@@ -965,4 +1321,189 @@ func TestParseSerializeOverlay2(t *testing.T) {
 			t.Fatalf("String mismatch, expecting ll:memory,size=1g, got %q", o.String())
 		}
 	})
+	t.Run("Repeated Set", func(t *testing.T) {
+		var o Overlay2
+		if err := o.Set("all:memory,size=1g"); err != nil {
+			t.Fatal(err)
+		}
+		if err := o.Set("root:self"); err != nil {
+			t.Fatal(err)
+		}
+		want := Overlay2{rootMount: true, medium: SelfOverlay}
+		if o != want {
+			t.Errorf("got %#v, want %#v", o, want)
+		}
+	})
+	t.Run("Invalid Set preserves value", func(t *testing.T) {
+		var o Overlay2
+		if err := o.Set("root:self,size=1g"); err != nil {
+			t.Fatal(err)
+		}
+		want := o
+		if err := o.Set("all:memory,invalid=1g"); err == nil {
+			t.Fatal("Set succeeded, want error")
+		}
+		if o != want {
+			t.Errorf("got %#v, want %#v", o, want)
+		}
+	})
+}
+
+func TestSignalUnkillablePolicy(t *testing.T) {
+	for _, tc := range []struct {
+		val     string
+		want    SignalUnkillablePolicy
+		wantErr bool
+	}{
+		{val: "none", want: SignalUnkillableNone},
+		{val: "linux", want: SignalUnkillableLinux},
+		{val: "invalid", wantErr: true},
+	} {
+		t.Run(tc.val, func(t *testing.T) {
+			var p SignalUnkillablePolicy
+			err := p.Set(tc.val)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("p.Set(%q) succeeded, want error", tc.val)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("p.Set(%q) failed: %v", tc.val, err)
+			}
+			if p != tc.want {
+				t.Errorf("got %v, want %v", p, tc.want)
+			}
+			if p.String() != tc.val {
+				t.Errorf("p.String() = %q, want %q", p.String(), tc.val)
+			}
+			if p.Get() != tc.want {
+				t.Errorf("p.Get() = %v, want %v", p.Get(), tc.want)
+			}
+			if *p.Ptr() != tc.want {
+				t.Errorf("*p.Ptr() = %v, want %v", *p.Ptr(), tc.want)
+			}
+		})
+	}
+
+	t.Run("InvalidStringPanics", func(t *testing.T) {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Errorf("expected panic for invalid policy string, got none")
+			}
+		}()
+		_ = SignalUnkillablePolicy(-1).String()
+	})
+}
+
+func TestSandboxCPUPolicy(t *testing.T) {
+	if got := (SandboxCPUPolicy{}).String(); got != "1x" {
+		t.Errorf("zero value String() = %q, want %q", got, "1x")
+	}
+	if !DefaultSandboxLifecycleCPUPolicy.Implicit() {
+		t.Errorf("default policy is not implicit")
+	}
+	explicit := DefaultSandboxLifecycleCPUPolicy
+	if err := explicit.Set(DefaultSandboxLifecycleCPUPolicy.String()); err != nil {
+		t.Fatalf("Set(%q) failed: %v", DefaultSandboxLifecycleCPUPolicy, err)
+	}
+	if explicit.Implicit() || explicit.String() != DefaultSandboxLifecycleCPUPolicy.String() {
+		t.Errorf("policy set to the default value = %+v, want the same value and explicit", explicit)
+	}
+	const quota, period = 50000, 100000
+	for _, tc := range []struct {
+		val       string
+		str       string
+		wantQuota int64
+		wantErr   bool
+	}{
+		{val: "1x", str: "1x", wantQuota: quota},
+		{val: "1.0x", str: "1x", wantQuota: quota},
+		{val: "uncapped", str: "uncapped", wantQuota: -1},
+		{val: "2500m", str: "2500m", wantQuota: 250000},
+		{val: "3.5x", str: "3.5x", wantQuota: 175000},
+		{val: "1m", str: "1m", wantQuota: quota},
+		{val: "0.5x", str: "1x", wantQuota: quota},
+		{val: "9223372036854775807m", str: "9223372036854775807m", wantQuota: 1<<44 - 1},
+		{val: "max(4x,1000m)", str: "max(4x,1000m)", wantQuota: 200000},
+		{val: "max( 1000m , 4x )", str: "max(4x,1000m)", wantQuota: 200000},
+		{val: "max(0.5x,2000m,1x)", str: "2000m", wantQuota: 200000},
+		{val: "max(1x)", str: "1x", wantQuota: quota},
+		{val: "max(uncapped,4x)", str: "uncapped", wantQuota: -1},
+		{val: "max()", wantErr: true},
+		{val: "max(4x", wantErr: true},
+		{val: "max(4x,bogus)", wantErr: true},
+		{val: "0m", wantErr: true},
+		{val: "-1x", wantErr: true},
+		{val: "1.5m", wantErr: true},
+		{val: "2", wantErr: true},
+	} {
+		t.Run(tc.val, func(t *testing.T) {
+			var p SandboxCPUPolicy
+			if err := p.Set(tc.val); (err != nil) != tc.wantErr {
+				t.Fatalf("p.Set(%q) = %v, want error: %t", tc.val, err, tc.wantErr)
+			}
+			if tc.wantErr {
+				return
+			}
+			if got := p.String(); got != tc.str {
+				t.Errorf("p.String() = %q, want %q", got, tc.str)
+			}
+			if got := p.Enabled(); got != (tc.str != "1x") {
+				t.Errorf("p.Enabled() = %t, want %t", got, tc.str != "1x")
+			}
+			if got := p.Quota(quota, period); got != tc.wantQuota {
+				t.Errorf("p.Quota(%d, %d) = %d, want %d", quota, period, got, tc.wantQuota)
+			}
+		})
+	}
+}
+
+func TestIsFlagExplicitlySet(t *testing.T) {
+	var zero Config
+	if zero.IsFlagExplicitlySet("state-engine") {
+		t.Errorf("zero Config reported state-engine as explicitly set")
+	}
+
+	for _, tc := range []struct {
+		name string
+		args []string
+		want bool
+	}{
+		{name: "omitted", args: nil, want: false},
+		{name: "explicit_default", args: []string{"--state-engine=graph"}, want: true},
+		{name: "explicit_non_default", args: []string{"--state-engine=wire"}, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flagSet := flag.NewFlagSet("test", flag.ContinueOnError)
+			RegisterFlags(flagSet)
+			if err := flagSet.Parse(tc.args); err != nil {
+				t.Fatalf("flagSet.Parse(%v): %v", tc.args, err)
+			}
+			conf, err := NewFromFlags(flagSet)
+			if err != nil {
+				t.Fatalf("NewFromFlags: %v", err)
+			}
+			if got := conf.IsFlagExplicitlySet("state-engine"); got != tc.want {
+				t.Errorf("IsFlagExplicitlySet(\"state-engine\") = %v, want %v", got, tc.want)
+			}
+			cliVal, cliOK := conf.CLIStateEngine()
+			if cliOK != tc.want {
+				t.Fatalf("CLIStateEngine() ok = %v, want %v", cliOK, tc.want)
+			}
+			if tc.want {
+				wantBeforeOverride := conf.StateEngine
+				other := "graph"
+				if wantBeforeOverride == StateEngineGraph {
+					other = "wire"
+				}
+				if err := conf.Override(flagSet, "state-engine", other, true); err != nil {
+					t.Fatalf("conf.Override: %v", err)
+				}
+				if got, ok := conf.CLIStateEngine(); !ok || got != cliVal || got != wantBeforeOverride {
+					t.Errorf("CLIStateEngine() after Override = (%v, %v), want (%v, true)", got, ok, wantBeforeOverride)
+				}
+			}
+		})
+	}
 }

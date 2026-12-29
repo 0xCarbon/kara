@@ -32,8 +32,9 @@ needed for this example, rather than accidentally using an older system-provided
 binary:
 
 ```shell
-$ bazel run runsc -- \
-    --rootless --network=none \
+$ bazel build //:release
+$ bazel-bin/release/runsc \
+    --rootless --ignore-cgroups --network=none \
     --pod-init-config=$PWD/examples/seccheck/pod_init.json \
     do echo 123
 ```

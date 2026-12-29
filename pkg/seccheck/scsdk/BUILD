@@ -15,8 +15,8 @@ go_library(
     visibility = ["//:sandbox"],
     deps = [
         "//pkg/abi/linux",
+        "//pkg/control/api",
         "//pkg/control/client",
-        "//pkg/sentry/control",
         "//pkg/sentry/seccheck/points:points_go_proto",
         "//pkg/urpc",
         "@org_golang_x_sys//unix:go_default_library",
@@ -27,9 +27,9 @@ go_test(
     name = "scsdk_test",
     size = "small",
     srcs = ["fs_test.go"],
-    library = ":scsdk",
+    embed = [":scsdk"],
     deps = [
-        "//pkg/sentry/control",
+        "//pkg/control/api",
         "//pkg/unet",
         "//pkg/urpc",
         "@org_golang_x_sys//unix:go_default_library",
@@ -40,7 +40,7 @@ go_test(
     name = "tracker_test",
     size = "small",
     srcs = ["tracker_test.go"],
-    library = ":scsdk",
+    embed = [":scsdk"],
     deps = [
         "//pkg/sentry/seccheck/points:points_go_proto",
     ],

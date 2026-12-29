@@ -146,7 +146,11 @@ func skipUnlessCheckpointSupported(b *testing.B) {
 	if !testutil.IsCheckpointSupported() {
 		b.Skip("Checkpoint is not supported on this runtime.")
 	}
-	if os.Getenv("RUNTIME") == "runc" {
+	runtime := dockerutil.Runtime()
+	if runtime == "" {
+		runtime = os.Getenv("RUNTIME")
+	}
+	if runtime == "" || runtime == "runc" {
 		b.Skip("Skipping runc for Checkpoint latency benchmark.")
 	}
 }
@@ -169,12 +173,8 @@ func BenchmarkCheckpointEmpty(b *testing.B) {
 			container := client.GetContainer(ctx, b)
 			defer container.CleanUp(ctx)
 
-			// Using host network mode to avoid Docker v28+ restore bug where
-			// Moby attempts to bind-mount /proc/0/ns/net on bridge namespaces
-			// (see https://github.com/moby/moby/issues/50750).
 			if err := container.Spawn(ctx, dockerutil.RunOpts{
-				Image:       "benchmarks/alpine",
-				NetworkMode: "host",
+				Image: "benchmarks/alpine",
 			}, "sleep", "1000"); err != nil {
 				b.Fatalf("failed to spawn container: %v", err)
 			}
@@ -215,12 +215,8 @@ func BenchmarkRestoreEmpty(b *testing.B) {
 			container := client.GetContainer(ctx, b)
 			defer container.CleanUp(ctx)
 
-			// Using host network mode to avoid Docker v28+ restore bug where
-			// Moby attempts to bind-mount /proc/0/ns/net on bridge namespaces
-			// (see https://github.com/moby/moby/issues/50750).
 			if err := container.Spawn(ctx, dockerutil.RunOpts{
-				Image:       "benchmarks/alpine",
-				NetworkMode: "host",
+				Image: "benchmarks/alpine",
 			}, "sleep", "1000"); err != nil {
 				b.Fatalf("failed to spawn container: %v", err)
 			}
@@ -240,35 +236,35 @@ func BenchmarkRestoreEmpty(b *testing.B) {
 	}
 }
 
-func waitUntilHostServing(ctx context.Context, server *dockerutil.Container, port int) error {
-	serverUpChan := make(chan struct{})
-	var upErr error
-	hexPort := fmt.Sprintf(":%04X", port)
-	cmd := "while ! grep -s -E '" + hexPort + "' /proc/net/tcp /proc/net/tcp6; do sleep 0.001; done"
-	go func() {
-		_, upErr = server.Exec(ctx, dockerutil.ExecOpts{}, "sh", "-c", cmd)
-		if upErr == nil {
-			close(serverUpChan)
-		}
-	}()
+func waitUntilHTTPServing(ctx context.Context, server *dockerutil.Container, port int) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 
-	select {
-	case <-serverUpChan:
-		return nil
-	case <-time.After(5 * time.Second):
-		return fmt.Errorf("timeout waiting for server on port %d (%s): last err: %v", port, hexPort, upErr)
+	url := fmt.Sprintf("http://127.0.0.1:%d/index.html", port)
+	for {
+		output, err := server.Exec(ctx, dockerutil.ExecOpts{}, "curl", "--noproxy", "*", "--silent", "--show-error",
+			"--max-time", "5", "--output", "/dev/null", "--write-out", "%{http_code}", url)
+		if err == nil {
+			if output == "200" {
+				return nil
+			}
+			err = fmt.Errorf("HTTP status %s", output)
+		} else if output != "" {
+			err = fmt.Errorf("%w: %s", err, output)
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("GET %s: %w (last attempt: %v)", url, ctx.Err(), err)
+		case <-time.After(time.Millisecond):
+		}
 	}
 }
 
 func spawnServerWorkloadAndWait(ctx context.Context, b *testing.B, client harness.Machine, name string, port int) *dockerutil.Container {
 	server := client.GetContainer(ctx, b)
 
-	// Using host network mode to avoid Docker v28+ restore bug where
-	// Moby attempts to bind-mount /proc/0/ns/net on bridge namespaces
-	// (see https://github.com/moby/moby/issues/50750).
 	opts := dockerutil.RunOpts{
-		Image:       fmt.Sprintf("benchmarks/%s", name),
-		NetworkMode: "host",
+		Image: fmt.Sprintf("benchmarks/%s", name),
 	}
 
 	var cmd []string
@@ -280,7 +276,7 @@ func spawnServerWorkloadAndWait(ctx context.Context, b *testing.B, client harnes
 		server.CleanUp(ctx)
 		b.Fatalf("failed to spawn %s: %v", name, err)
 	}
-	if err := waitUntilHostServing(ctx, server, port); err != nil {
+	if err := waitUntilHTTPServing(ctx, server, port); err != nil {
 		logs, _ := server.Logs(ctx)
 		server.CleanUp(ctx)
 		b.Fatalf("failed to wait for %s serving: %v\nServer logs:\n%s", name, err, logs)
@@ -342,7 +338,7 @@ func runRestoreServerWorkload(b *testing.B, name string, port int) {
 			if err := server.Restore(ctx, ckptName); err != nil {
 				b.Fatalf("failed to restore %s: %v", name, err)
 			}
-			if err := waitUntilHostServing(ctx, server, port); err != nil {
+			if err := waitUntilHTTPServing(ctx, server, port); err != nil {
 				b.Fatalf("failed to wait for %s serving after restore: %v", name, err)
 			}
 			b.StopTimer()

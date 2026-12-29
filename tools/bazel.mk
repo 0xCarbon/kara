@@ -23,6 +23,9 @@
 ##
 ##     USER                   - The in-container user.
 ##     DOCKER_RUN_OPTIONS     - Options for the container (default: --privileged, required for tests).
+##     DOCKER_EXTRA_RUN_OPTIONS - Options appended to DOCKER_RUN_OPTIONS (e.g. extra mounts).
+##                                Applied when the container starts; run
+##                                `make bazel-shutdown` after changing them.
 ##     DOCKER_NAME            - The container name (default: gvisor-bazel-HASH).
 ##     DOCKER_HOSTNAME        - The container name (default: same as DOCKER_NAME).
 ##     DOCKER_PRIVILEGED      - Docker privileged flags (default: --privileged).
@@ -41,7 +44,10 @@
 ##                              (default: no device file is exposed).
 ##
 ##   To opt out of these wrappers, set DOCKER_BUILD=false.
-DOCKER_BUILD := true
+ifeq ($(MAKECMDGOALS),help)
+DOCKER_BUILD := false
+endif
+DOCKER_BUILD ?= true
 ifeq ($(DOCKER_BUILD),true)
 -include bazel-server-inc
 endif
@@ -52,7 +58,6 @@ BRANCH_NAME := $(shell (git branch --show-current 2>/dev/null || \
   xargs -n 1 basename 2>/dev/null)
 BUILD_ROOTS := bazel-bin/ bazel-out/
 RACE_FLAGS := --config=race
-PLUGIN_STACK_FLAGS := --config=plugin-tldk
 
 # Bazel container configuration (see below).
 USER := $(shell whoami)
@@ -89,6 +94,7 @@ DOCKER_CONFIG ?= /etc/docker/daemon.json
 DOCKER_CLI_PATH ?= docker
 DEVICE_FILE ?=
 PRE_BAZEL_INIT ?=
+DOCKER_EXTRA_RUN_OPTIONS ?=
 
 # If `GO_REPOSITORY_USE_HOST_CACHE` is set to `1`, Go environment variables
 # are passed through to the build container and work as they do with
@@ -117,7 +123,7 @@ BAZEL              := bazel $(STARTUP_OPTIONS)
 BASE_OPTIONS       := --color=no --curses=no $(BAZEL_REMOTE_CACHE)
 BAZEL_TEST_OUTPUT  ?= errors
 TEST_OPTIONS       += $(BASE_OPTIONS) \
-  --incompatible_sandbox_hermetic_tmp=false \
+  --sandbox_add_mount_pair=/tmp \
   --test_output=$(BAZEL_TEST_OUTPUT) \
   --keep_going \
   --verbose_failures=true \
@@ -132,6 +138,15 @@ DOCKER_RUN_OPTIONS  += --rm
 DOCKER_RUN_OPTIONS  += --user $(UID):$(GID)
 DOCKER_RUN_OPTIONS  += --entrypoint ""
 DOCKER_RUN_OPTIONS  += --init
+# A linked worktree's .git is a file that points into the main checkout's .git
+# directory. Mount that directory read-only too, so git commands that read the
+# repository work in the container.
+GIT_COMMON_DIR := $(abspath $(shell git -C $(CURDIR) rev-parse --git-common-dir 2>/dev/null))
+ifneq (,$(GIT_COMMON_DIR))
+ifneq ($(GIT_COMMON_DIR),$(CURDIR)/.git)
+DOCKER_RUN_OPTIONS += -v "$(GIT_COMMON_DIR):$(GIT_COMMON_DIR):ro"
+endif
+endif
 DOCKER_EXEC_OPTIONS := --user $(UID):$(GID)
 ifneq (,$(UNSANDBOXED_RUNTIME))
 DOCKER_RUN_OPTIONS += --runtime=$(UNSANDBOXED_RUNTIME)
@@ -168,10 +183,6 @@ endif
 endif
 DOCKER_RUN_OPTIONS += -v "$(shell $(REALPATH_M) $(GCLOUD_CONFIG)):$(GCLOUD_CONFIG)"
 DOCKER_RUN_OPTIONS += -v "/tmp:/tmp"
-DOCKER_EXEC_OPTIONS += --interactive
-ifeq (true,$(shell test -t 1 && echo true))
-DOCKER_EXEC_OPTIONS += --tty
-endif
 # If kernel headers are available, mount them too.
 ifneq (,$(wildcard /lib/modules))
 DOCKER_RUN_OPTIONS += -v "/lib/modules:/lib/modules"
@@ -183,6 +194,11 @@ ifneq ($(shell $(REALPATH_M) $(KERNEL_HEADERS_DIR)/Makefile),$(KERNEL_HEADERS_DI
 KERNEL_HEADERS_DIR_LINKED := $(dir $(shell $(REALPATH_M) $(KERNEL_HEADERS_DIR)/Makefile))
 DOCKER_RUN_OPTIONS += -v "$(KERNEL_HEADERS_DIR_LINKED):$(KERNEL_HEADERS_DIR_LINKED)"
 endif
+endif
+# If /etc/gitconfig is available, pass it through so in-container clones
+# respect host gitconfig (e.g. authentication)
+ifneq (,$(wildcard /etc/gitconfig))
+DOCKER_RUN_OPTIONS += -v "/etc/gitconfig:/etc/gitconfig:ro"
 endif
 
 # Add basic UID/GID options.
@@ -213,11 +229,14 @@ endif
 DOCKER_RUN_OPTIONS += $(DOCKER_PRIVILEGED)
 DOCKER_RUN_OPTIONS += --cap-add SYS_MODULE
 DOCKER_EXEC_OPTIONS += $(DOCKER_PRIVILEGED)
+# Direct builds do not require a local Docker socket.
+ifneq (,$(wildcard $(DOCKER_SOCKET)))
 DOCKER_GROUP := $(shell $(STAT_G) $(DOCKER_SOCKET))
 ifneq ($(GID),$(DOCKER_GROUP))
 USERADD_OPTIONS += --groups $(DOCKER_GROUP)
 GROUPADD_DOCKER += groupadd --gid $(DOCKER_GROUP) --non-unique docker-$(HASH) &&
 DOCKER_RUN_OPTIONS += --group-add $(DOCKER_GROUP)
+endif
 endif
 endif
 
@@ -259,11 +278,14 @@ endif
 # exit in the middle of running a build, but also it won't stick around
 # forever. The build commands wrap around an appropriate exec into the
 # container in order to perform work via the bazel client.
+# Commands that read stdin must use wrapper_stdin instead of wrapper.
 ifeq ($(DOCKER_BUILD),true)
 wrapper = docker exec $(DOCKER_EXEC_OPTIONS) $(DOCKER_NAME) $(1)
+wrapper_stdin = docker exec --interactive $(DOCKER_EXEC_OPTIONS) $(DOCKER_NAME) $(1)
 wrapper_timeout = timeout $(1) docker exec $(DOCKER_EXEC_OPTIONS) $(DOCKER_NAME) $(2)
 else
 wrapper = $(1)
+wrapper_stdin = $(1)
 wrapper_timeout = timeout $(1) $(2)
 endif
 
@@ -282,10 +304,11 @@ endif
 .PHONY: bazel-shutdown
 
 bazel-alias: ## Emits an alias that can be used within the shell.
-	@echo "alias bazel='$(call wrapper,$(BAZEL))'"
+	@echo "alias bazel='$(call wrapper_stdin,$(BAZEL))'"
 .PHONY: bazel-alias
 
-bazel-image: load-default ## Ensures that the local builder exists.
+# A cached load only tags the image; executing the builder still needs QEMU.
+bazel-image: load-default register-cross ## Ensures that the local builder exists.
 	@$(call header,DOCKER BUILD)
 	@$(DOCKER_CLI_PATH) rm -f $(BUILDER_NAME) 2>/dev/null || true
 	@$(DOCKER_CLI_PATH) run --user 0:0 --entrypoint "" \
@@ -296,7 +319,7 @@ bazel-image: load-default ## Ensures that the local builder exists.
 	@$(DOCKER_CLI_PATH) commit $(BUILDER_NAME) gvisor.dev/images/builder >&2
 .PHONY: bazel-image
 
-ifneq (true,$(shell $(wrapper echo true)))
+ifneq (true,$(shell $(call wrapper,echo true) 2>/dev/null))
 bazel-server: bazel-image ## Restart bazel server/container.
 ifneq (,$(PRE_BAZEL_INIT))
 	@$(call header,PRE_BAZEL_INIT)
@@ -319,7 +342,7 @@ endif
 	  -v "$(CURDIR):$(CURDIR)" \
 	  --workdir "$(CURDIR)" \
 	  --pid=host \
-	  $(DOCKER_RUN_OPTIONS) \
+	  $(DOCKER_RUN_OPTIONS) $(DOCKER_EXTRA_RUN_OPTIONS) \
 	  gvisor.dev/images/builder \
 	  bash -c "set -x; tail -f --pid=\$$($(BAZEL) info server_pid) /dev/null"
 else
@@ -332,7 +355,7 @@ endif
 # we make a non-phony version of bazel-server that can be included.
 bazel-server-inc: bazel-server
 
-ifneq (true,$(shell $(wrapper echo true)))
+ifneq (true,$(shell $(call wrapper,echo true) 2>/dev/null))
 ensure-bazel-server:  ## Ensures that the bazel server exists, else restart.
 	@$(DOCKER_CLI_PATH) inspect $(DOCKER_NAME) &>/dev/null || $(MAKE) bazel-server
 else
@@ -341,26 +364,44 @@ ensure-bazel-server:
 endif
 .PHONY: ensure-bazel-server
 
-# build_paths extracts the built binary from the bazel stderr output.
-#
-# The last line is used to prevent terminal shenanigans.
+# target_query quotes target patterns as one cquery expression, preserving
+# build's ordered additions, exclusions and re-additions.
+target_query = "$$(query='set()'; \
+  for target in $(1); do \
+    case "$$target" in \
+      -*) query="$$query except"; target="$${target:1}" ;; \
+      *) query="$$query union" ;; \
+    esac; \
+    case "$$target" in \
+      *\"*) query="$$query '$$target'" ;; \
+      *) query="$$query \"$$target\"" ;; \
+    esac; \
+  done; \
+  printf '%s' "$$query")"
+
+# build_paths materializes selected outputs and passes cquery's path/destination
+# pairs to $(2). cquery also includes manual targets that build may exclude, so
+# filter missing paths before translating them from the build environment.
+# https://github.com/bazelbuild/bazel/blob/61aa5a57c/src/main/java/com/google/devtools/build/lib/runtime/commands/CqueryCommand.java#L90-L94
+# Host filtering also permits builds whose Docker cache volume is not mounted
+# on the host; callers that consume printed paths still require local outputs.
+# Optional $(3) supplies cquery arguments separately from build arguments $(1).
 build_paths = \
   (set -euo pipefail; \
-  $(call wrapper,$(BAZEL) build $(BASE_OPTIONS) $(BAZEL_OPTIONS) $(1)) && \
-  $(call wrapper,$(BAZEL) cquery $(BASE_OPTIONS) $(BAZEL_OPTIONS) --output=starlark --starlark:file=tools/show_paths.bzl $(1)) \
-  | $(call wrapper,xargs -r -n 2 bash -c 'test -e "$$0" || exit 0; echo "$$($(REALPATH_M) "$$0") $$1"') \
+  $(call wrapper,$(BAZEL) build $(BASE_OPTIONS) $(BAZEL_OPTIONS) --remote_download_outputs=toplevel $(1)) && \
+  $(call wrapper,$(BAZEL) cquery $(BASE_OPTIONS) $(BAZEL_OPTIONS) --output=starlark --starlark:file=tools/show_paths.bzl $(if $(3),$(3),$(1))) \
+  | $(call wrapper_stdin,xargs -r -n 2 bash -c 'set -euo pipefail; test -e "$$0" || exit 0; output_path="$$($(REALPATH_M) "$$0")"; printf "%s %s\n" "$$output_path" "$$1"') \
   | sed 's~^$(HOME)/\.cache/bazel/~$(patsubst %/,%,$(BAZEL_CACHE))/~' \
-  | xargs -r -n 2 bash -c 'test -e "$$0" || exit 0; echo "$$($(REALPATH_M) "$$0") $$1"' \
+  | xargs -r -n 2 bash -c 'set -euo pipefail; test -e "$$0" || exit 0; output_path="$$($(REALPATH_M) "$$0")"; printf "%s %s\n" "$$output_path" "$$1"' \
   | xargs -r -n 2 bash -c 'set -euo pipefail; $(2)')
 
 clean = $(call header,CLEAN) && $(call wrapper,$(BAZEL) clean)
-build = $(call header,BUILD $(1)) && $(call build_paths,$(1),echo "$$0")
-copy  = $(call header,COPY $(1) $(2)) && $(call build_paths,$(1),if test -d "$(2)"; then dest="$(2)/$$1"; else dest="$(2)"; fi; mkdir -p "$$(dirname "$${dest}")" && cp -fa "$$0" "$${dest}" && if test -d "$$0"; then chmod -R u+w "$${dest}"; fi)
+build = $(call header,BUILD $(1)) && $(call build_paths,$(1),echo "$$0",$(2))
+copy  = $(call header,COPY $(1) $(2)) && $(call build_paths,$(1),if test -d "$(2)"; then dest="$(2)/$$1"; else dest="$(2)"; fi; mkdir -p -m 0755 "$$(dirname "$${dest}")" && chmod a+rx "$$(dirname "$${dest}")" && cp -fa "$$0" "$${dest}" && if test -d "$$0"; then chmod -R u+w "$${dest}"; fi,$(3))
 run   = $(call header,RUN $(1) $(2)) && $(call build_paths,$(1),"$$0" $(2))
 sudo  = $(call header,SUDO $(1) $(2)) && $(call build_paths,$(1),sudo -E "$$0" $(2))
 test  = $(call header,TEST $(1)) && $(call wrapper,$(BAZEL) test --strip=never $(BAZEL_OPTIONS) $(TEST_OPTIONS) $(1))
 query = $(call wrapper,$(BAZEL) query $(BAZEL_OPTIONS) $(1))
-mod   = $(call wrapper,$(BAZEL) mod $(BASE_OPTIONS) $(BAZEL_OPTIONS) $(1))
 
 clean: ## Cleans the bazel cache.
 	@$(call clean)
@@ -368,11 +409,3 @@ clean: ## Cleans the bazel cache.
 
 runsc-race:
 	@$(call build,--config=race runsc:runsc-race)
-
-testlogs: ## Returns the most recent set of test logs.
-	@if test -f .build_events.json; then \
-	  cat .build_events.json | jq -r \
-	    'select(.testSummary?.overallStatus? | tostring | test("(FAILED|FLAKY|TIMEOUT)")) | "\(.id.testSummary.label) \(.testSummary.failed[].uri)"' | \
-	    sed -e 's|file://||'; \
-	fi
-.PHONY: testlogs

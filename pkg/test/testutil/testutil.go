@@ -17,29 +17,33 @@ package testutil
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"debug/elf"
 	"encoding/base32"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"io"
 	"log"
-	"math"
 	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/cenkalti/backoff"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+
 	"gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/runsc/config"
@@ -166,7 +170,7 @@ func FindRunsc() (string, error) {
 
 // ConfigureExePath configures the executable for runsc in the test environment.
 func ConfigureExePath() error {
-	if *runscPath == "" {
+	if _, err := os.Stat(*runscPath); err != nil {
 		path, err := FindRunsc()
 		if err != nil {
 			return err
@@ -286,6 +290,121 @@ func TestConfig(t *testing.T) *config.Config {
 	conf.TestOnlyAllowRunAsCurrentUserWithoutChroot = true
 	conf.WatchdogAction = "panic"
 	return conf
+}
+
+func isCgroupV2() bool {
+	var st unix.Statfs_t
+	if err := unix.Statfs("/sys/fs/cgroup", &st); err != nil {
+		return false
+	}
+	return st.Type == unix.CGROUP2_SUPER_MAGIC
+}
+
+// ConfigForBenchmark returns the default configuration to use in benchmarks.
+// Debugging, tracing, and logging are disabled, and GKE production flags are
+// enabled to ensure accurate performance measurements. Flags are applied
+// through the FlagSet so Config.IsFlagExplicitlySet retains them even when a
+// value matches the compiled default.
+func ConfigForBenchmark(b *testing.B) *config.Config {
+	testFlags := flag.NewFlagSet("bench", flag.ContinueOnError)
+	config.RegisterFlags(testFlags)
+	for _, kv := range []struct{ name, val string }{
+		{"allow-packet-socket-write", "true"},
+		{"allow-suid", "true"},
+		{"debug", "false"},
+		{"host-settings", config.HostSettingsEnforce.String()},
+		{"log-packets", "false"},
+		{"net-raw", "true"},
+		{"network", config.NetworkNone.String()},
+		{"oci-seccomp", "true"},
+		{"strace", "false"},
+		{"systemd-cgroup", strconv.FormatBool(isCgroupV2())},
+		// TODO: b/567596480 - Investigate running benchmarks with TestOnlyAllowRunAsCurrentUserWithoutChroot = false
+		{"TESTONLY-unsafe-nonroot", "true"},
+		{"watchdog-action", "panic"},
+	} {
+		if err := testFlags.Set(kv.name, kv.val); err != nil {
+			b.Fatalf("error setting benchmark flag %s=%q: %v", kv.name, kv.val, err)
+		}
+	}
+	conf, err := config.NewFromFlags(testFlags)
+	if err != nil {
+		b.Fatalf("error loading configuration from flags: %v", err)
+	}
+	return conf
+}
+
+// PlatformConfig pairs a sub-test or sub-benchmark name with its sandbox
+// configuration.
+type PlatformConfig struct {
+	Name string
+	Conf *config.Config
+}
+
+// PlatformConfigs returns two sandbox configurations (created via newConf) for
+// each comma-separated platform in platforms: "<platform>" (Overlay2="none")
+// and "<platform>_overlay" (Overlay2="root:self"). It filters out "runc" and
+// "ptrace".
+func PlatformConfigs(tb testing.TB, platforms string, newConf func() *config.Config) []PlatformConfig {
+	tb.Helper()
+	var ps []string
+	for _, p := range strings.Split(platforms, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			ps = append(ps, p)
+		}
+	}
+	ps = slices.DeleteFunc(ps, func(s string) bool {
+		return s == "runc" || s == "ptrace"
+	})
+	if len(ps) == 0 {
+		tb.Skipf("no supported platforms in %q", platforms)
+	}
+
+	var cs []PlatformConfig
+	for _, p := range ps {
+		c := newConf()
+		c.Overlay2.Set("none")
+		c.Platform = p
+		cs = append(cs, PlatformConfig{Name: p, Conf: c})
+	}
+
+	// Overlay versions use "root:self", the runsc default.
+	for _, p := range ps {
+		c := newConf()
+		c.Overlay2.Set("root:self")
+		c.Platform = p
+		cs = append(cs, PlatformConfig{Name: p + "_overlay", Conf: c})
+	}
+	slices.SortFunc(cs, func(a, b PlatformConfig) int {
+		return cmp.Compare(a.Name, b.Name)
+	})
+	return cs
+}
+
+// Measure executes fn while the benchmark timer is running. It starts the timer
+// immediately before calling fn, pauses it when fn returns (even if fn panics or
+// fails), and returns the elapsed duration of fn. The benchmark framework uses
+// the timer to report the average duration of fn as ns/op. The framework does
+// not keep each duration, so Measure returns it for percentiles (see
+// ReportPercentiles).
+func Measure(b *testing.B, fn func()) time.Duration {
+	b.StartTimer()
+	start := time.Now()
+	defer b.StopTimer()
+	fn()
+	return time.Since(start)
+}
+
+// ReportPercentiles sorts the recorded iteration durations and reports p50 and p90 metrics.
+func ReportPercentiles(b *testing.B, samples []time.Duration) {
+	if len(samples) == 0 {
+		return
+	}
+	slices.Sort(samples)
+	for _, p := range []int{50, 90} {
+		idx := (len(samples) - 1) * p / 100
+		b.ReportMetric(float64(samples[idx].Nanoseconds()), fmt.Sprintf("p%d.ns", p))
+	}
 }
 
 // NewSpecWithArgs creates a simple spec with the given args suitable for use
@@ -483,7 +602,94 @@ func WaitForHTTP(ip string, port int, timeout time.Duration) error {
 	return Poll(cb, timeout)
 }
 
-// Reaper reaps child processes.
+// ownedMu protects owned, the set of children started by StartCmd. Reapers
+// leave those children for exec.Cmd.Wait. StartCmd holds ownedMu across the
+// fork, so a Reaper never sees such a child before it is in owned.
+var (
+	ownedMu sync.Mutex
+	owned   = make(map[int]struct{})
+)
+
+// StartCmd starts cmd so that no Reaper reaps it. The caller must wait for
+// cmd with WaitCmd instead of cmd.Wait.
+func StartCmd(cmd *exec.Cmd) error {
+	ownedMu.Lock()
+	defer ownedMu.Unlock()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	owned[cmd.Process.Pid] = struct{}{}
+	return nil
+}
+
+// WaitCmd waits for a command started by StartCmd.
+func WaitCmd(cmd *exec.Cmd) error {
+	err := cmd.Wait()
+	ownedMu.Lock()
+	delete(owned, cmd.Process.Pid)
+	ownedMu.Unlock()
+	return err
+}
+
+// RunCmd is like cmd.Run, but a running Reaper does not race with it.
+func RunCmd(cmd *exec.Cmd) error {
+	if err := StartCmd(cmd); err != nil {
+		return err
+	}
+	return WaitCmd(cmd)
+}
+
+// RunTestsAsRoot runs the named tests of the current test binary as root in a
+// new user namespace, and fails unless each of them passes. It skips when the
+// caller is already root, because the tests then run directly, and when the
+// host does not allow unprivileged user namespaces.
+func RunTestsAsRoot(t *testing.T, tests ...string) {
+	t.Helper()
+	if len(tests) == 0 {
+		t.Fatal("RunTestsAsRoot needs at least one test name")
+	}
+	if os.Getuid() == 0 {
+		t.Skip("already root: the tests run directly")
+	}
+	cmd := exec.Command("/proc/self/exe", "-test.run=^("+strings.Join(tests, "|")+")$", "-test.v")
+	for _, env := range os.Environ() {
+		// Don't let the subprocess write the parent's test output files, or
+		// apply test sharding or test filters.
+		name, _, _ := strings.Cut(env, "=")
+		switch name {
+		case "TEST_PREMATURE_EXIT_FILE", "XML_OUTPUT_FILE", "GUNIT_OUTPUT", "TEST_TOTAL_SHARDS", "TEST_SHARD_INDEX", "TEST_SHARD_STATUS_FILE", "TESTBRIDGE_TEST_ONLY":
+			continue
+		}
+		cmd.Env = append(cmd.Env, env)
+	}
+	cmd.SysProcAttr = &unix.SysProcAttr{
+		Cloneflags:  unix.CLONE_NEWUSER,
+		UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}},
+		GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}},
+	}
+	var out strings.Builder
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := StartCmd(cmd); err != nil {
+		if errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES) || errors.Is(err, unix.ENOSPC) {
+			t.Skipf("unprivileged user namespaces are not available: %v", err)
+		}
+		t.Fatalf("failed to start the tests as root: %v", err)
+	}
+	if err := WaitCmd(cmd); err != nil {
+		t.Fatalf("tests as root failed: %v\n%s", err, out.String())
+	}
+	if strings.Contains(out.String(), "--- SKIP: ") {
+		t.Errorf("tests as root skipped a test:\n%s", out.String())
+	}
+	for _, name := range tests {
+		if !strings.Contains(out.String(), "--- PASS: "+name+" (") {
+			t.Errorf("%s did not pass as root:\n%s", name, out.String())
+		}
+	}
+}
+
+// Reaper reaps child processes, except those started by StartCmd.
 type Reaper struct {
 	// mu protects ch, which will be nil if the reaper is not running.
 	mu sync.Mutex
@@ -516,14 +722,54 @@ func (r *Reaper) Start() {
 				// Channel closed.
 				return
 			}
-			for {
-				cpid, _ := unix.Wait4(-1, nil, unix.WNOHANG, nil)
-				if cpid < 1 {
-					break
-				}
-			}
+			reapChildren()
 		}
 	}()
+}
+
+// reapChildren reaps every exited child that StartCmd did not start.
+func reapChildren() {
+	ownedMu.Lock()
+	defer ownedMu.Unlock()
+
+	if len(owned) == 0 {
+		for {
+			cpid, _ := unix.Wait4(-1, nil, unix.WNOHANG, nil)
+			if cpid < 1 {
+				return
+			}
+		}
+	}
+	// Some children are owned, so don't use wait4(-1).
+	// Reap the others one at a time.
+	for _, pid := range childPIDs() {
+		if _, ok := owned[pid]; !ok {
+			unix.Wait4(pid, nil, unix.WNOHANG, nil)
+		}
+	}
+}
+
+// childPIDs returns the PIDs of this process's children. Each child is listed
+// under the thread that forked it, so all threads are read.
+func childPIDs() []int {
+	files, err := filepath.Glob("/proc/self/task/*/children")
+	if err != nil {
+		return nil
+	}
+	var pids []int
+	for _, f := range files {
+		data, err := os.ReadFile(f)
+		if err != nil {
+			// The thread exited.
+			continue
+		}
+		for _, field := range strings.Fields(string(data)) {
+			if pid, err := strconv.Atoi(field); err == nil {
+				pids = append(pids, pid)
+			}
+		}
+	}
+	return pids
 }
 
 // Stop stops reaping child processes.
@@ -549,38 +795,45 @@ func StartReaper() func() {
 }
 
 // WaitUntilRead reads from the given reader until the wanted string is found
-// or until timeout.
+// or until timeout. The caller owns r; after a timeout, it must release any
+// blocked Read (for example by closing the reader) to let the scanner exit.
 func WaitUntilRead(r io.Reader, want string, timeout time.Duration) error {
-	sc := bufio.NewScanner(r)
-	// done must be accessed atomically. A value greater than 0 indicates
-	// that the read loop can exit.
-	doneCh := make(chan bool)
-	defer close(doneCh)
-	go func() {
-		for sc.Scan() {
-			t := sc.Text()
-			if strings.Contains(t, want) {
-				doneCh <- true
-				return
-			}
-			select {
-			case <-doneCh:
-				return
-			default:
-			}
-		}
-		doneCh <- false
-	}()
-
+	cancel := make(chan struct{})
+	defer close(cancel)
+	result := readUntil(r, want, cancel)
 	select {
 	case <-time.After(timeout):
 		return fmt.Errorf("timeout waiting to read %q", want)
-	case res := <-doneCh:
-		if !res {
+	case found := <-result:
+		if !found {
 			return fmt.Errorf("reader closed while waiting to read %q", want)
 		}
 		return nil
 	}
+}
+
+// readUntil owns the scanner and result channel. Its single result can be
+// published even after the waiter has canceled and stopped receiving.
+func readUntil(r io.Reader, want string, cancel <-chan struct{}) <-chan bool {
+	sc := bufio.NewScanner(r)
+	result := make(chan bool, 1)
+	go func() {
+		defer close(result)
+		for sc.Scan() {
+			t := sc.Text()
+			if strings.Contains(t, want) {
+				result <- true
+				return
+			}
+			select {
+			case <-cancel:
+				return
+			default:
+			}
+		}
+		result <- false
+	}()
+	return result
 }
 
 // KillCommand kills the process running cmd unless it hasn't been started. It
@@ -677,13 +930,16 @@ func TestIndicesForShard(numTests int) ([]int, error) {
 	shardIndex = partitionSize*(*partition-1) + shardIndex
 
 	// Calculate!
+	offset := 0
+	if target, ok := os.LookupEnv("TEST_TARGET"); ok {
+		h := fnv.New32a()
+		h.Write([]byte(target))
+		offset = int(h.Sum32() % uint32(shardTotal))
+	}
+
 	var indices []int
-	numBlocks := int(math.Ceil(float64(numTests) / float64(shardTotal)))
-	for i := 0; i < numBlocks; i++ {
-		pick := i*shardTotal + shardIndex
-		if pick < numTests {
-			indices = append(indices, pick)
-		}
+	for i := (shardIndex - offset + shardTotal) % shardTotal; i < numTests; i += shardTotal {
+		indices = append(indices, i)
 	}
 	return indices, nil
 }

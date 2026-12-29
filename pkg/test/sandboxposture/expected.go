@@ -42,6 +42,10 @@ type Reference struct {
 	// StdioFDs holds the FD classes of the reference process's own
 	// stdin/stdout/stderr.
 	StdioFDs []string
+
+	// TMPDIR is the value of the reference process's `TMPDIR` environment
+	// variable, or empty if it is unset.
+	TMPDIR string
 }
 
 // SelfReference builds a `Reference` from the calling process.
@@ -76,12 +80,32 @@ func ReferenceOf(pid int, procRoot string) (Reference, error) {
 	if err != nil {
 		return Reference{}, fmt.Errorf("limits of %d: %w", pid, err)
 	}
+	tmpDir, err := envValue(p, "TMPDIR")
+	if err != nil {
+		return Reference{}, fmt.Errorf("reading environment of %d: %w", pid, err)
+	}
 	return Reference{
 		Umask:         umask,
 		PermittedCaps: perm,
 		Limits:        limits,
 		StdioFDs:      stdioClasses(p),
+		TMPDIR:        tmpDir,
 	}, nil
+}
+
+// envValue returns the value of the environment variable `name` of a process,
+// or the empty string if the process does not have it set.
+func envValue(p *proc, name string) (string, error) {
+	env, err := p.readNUL("environ")
+	if err != nil {
+		return "", err
+	}
+	for _, e := range env {
+		if v, ok := strings.CutPrefix(e, name+"="); ok {
+			return v, nil
+		}
+	}
+	return "", nil
 }
 
 // stdioClasses classifies a process's stdin/stdout/stderr.
@@ -159,7 +183,7 @@ const capSysPtrace = "CAP_SYS_PTRACE"
 // config.
 var baseFDClasses = []string{
 	FDNullDev,
-	FDRegular, // debug and log files donated by the parent
+	FDRegular, // log files donated by the parent other than `FDErrorLog`
 	FDPipe,
 	FDSocket,
 	FDAnonPrefix + "eventfd",
@@ -176,7 +200,15 @@ type ExpectedOpts struct {
 
 	// Sandbox config options follow.
 
-	DirectFS             bool
+	DirectFS bool
+
+	// NoDirectFSMounts is true when DirectFS is enabled at the sandbox level
+	// but no mount uses directfs (for example, directfs is suppressed via
+	// annotations on every mount, or all mounts are EROFS). The sandbox still
+	// starts with directfs credentials, capabilities, and umask, but closes
+	// /proc/self/fd and holds no host directory FDs.
+	NoDirectFSMounts bool
+
 	NetworkMode          string
 	EnableRaw            bool
 	RequiresCapSysPtrace bool
@@ -184,6 +216,10 @@ type ExpectedOpts struct {
 	NetNamespaceTarget   string
 	CgoEnabled           bool
 	GoDebug              string
+	CoreTags             bool
+
+	// Cgroup is whether `runsc` put the sandbox in a cgroup.
+	Cgroup bool
 
 	// ChildOfRef is whether the sandbox is expected to be a direct child
 	// of the reference process. False under shim.
@@ -223,7 +259,28 @@ func Expected(opts ExpectedOpts) *Posture {
 		FDs:        expectedFDs(opts),
 		Attrs:      expectedAttrs(opts, applyCaps, newUserNS),
 		Threads:    Threads{Uniform: true},
+		CoreTag:    expectedCoreTag(opts),
+
+		SealedBinary: expectedSealedBinary(),
 	}
+}
+
+func expectedSealedBinary() string {
+	observable, err := sealsObservable()
+	if err != nil {
+		panic(fmt.Sprintf("cannot tell if seals are observable: %v", err))
+	}
+	if observable {
+		return SealedBinaryReadOnly
+	}
+	return SealedBinaryNone
+}
+
+func expectedCoreTag(opts ExpectedOpts) string {
+	if opts.CoreTags {
+		return CoreTagOwn
+	}
+	return CoreTagNone
 }
 
 func expectedCreds(applyCaps bool) Credentials {
@@ -276,7 +333,7 @@ func expectedNamespaces(opts ExpectedOpts, newUserNS bool) Namespaces {
 		PID:    NSNew,
 		IPC:    NSNew,
 		UTS:    NSNew,
-		Cgroup: NSInherited, // We set IgnoreCgroups, so this doesn't change.
+		Cgroup: NSNew,
 		Time:   NSInherited,
 		User:   NSInherited,
 	}
@@ -298,7 +355,7 @@ func expectedFilesystem(opts ExpectedOpts) Filesystem {
 	entries := []string{"etc/", "etc/localtime", "proc/"}
 	entries = append(entries, opts.ExtraRootEntries...)
 
-	mounts := []string{"/ tmpfs ro"}
+	mounts := []string{"/ tmpfs ro,nosuid,nodev,noexec"}
 	mounts = append(mounts, opts.ExtraMounts...)
 
 	sort.Strings(entries)
@@ -322,7 +379,7 @@ func expectedFDs(opts ExpectedOpts) FDTable {
 		)
 	}
 	hasDirs := false
-	if opts.DirectFS {
+	if opts.DirectFS && !opts.NoDirectFSMounts {
 		// A directfs sandbox holds directory descriptors to open files
 		// without gofer roundtrip.
 		classes = append(classes, FDDirectory, FDSymlink)
@@ -348,11 +405,18 @@ func expectedAttrs(opts ExpectedOpts, applyCaps, newUserNS bool) Attrs {
 	}
 
 	var env []string
-	if opts.NetworkMode == "plugin" {
+	// runsc sets GLIBC_TUNABLES when runsc itself uses cgo, even if the
+	// Sentry sidecar it boots is pure (see sentryUsesCgo in
+	// runsc/sandbox/sandbox.go). So a cgo test binary expects it.
+	if opts.CgoEnabled || opts.NetworkMode == "plugin" {
 		env = append(env, "GLIBC_TUNABLES=glibc.pthread.rseq=0")
 	}
 	if opts.GoDebug != "" {
 		env = append(env, "GODEBUG="+opts.GoDebug)
+	}
+	env = append(env, EnvGOMAXPROCSFromCPUNum)
+	if opts.Ref.TMPDIR != "" {
+		env = append(env, "TMPDIR="+opts.Ref.TMPDIR)
 	}
 	sort.Strings(env)
 
@@ -363,6 +427,13 @@ func expectedAttrs(opts ExpectedOpts, applyCaps, newUserNS bool) Attrs {
 	memlock := opts.MEMLOCK
 	if memlock == "" {
 		memlock = LimitUnlimited
+	}
+
+	// runsc confines the cgroup it creates; a sandbox it leaves in the
+	// reference process's cgroup inherits its device access.
+	deviceCgroup := DeviceCgroupSameAsRef
+	if opts.Cgroup {
+		deviceCgroup = DeviceCgroupConfined
 	}
 
 	uidMap, gidMap := MapSameAsRef, MapSameAsRef
@@ -385,6 +456,7 @@ func expectedAttrs(opts ExpectedOpts, applyCaps, newUserNS bool) Attrs {
 		UIDMap:             uidMap,
 		GIDMap:             gidMap,
 		ProcFileOwner:      OwnerSameAsProcess,
+		DeviceCgroup:       deviceCgroup,
 	}
 }
 

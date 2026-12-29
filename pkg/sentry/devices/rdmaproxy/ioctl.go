@@ -50,6 +50,21 @@ type xlat struct {
 	outBuf []byte
 }
 
+// stagePtrOut keeps the declared length in the forwarded attribute and limits
+// guest copy-back to that length. minSize covers fixed-width driver writes.
+func stagePtrOut(a *ib.UverbsAttr, minSize int) (xlat, []byte) {
+	x := xlat{attr: a, orig: a.Data}
+	size := max(int(a.Len), minSize)
+	if size == 0 || (minSize != 0 && a.Data == 0) {
+		a.Data = 0
+		return x, nil
+	}
+	scratch := make([]byte, size)
+	a.Data = sentryDataPtr(scratch)
+	x.outBuf = scratch[:a.Len]
+	return x, scratch
+}
+
 // Ioctl implements vfs.FileDescriptionImpl.Ioctl.
 func (fd *uverbsFD) Ioctl(ctx context.Context, uio usermem.IO, sysno uintptr, args arch.SyscallArguments) (uintptr, error) {
 	cmd := args[1].Uint()
@@ -90,10 +105,13 @@ func (fd *uverbsFD) handleRDMAVerbsIoctl(t *kernel.Task, argPtr hostarch.Addr) (
 		return 0, linuxerr.EINVAL
 	}
 
+	// Like Linux, fail unsupported methods and mandatory attributes with
+	// EPROTONOSUPPORT, which rdma-core and its users treat as "not supported
+	// by this kernel" and fall back from; see MethodSchema.WriteFallback.
 	schema := lookupSchema(hdr.ObjectID, hdr.MethodID)
 	if schema == nil {
 		log.Warningf("rdmaproxy: unsupported ioctl object=%d method=%d", hdr.ObjectID, hdr.MethodID)
-		return 0, linuxerr.EINVAL
+		return 0, linuxerr.EPROTONOSUPPORT
 	}
 
 	attrsAddr := argPtr + hostarch.Addr(ib.SizeofUverbsIoctlHdr)
@@ -109,12 +127,24 @@ func (fd *uverbsFD) handleRDMAVerbsIoctl(t *kernel.Task, argPtr hostarch.Addr) (
 	// xlats records every rewritten data field for restore / copy-back.
 	var xlats []xlat
 
+	var writeCmd uint32
+	if schema.Dma == DmaInvokeWrite {
+		writeCmd = invokeWriteCmd(attrs)
+	}
+	var minUHWOut int
+	if sizer, ok := fd.driver.(UHWOutSizer); ok {
+		minUHWOut = sizer.MinUHWOutSize(schema.Dma, writeCmd)
+	}
+
 	// Translate each attribute strictly by its schema-declared type.
 	for i := range attrs {
 		a := &attrs[i]
 		typ, ok := schema.Attrs[a.AttrID]
-		if !ok {
+		if !ok || typ == AttrUnsupported {
 			log.Warningf("rdmaproxy: unsupported attr id=%#x on object=%d method=%d", a.AttrID, hdr.ObjectID, hdr.MethodID)
+			if a.Flags&ib.UVERBS_ATTR_F_MANDATORY != 0 && !schema.WriteFallback {
+				return 0, linuxerr.EPROTONOSUPPORT
+			}
 			return 0, linuxerr.EINVAL
 		}
 
@@ -133,21 +163,15 @@ func (fd *uverbsFD) handleRDMAVerbsIoctl(t *kernel.Task, argPtr hostarch.Addr) (
 			}
 
 		case AttrPtrOut:
-			// Always a guest pointer; stage an output buffer of the declared
-			// length and copy it back after the call.
-			if a.Len == 0 {
-				// No output buffer: forward a null pointer rather than the
-				// guest's raw data value, restored on copy-out.
-				xlats = append(xlats, xlat{attr: a, orig: a.Data})
-				a.Data = 0
-				break
+			var minSize int
+			if a.AttrID == ib.UVERBS_ATTR_UHW_OUT {
+				minSize = minUHWOut
 			}
-			// Note that Len is uint16, so the slice allocation below is
-			// bounded to 64 KiB.
-			sb := make([]byte, a.Len)
-			xlats = append(xlats, xlat{attr: a, orig: a.Data, outBuf: sb})
-			a.Data = sentryDataPtr(sb)
-			staged[a.AttrID] = sb
+			x, scratch := stagePtrOut(a, minSize)
+			xlats = append(xlats, x)
+			if scratch != nil {
+				staged[a.AttrID] = scratch
+			}
 
 		case AttrInline:
 			// Left in place for a method-specific handler; must be inline so
@@ -190,7 +214,7 @@ func (fd *uverbsFD) handleRDMAVerbsIoctl(t *kernel.Task, argPtr hostarch.Addr) (
 			}
 			// data_s64; negative means "no fd", forwarded unchanged.
 			if int64(a.Data) >= 0 {
-				hostFD, file, err := fd.translateHostBackedFD(t, int32(a.Data))
+				hostFD, file, err := fd.translateDMABufFD(t, int32(a.Data))
 				if err != nil {
 					return 0, err
 				}
@@ -199,13 +223,15 @@ func (fd *uverbsFD) handleRDMAVerbsIoctl(t *kernel.Task, argPtr hostarch.Addr) (
 				a.Data = uint64(uint32(hostFD))
 			}
 
-		case AttrUnsupported:
-			log.Warningf("rdmaproxy: unsupported attr id=%#x on object=%d method=%d", a.AttrID, hdr.ObjectID, hdr.MethodID)
-			return 0, linuxerr.EINVAL
-
 		default:
 			log.Warningf("rdmaproxy: unsupported attr type %d for id=%#x on object=%d method=%d", typ, a.AttrID, hdr.ObjectID, hdr.MethodID)
 			return 0, linuxerr.EINVAL
+		}
+	}
+
+	if schema.Validate != nil {
+		if err := schema.Validate(staged); err != nil {
+			return 0, err
 		}
 	}
 
@@ -231,15 +257,19 @@ func (fd *uverbsFD) handleRDMAVerbsIoctl(t *kernel.Task, argPtr hostarch.Addr) (
 	case DmaMRRegDMABuf:
 		fdRelease, err := fd.prepareDMABufFD(t, attrs, &xlats)
 		if err != nil {
-			log.Warningf("rdmaproxy: REG_DMABUF_MR fd translation: %v", err)
 			return 0, err
 		}
 		defer fdRelease()
 
-	case DmaCQCreate, DmaQPCreate:
-		mp, err := fd.prepareCreateDMA(t, staged)
+	case DmaCQCreate, DmaQPCreate, DmaSRQCreate:
+		if schema.Dma == DmaQPCreate {
+			if err := validateQPCreate(attrs); err != nil {
+				return 0, err
+			}
+		}
+		mp, err := fd.driver.PrepareCreateDMA(t, hdr.ObjectID, attrs, staged[ib.UVERBS_ATTR_UHW_IN])
 		if err != nil {
-			log.Warningf("rdmaproxy: CQ/QP CREATE page mirroring: %v", err)
+			log.Warningf("rdmaproxy: CQ/QP/SRQ CREATE page mirroring: %v", err)
 			return 0, err
 		}
 		if mp != nil {
@@ -248,17 +278,36 @@ func (fd *uverbsFD) handleRDMAVerbsIoctl(t *kernel.Task, argPtr hostarch.Addr) (
 		}
 
 	case DmaInvokeWrite:
-		// Legacy write-path REG_MR carries the guest MR address in its CORE_IN
-		// blob; mirror it just like the modern REG_MR method. Other write
-		// commands need no DMA handling and are forwarded opaquely.
-		mp, err := fd.prepareInvokeWriteRegMR(t, attrs, staged)
-		if err != nil {
-			log.Warningf("rdmaproxy: INVOKE_WRITE REG_MR page mirroring: %v", err)
-			return 0, err
-		}
-		if mp != nil {
-			mrMirror = mp
-			dmaCleanup.Add(func() { mp.Release(t) })
+		// The generic loop does not vet the WRITE_CMD value; gate on it here.
+		// REG_MR mirrors its guest pages, DEREG_MR releases its mirror
+		// post-call, CREATE_COMP_CHANNEL wraps its response fd post-call,
+		// allowlisted commands forward as-is, and the rest are rejected.
+		switch classifyInvokeWrite(writeCmd) {
+		case invokeWriteRegMR:
+			mp, err := fd.prepareInvokeWriteRegMR(t, staged)
+			if err != nil {
+				log.Warningf("rdmaproxy: INVOKE_WRITE REG_MR page mirroring: %v", err)
+				return 0, err
+			}
+			if mp != nil {
+				mrMirror = mp
+				dmaCleanup.Add(func() { mp.Release(t) })
+			}
+		case invokeWriteDeregMR:
+			// Mirror released post-call once the host reports success.
+		case invokeWriteCompChannel:
+			// The kernel responds with the new completion-channel fd. The
+			// kernel commits the fd before copying the response out, so a
+			// short response buffer would leak the FD. Hence, reject short
+			// buffers here to avoid leaking the host fd.
+			if len(staged[ib.UVERBS_ATTR_CORE_OUT]) < (*ib.UverbsCreateCompChannelResp)(nil).SizeBytes() {
+				log.Warningf("rdmaproxy: CREATE_COMP_CHANNEL with short response buffer")
+				return 0, linuxerr.EINVAL
+			}
+		case invokeWriteOpaque:
+		default: // invokeWriteRejected
+			log.Warningf("rdmaproxy: unsupported INVOKE_WRITE cmd=%#x", writeCmd)
+			return 0, linuxerr.EINVAL
 		}
 	}
 
@@ -314,16 +363,16 @@ func (fd *uverbsFD) handleRDMAVerbsIoctl(t *kernel.Task, argPtr hostarch.Addr) (
 					mp.Release(t)
 				}
 			}
-		case DmaCQCreate, DmaQPCreate:
+		case DmaCQCreate, DmaQPCreate, DmaSRQCreate:
 			if cqqpMirror != nil {
 				dmaCleanup.Release()
 				if haveHandle {
 					fd.pinned.addDMABufs(handle, cqqpMirror)
 				} else {
-					log.Warningf("rdmaproxy: CQ/QP CREATE succeeded but handle attr missing; leaking mirror")
+					log.Warningf("rdmaproxy: CQ/QP/SRQ CREATE succeeded but handle attr missing; leaking mirror")
 				}
 			}
-		case DmaCQDestroy, DmaQPDestroy:
+		case DmaCQDestroy, DmaQPDestroy, DmaSRQDestroy:
 			if haveHandle {
 				if bufs := fd.pinned.removeDMABufs(handle); bufs != nil {
 					bufs.Release(t)
@@ -337,7 +386,14 @@ func (fd *uverbsFD) handleRDMAVerbsIoctl(t *kernel.Task, argPtr hostarch.Addr) (
 				asyncFDCleanup.Add(undo)
 			}
 		case DmaInvokeWrite:
-			switch invokeWriteCmd(attrs) {
+			switch writeCmd {
+			case ib.IB_USER_VERBS_CMD_CREATE_COMP_CHANNEL:
+				undo, err := fd.wrapCompChannelFD(t, staged[ib.UVERBS_ATTR_CORE_OUT])
+				if err != nil {
+					log.Warningf("rdmaproxy: comp channel fd wrap: %v", err)
+				} else if undo != nil {
+					asyncFDCleanup.Add(undo)
+				}
 			case ib.IB_USER_VERBS_CMD_REG_MR:
 				if mrMirror != nil {
 					// The MR was created and the hardware now references the
@@ -396,6 +452,24 @@ func (fd *uverbsFD) handleRDMAVerbsIoctl(t *kernel.Task, argPtr hostarch.Addr) (
 	return n, nil
 }
 
+// validateQPCreate rejects QP modes with unsupported send queue layouts.
+func validateQPCreate(attrs []ib.UverbsAttr) error {
+	for i := range attrs {
+		switch attrs[i].AttrID {
+		case ib.UVERBS_ATTR_CREATE_QP_TYPE:
+			if attrs[i].Len != 8 {
+				return linuxerr.EINVAL
+			}
+			if attrs[i].Data == ib.IB_UVERBS_QPT_RAW_PACKET {
+				return linuxerr.EOPNOTSUPP
+			}
+		case ib.UVERBS_ATTR_CREATE_QP_SOURCE_QPN:
+			return linuxerr.EOPNOTSUPP
+		}
+	}
+	return nil
+}
+
 // copyInPtr stages a guest PTR_IN payload of len bytes into a fresh sentry
 // buffer. length is the attribute's u16 wire length, so sb is at most 64 KiB.
 func (fd *uverbsFD) copyInPtr(t *kernel.Task, guestPtr uint64, length uint16) ([]byte, error) {
@@ -406,18 +480,19 @@ func (fd *uverbsFD) copyInPtr(t *kernel.Task, guestPtr uint64, length uint16) ([
 	return sb, nil
 }
 
-// translateInputFD resolves an app fd referencing a proxied async-event FD to
-// its underlying host fd. The caller takes a ref on the returned file, which
-// must be released once the host fd is no longer needed.
+// translateInputFD resolves an app fd referencing a proxied RDMA event FD
+// (async event or completion channel) to its underlying host fd. The caller
+// takes a ref on the returned file, which must be released once the host fd
+// is no longer needed.
 func (fd *uverbsFD) translateInputFD(t *kernel.Task, appFD int32) (int, *vfs.FileDescription, error) {
 	if appFD < 0 {
-		return 0, nil, linuxerr.EINVAL
+		return 0, nil, linuxerr.EBADF
 	}
 	file := t.GetFile(appFD)
 	if file == nil {
 		return 0, nil, linuxerr.EBADF
 	}
-	afd, ok := file.Impl().(*asyncEventFD)
+	afd, ok := file.Impl().(*eventFD)
 	if !ok {
 		log.Warningf("rdmaproxy: unsupported input fd=%d type %T (not a proxied RDMA fd)", appFD, file.Impl())
 		file.DecRef(t)
@@ -426,25 +501,25 @@ func (fd *uverbsFD) translateInputFD(t *kernel.Task, appFD int32) (int, *vfs.Fil
 	return int(afd.hostFD), file, nil
 }
 
-// translateHostBackedFD resolves an app fd backed by a host fd (e.g. an
-// nvproxy dma-buf export) to its host fd via vfs.HostFDProvider. The caller
-// takes a ref on the returned file, which must be released once the host fd is
-// no longer needed.
-func (fd *uverbsFD) translateHostBackedFD(t *kernel.Task, appFD int32) (int, *vfs.FileDescription, error) {
+// translateDMABufFD resolves an app fd wrapping a host dma-buf (e.g. an nvproxy
+// dma-buf export) to its host fd via vfs.DMABufProvider. The caller takes a ref
+// on the returned file, which must be released once the host fd is no longer
+// needed.
+func (fd *uverbsFD) translateDMABufFD(t *kernel.Task, appFD int32) (int, *vfs.FileDescription, error) {
 	if appFD < 0 {
-		return 0, nil, linuxerr.EINVAL
+		return 0, nil, linuxerr.EBADF
 	}
 	file := t.GetFile(appFD)
 	if file == nil {
 		return 0, nil, linuxerr.EBADF
 	}
-	hp, ok := file.Impl().(vfs.HostFDProvider)
+	dp, ok := file.Impl().(vfs.DMABufProvider)
 	if !ok {
-		log.Warningf("rdmaproxy: unsupported fd=%d type %T (not a vfs.HostFDProvider)", appFD, file.Impl())
+		log.Warningf("rdmaproxy: unsupported fd=%d type %T (not a dma-buf)", appFD, file.Impl())
 		file.DecRef(t)
 		return 0, nil, linuxerr.EINVAL
 	}
-	return hp.HostFD(), file, nil
+	return dp.DMABufHostFD(), file, nil
 }
 
 // findAttr returns the attribute with the given id, or nil.
@@ -470,21 +545,14 @@ func invokeWriteCmd(attrs []ib.UverbsAttr) uint32 {
 // prepareInvokeWriteRegMR mirrors the guest MR pages for a legacy write-path
 // REG_MR (the guest start/length live in the CORE_IN ib_uverbs_reg_mr blob,
 // which the generic loop already copied into a sentry buffer). It rewrites the
-// start field in that buffer to the sentry-side address. Returns nil for any
-// non-REG_MR write command or a zero-length registration.
-func (fd *uverbsFD) prepareInvokeWriteRegMR(t *kernel.Task, attrs []ib.UverbsAttr, staged map[uint16][]byte) (*MirroredPages, error) {
-	if invokeWriteCmd(attrs) != ib.IB_USER_VERBS_CMD_REG_MR {
-		return nil, nil
-	}
+// start field in that buffer to the sentry-side address.
+func (fd *uverbsFD) prepareInvokeWriteRegMR(t *kernel.Task, staged map[uint16][]byte) (*MirroredPages, error) {
 	var cmd ib.UverbsRegMR
 	coreIn := staged[ib.UVERBS_ATTR_CORE_IN]
-	if coreIn == nil || len(coreIn) < cmd.SizeBytes() {
-		return nil, nil
+	if len(coreIn) < cmd.SizeBytes() {
+		return nil, linuxerr.EINVAL
 	}
 	cmd.UnmarshalBytes(coreIn)
-	if cmd.Length == 0 {
-		return nil, nil
-	}
 	mp, sentryVA, err := MirrorAppPages(t, cmd.Start, cmd.Length)
 	if err != nil {
 		return nil, err
@@ -496,13 +564,18 @@ func (fd *uverbsFD) prepareInvokeWriteRegMR(t *kernel.Task, attrs []ib.UverbsAtt
 
 // prepareMRReg mirrors the guest pages referenced by the REG_MR ADDR/LENGTH
 // attributes (both inline u64 values) into the sentry and rewrites the inline
-// ADDR to the sentry-side address. Returns nil if the request carried no
-// address (e.g. an on-demand-paging or fd-backed registration).
+// ADDR to the sentry-side address. FD-backed registrations have no ADDR.
 func (fd *uverbsFD) prepareMRReg(t *kernel.Task, attrs []ib.UverbsAttr, xlats *[]xlat) (*MirroredPages, error) {
 	addr := findAttr(attrs, ib.UVERBS_ATTR_REG_MR_ADDR)
-	length := findAttr(attrs, ib.UVERBS_ATTR_REG_MR_LENGTH)
-	if addr == nil || addr.Len == 0 || length == nil || length.Len == 0 || length.Data == 0 {
+	if addr == nil {
+		if findAttr(attrs, ib.UVERBS_ATTR_REG_MR_FD) == nil {
+			return nil, linuxerr.EINVAL
+		}
 		return nil, nil
+	}
+	length := findAttr(attrs, ib.UVERBS_ATTR_REG_MR_LENGTH)
+	if addr.Len != 8 || length == nil || length.Len != 8 {
+		return nil, linuxerr.EINVAL
 	}
 	mp, sentryVA, err := MirrorAppPages(t, addr.Data, length.Data)
 	if err != nil {
@@ -520,25 +593,13 @@ func (fd *uverbsFD) prepareDMABufFD(t *kernel.Task, attrs []ib.UverbsAttr, xlats
 	if a == nil {
 		return nil, linuxerr.EINVAL
 	}
-	hostFD, file, err := fd.translateHostBackedFD(t, int32(a.Data))
+	hostFD, file, err := fd.translateDMABufFD(t, int32(a.Data))
 	if err != nil {
 		return nil, err
 	}
 	*xlats = append(*xlats, xlat{attr: a, orig: a.Data})
 	a.Data = uint64(uint32(hostFD))
 	return func() { file.DecRef(t) }, nil
-}
-
-// prepareCreateDMA hands the copied-in UHW_IN driver payload to the vendor
-// driver so it can mirror the CQ/QP work-queue and doorbell buffers and rewrite
-// the embedded addresses in place.
-func (fd *uverbsFD) prepareCreateDMA(t *kernel.Task, staged map[uint16][]byte) (*PinnedDMABufs, error) {
-	uhw := staged[ib.UVERBS_ATTR_UHW_IN]
-	if uhw == nil {
-		// No driver payload (absent, or inline with no buffer pointers).
-		return nil, nil
-	}
-	return fd.driver.PrepareCreateDMA(t, uhw)
 }
 
 // wrapAsyncEventFD wraps the host async-event fd the kernel wrote into the FD
@@ -553,12 +614,41 @@ func (fd *uverbsFD) wrapAsyncEventFD(t *kernel.Task, a *ib.UverbsAttr) (func(), 
 	if hostFD < 0 {
 		return nil, fmt.Errorf("kernel returned invalid async event fd %d", hostFD)
 	}
-	sentryFD, err := newAsyncEventFD(t, hostFD) // takes ownership of hostFD.
+	sentryFD, err := newEventFD(t, hostFD, "[rdma-async-event]") // takes ownership of hostFD.
 	if err != nil {
 		return nil, err
 	}
 	a.Data = uint64(uint32(sentryFD))
 	log.Infof("rdmaproxy: installed async event fd -> app fd %d", sentryFD)
+	return func() {
+		if f := t.FDTable().Remove(t, sentryFD); f != nil {
+			f.DecRef(t)
+		}
+	}, nil
+}
+
+// wrapCompChannelFD wraps the host completion-channel fd the kernel wrote into
+// the CREATE_COMP_CHANNEL response staged in coreOut, installs a sentry FD, and
+// rewrites the response's fd field to the app fd number. Returns an undo
+// closure to be run only if the subsequent copy-out to the guest fails.
+func (fd *uverbsFD) wrapCompChannelFD(t *kernel.Task, coreOut []byte) (func(), error) {
+	var resp ib.UverbsCreateCompChannelResp
+	if len(coreOut) < resp.SizeBytes() {
+		// Unreachable: the pre-call gate rejected short response buffers.
+		return nil, fmt.Errorf("CREATE_COMP_CHANNEL response buffer too short")
+	}
+	resp.UnmarshalBytes(coreOut)
+	hostFD := int(int32(resp.FD))
+	if hostFD < 0 {
+		return nil, fmt.Errorf("kernel returned invalid comp channel fd %d", hostFD)
+	}
+	sentryFD, err := newEventFD(t, hostFD, "[rdma-comp-channel]") // takes ownership of hostFD.
+	if err != nil {
+		return nil, err
+	}
+	resp.FD = uint32(sentryFD)
+	resp.MarshalBytes(coreOut)
+	log.Infof("rdmaproxy: installed comp channel fd -> app fd %d", sentryFD)
 	return func() {
 		if f := t.FDTable().Remove(t, sentryFD); f != nil {
 			f.DecRef(t)
@@ -579,8 +669,8 @@ func (fd *uverbsFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs.
 	return 0, linuxerr.EINVAL
 }
 
-// Read implements vfs.FileDescriptionImpl.Read for asyncEventFD.
-func (fd *asyncEventFD) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.ReadOptions) (int64, error) {
+// Read implements vfs.FileDescriptionImpl.Read for eventFD.
+func (fd *eventFD) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.ReadOptions) (int64, error) {
 	return readProxiedEventFD(ctx, fd.hostFD, dst)
 }
 

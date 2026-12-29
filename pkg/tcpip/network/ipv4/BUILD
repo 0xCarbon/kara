@@ -23,7 +23,6 @@ go_library(
         "//pkg/tcpip/checksum",
         "//pkg/tcpip/header",
         "//pkg/tcpip/header/parse",
-        "//pkg/tcpip/network/hash",
         "//pkg/tcpip/network/internal/fragmentation",
         "//pkg/tcpip/network/internal/ip",
         "//pkg/tcpip/network/internal/multicast",
@@ -55,7 +54,6 @@ go_test(
         "//pkg/tcpip/network/ipv4",
         "//pkg/tcpip/prependable",
         "//pkg/tcpip/stack",
-        "//pkg/tcpip/testutil",
         "//pkg/tcpip/transport/icmp",
         "//pkg/tcpip/transport/raw",
         "//pkg/tcpip/transport/tcp",
@@ -70,7 +68,7 @@ go_test(
     name = "stats_test",
     size = "small",
     srcs = ["stats_test.go"],
-    library = ":ipv4",
+    embed = [":ipv4"],
     deps = [
         "//pkg/tcpip",
         "//pkg/tcpip/stack",
@@ -82,7 +80,7 @@ go_test(
     name = "ipv4_unit_test",
     size = "small",
     srcs = ["ipv4_unit_test.go"],
-    library = ":ipv4",
+    embed = [":ipv4"],
     deps = [
         "//pkg/buffer",
         "//pkg/tcpip",

@@ -207,21 +207,25 @@ func (r *Runtime) Create(opts CreateOptions) (*Container, error) {
 	if err != nil {
 		return nil, err
 	}
+	var fsRestoreImagePaths []string
+	if opts.FSRestoreImagePath != "" {
+		fsRestoreImagePaths = []string{opts.FSRestoreImagePath}
+	}
 	args := container.Args{
-		ID:                 opts.ID,
-		Spec:               spec,
-		BundleDir:          bundle,
-		ConsoleSocket:      opts.ConsoleSocket,
-		PIDFile:            opts.PIDFile,
-		UserLog:            opts.UserLog,
-		Attached:           opts.Attached,
-		IOFiles:            opts.GoferIOFiles,
-		EgressFile:         opts.EgressFile,
-		IngressFile:        opts.IngressFile,
-		PassFiles:          opts.PassFiles,
-		ExecFile:           opts.ExecFile,
-		FSRestoreImagePath: opts.FSRestoreImagePath,
-		FSRestoreDirect:    opts.FSRestoreDirect,
+		ID:                  opts.ID,
+		Spec:                spec,
+		BundleDir:           bundle,
+		ConsoleSocket:       opts.ConsoleSocket,
+		PIDFile:             opts.PIDFile,
+		UserLog:             opts.UserLog,
+		Attached:            opts.Attached,
+		IOFiles:             opts.GoferIOFiles,
+		EgressFile:          opts.EgressFile,
+		IngressFile:         opts.IngressFile,
+		PassFiles:           opts.PassFiles,
+		ExecFile:            opts.ExecFile,
+		FSRestoreImagePaths: fsRestoreImagePaths,
+		FSRestoreDirect:     opts.FSRestoreDirect,
 	}
 	var donations fileDonations
 	defer donations.close()
@@ -366,7 +370,7 @@ func (r *Runtime) Restore(opts RestoreOptions) (*Container, error) {
 			}
 			bundleDir = wd
 		}
-		s, err := specutils.ReadSpec(bundleDir, r.conf)
+		s, err := specutils.ReadSpec(bundleDir, specutils.SpecOpts{Conf: r.conf})
 		if err != nil {
 			return nil, fmt.Errorf("library: reading spec from bundle %q: %w", bundleDir, err)
 		}

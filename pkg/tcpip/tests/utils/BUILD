@@ -9,6 +9,7 @@ go_library(
     name = "utils",
     testonly = True,
     srcs = ["utils.go"],
+    importpath = "gvisor.dev/gvisor/pkg/tcpip/tests/utils",
     visibility = ["//pkg/tcpip/tests:__subpackages__"],
     deps = [
         "//pkg/buffer",
@@ -23,7 +24,6 @@ go_library(
         "//pkg/tcpip/network/ipv6",
         "//pkg/tcpip/prependable",
         "//pkg/tcpip/stack",
-        "//pkg/tcpip/testutil",
         "//pkg/tcpip/transport/icmp",
     ],
 )

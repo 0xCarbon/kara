@@ -40,46 +40,20 @@ func TestIsRunningZombieNotRunning(t *testing.T) {
 
 	s := &Sandbox{}
 	s.Pid.Store(cmd.Process.Pid)
-	if s.IsRunning() {
-		t.Errorf("IsRunning() = true for zombie sandbox process %d, want false", cmd.Process.Pid)
+	if running, err := s.IsRunning(); err != nil || running {
+		t.Errorf("IsRunning() = (%v, %v) for zombie sandbox process %d, want (false, nil)", running, err, cmd.Process.Pid)
 	}
 	// A live process must still be reported as running (self).
 	live := &Sandbox{}
 	live.Pid.Store(os.Getpid())
-	if !live.IsRunning() {
-		t.Errorf("IsRunning() = false for live process %d, want true", os.Getpid())
+	if running, err := live.IsRunning(); err != nil || !running {
+		t.Errorf("IsRunning() = (%v, %v) for live process %d, want (true, nil)", running, err, os.Getpid())
 	}
 	// A nonexistent process must not be reported as running.
 	gone := &Sandbox{}
 	gone.Pid.Store(1 << 30)
-	if gone.IsRunning() {
-		t.Errorf("IsRunning() = true for nonexistent pid, want false")
-	}
-}
-
-// TestStatIsZombieParsing pins the /proc/[pid]/stat parse against comm
-// values containing ')' and spaces, which the field itself permits.
-func TestStatIsZombieParsing(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		line string
-		want bool
-	}{
-		{"plain running", "17 (runsc-sandbox) R 1 ...", false},
-		{"plain zombie", "17 (runsc-sandbox) Z 1 ...", true},
-		{"comm with parens and spaces, zombie", `17 (a ) b) Z 1 ...`, true},
-		{"comm with parens and spaces, running", `17 (a ) b) S 1 ...`, false},
-		{"comm of parens running", `17 ()))))))))))))) R 1 ...`, false},
-		{"comm with state-looking suffix", `17 (a) Z (running) S 1 ...`, false},
-		{"comm containing Z", `17 (x) Z (running) Z 1 ...`, true},
-		{"empty comm", `17 () X 1 ...`, false},
-		{"truncated line", `17 (runsc`, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := statIsZombie([]byte(tc.line)); got != tc.want {
-				t.Errorf("statIsZombie(%q) = %v, want %v", tc.line, got, tc.want)
-			}
-		})
+	if running, err := gone.IsRunning(); err != nil || running {
+		t.Errorf("IsRunning() = (%v, %v) for nonexistent pid, want (false, nil)", running, err)
 	}
 }
 

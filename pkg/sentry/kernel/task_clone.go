@@ -62,6 +62,10 @@ func failCloneAfterTaskCreation(nt *Task) {
 //
 // Preconditions: The caller must be running Task.doSyscallInvoke on the task
 // goroutine.
+//
+// +checklocksexclude:t.mu
+// +checklocksexclude:t.tg.pidns.owner.mu
+// +checklocksexclude:t.tg.signalHandlers.mu
 func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 	if args.Flags&^SupportedCloneFlags != 0 {
 		return 0, nil, linuxerr.EINVAL
@@ -153,7 +157,7 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 	cu.Add(func() {
 		userns.DecRef(t)
 	})
-	if args.Flags&(linux.CLONE_NEWPID|linux.CLONE_NEWNET|linux.CLONE_NEWUTS|linux.CLONE_NEWIPC|linux.CLONE_NEWCGROUP) != 0 && !creds.HasCapabilityIn(linux.CAP_SYS_ADMIN, userns) {
+	if args.Flags&(linux.CLONE_NEWPID|linux.CLONE_NEWNET|linux.CLONE_NEWUTS|linux.CLONE_NEWIPC|linux.CLONE_NEWCGROUP|linux.CLONE_NEWNS) != 0 && !creds.HasCapabilityIn(linux.CAP_SYS_ADMIN, userns) {
 		return 0, nil, linuxerr.EPERM
 	}
 
@@ -252,8 +256,12 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 
 	mntns := t.mountNamespace
 	if args.Flags&linux.CLONE_NEWNS != 0 {
+		// CLONE_NEWNS forced a private Fork above. checklocks cannot infer
+		// ownership of the returned context before the child is created.
+		root := &fsContext.root // +checklocksignore
+		cwd := &fsContext.cwd   // +checklocksignore
 		var err error
-		mntns, err = t.k.vfs.CloneMountNamespace(t, userns, mntns, &fsContext.root, &fsContext.cwd, t.k)
+		mntns, err = t.k.vfs.CloneMountNamespace(t, userns, mntns, root, cwd, t.k)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -301,6 +309,11 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 			t.tg.pidns.owner.mu.RUnlock()
 		}
 		tg = t.k.NewThreadGroup(pidns, sh, termSig, tg.limits.GetCopy())
+		// Hold a temporary liveGoroutines count across NewTask publication so
+		// a concurrent ThreadGroup.WaitExited cannot return before the later
+		// deferred nt.Start acquires the child's own count.
+		tg.liveGoroutines.Add(1)
+		defer tg.liveGoroutines.Done()
 		tg.oomScoreAdj = atomicbitops.FromInt32(t.tg.oomScoreAdj.Load())
 		tg.coredumpFilter = atomicbitops.FromUint32(t.tg.coredumpFilter.Load())
 		rseqAddr = t.rseqAddr
@@ -316,6 +329,7 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 		childCreds = creds.ForkIntoUserNamespace(userns)
 	}
 
+	numaPolicy, numaNodeMask := t.NumaPolicy()
 	cfg := &TaskConfig{
 		Kernel:           t.k,
 		ThreadGroup:      tg,
@@ -325,7 +339,11 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 		FDTable:          fdTable,
 		Credentials:      childCreds,
 		NoNewPrivs:       t.GetNoNewPrivs(),
+		Scheduler:        t.GetScheduler(),
 		Niceness:         t.Niceness(),
+		IOPrio:           t.GetIOPrio(),
+		NumaPolicy:       numaPolicy,
+		NumaNodeMask:     numaNodeMask,
 		NetworkNamespace: netns,
 		AllowedCPUMask:   t.CPUMask(),
 		UTSNamespace:     utsns,
@@ -418,13 +436,7 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 	// "If fork/clone and execve are allowed by @prog, any child processes will
 	// be constrained to the same filters and system call ABI as the parent." -
 	// Documentation/prctl/seccomp_filter.txt
-	if ts := t.seccomp.Load(); ts != nil {
-		seccompCopy := ts.copy()
-		seccompCopy.populateCache(nt)
-		nt.seccomp.Store(seccompCopy)
-	} else {
-		nt.seccomp.Store(nil)
-	}
+	nt.seccomp.Store(t.seccomp.Load())
 	if args.Flags&linux.CLONE_VFORK != 0 {
 		nt.vforkParent.Store(t)
 	}
@@ -593,6 +605,7 @@ func (nss *namespaceSet) release(t *Task) {
 	}
 }
 
+// +checklocksexclude:target.mu
 func (nss *namespaceSet) initFromTask(t *Task, target *Task, flags int32) error {
 	supported := uint32(linux.CLONE_NEWPID | linux.CLONE_NEWNET | linux.CLONE_NEWUTS | linux.CLONE_NEWIPC | linux.CLONE_NEWNS | linux.CLONE_NEWUSER)
 	if target.k.Cgroup2FS().EverMounted() {
@@ -728,6 +741,9 @@ func (nss *namespaceSet) initFromNS(ns vfs.Namespace, flags int32) error {
 }
 
 // Setns reassociates task t with the specified namespace(s).
+//
+// If fd is a pidfd, callers must not hold the referenced task's mutex.
+// checklocks cannot name that task through fd.
 func (t *Task) Setns(fd *vfs.FileDescription, flags int32) error {
 	if !t.k.Cgroup2FS().EverMounted() && flags&linux.CLONE_NEWCGROUP != 0 {
 		return linuxerr.EINVAL
@@ -834,12 +850,16 @@ func (t *Task) Setns(fd *vfs.FileDescription, flags int32) error {
 			return linuxerr.EINVAL
 		}
 		nss.fsContext = oldFSContext.Fork()
-		nss.fsContext.root.DecRef(t)
-		nss.fsContext.cwd.DecRef(t)
+		// This Fork remains private until the namespace swap below.
+		// checklocks cannot infer ownership of the returned context.
+		oldRoot := nss.fsContext.root // +checklocksignore
+		oldCwd := nss.fsContext.cwd   // +checklocksignore
+		oldRoot.DecRef(t)
+		oldCwd.DecRef(t)
 		vd := nss.mountNS.Root(t)
-		nss.fsContext.root = vd
+		nss.fsContext.root = vd // +checklocksignore
 		vd.IncRef()
-		nss.fsContext.cwd = vd
+		nss.fsContext.cwd = vd // +checklocksignore
 	}
 
 	// Swap to new namespaces.
@@ -1006,12 +1026,12 @@ func (t *Task) Unshare(flags int32) error {
 		newCgroupNS.SetInode(nsfs.NewInode(t, t.k.nsfsMount, newCgroupNS))
 	}
 	if flags&linux.CLONE_NEWNS != 0 {
-		fsContext := newFSContext
-		if fsContext == nil {
-			fsContext = t.FSContext()
-		}
+		// CLONE_NEWNS forced a private Fork above, not published until
+		// unshareFromTask below. checklocks cannot infer that ownership.
+		root := &newFSContext.root // +checklocksignore
+		cwd := &newFSContext.cwd   // +checklocksignore
 		var err error
-		newMountNS, err = t.k.vfs.CloneMountNamespace(t, creds.UserNamespace, t.mountNamespace, &fsContext.root, &fsContext.cwd, t.k)
+		newMountNS, err = t.k.vfs.CloneMountNamespace(t, creds.UserNamespace, t.mountNamespace, root, cwd, t.k)
 		if err != nil {
 			return err
 		}

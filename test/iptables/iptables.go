@@ -18,16 +18,13 @@ package iptables
 import (
 	"context"
 	"fmt"
-	"net"
+	"net/netip"
 	"time"
 )
 
 // IPExchangePort is the port the container listens on to receive the IP
 // address of the local process.
 const IPExchangePort = 2349
-
-// TerminalStatement is the last statement in the test runner.
-const TerminalStatement = "Finished!"
 
 // TestTimeout is the timeout used for all tests.
 const TestTimeout = 10 * time.Second
@@ -45,10 +42,10 @@ type TestCase interface {
 
 	// ContainerAction runs inside the container. It receives the IP of the
 	// local process.
-	ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) error
+	ContainerAction(ctx context.Context, ip netip.Addr, ipv6 bool) error
 
 	// LocalAction runs locally. It receives the IP of the container.
-	LocalAction(ctx context.Context, ip net.IP, ipv6 bool) error
+	LocalAction(ctx context.Context, ip netip.Addr, ipv6 bool) error
 
 	// ContainerSufficient indicates whether ContainerAction's return value
 	// alone indicates whether the test succeeded.

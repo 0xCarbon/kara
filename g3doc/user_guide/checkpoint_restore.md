@@ -32,10 +32,6 @@ their processes after committing a checkpoint.)
 > Note: All top-level runsc flags needed when calling run must be provided to
 > checkpoint if `--leave-running` is used.
 
-> Note: `--leave-running` functions by causing an immediate restore so the
-> container, although will maintain its given container id, may have a different
-> process id.
-
 ```bash
 runsc checkpoint --image-path=<path> --leave-running <container id>
 ```
@@ -73,31 +69,39 @@ described below require `--compression=none`.
 
 ### Exclude Committed Zero Pages
 
-By providing the `--exclude-committed-zero-pages` flag to `runsc checkpoint`,
-gVisor skips saving memory pages that are committed but contain only zeros. This
-can significantly reduce the checkpoint size for applications that have large,
-zero-filled memory regions (like LLMs), thereby speeding up restore. However, it
-may increase checkpoint duration, as it requires scanning all committed pages to
-determine if they are zero-filled.
+By default, `runsc checkpoint` skips saving memory pages that are committed but
+contain only zeros. This can significantly reduce the checkpoint size for
+applications that have large, zero-filled memory regions (like LLMs), thereby
+speeding up restore. However, it may increase checkpoint duration, as it
+requires scanning all committed pages to determine if they are zero-filled. Pass
+`--exclude-committed-zero-pages=false` to skip the scan.
 
 ### Direct I/O
 
-By providing the `--direct` flag to `runsc checkpoint` or `runsc restore`,
-gVisor uses `O_DIRECT` when writing or reading the pages file. This bypasses the
-host page cache. This optimization requires `--compression=none` during
-checkpoint. This is only supported on filesystems that support direct I/O.
+The `--direct-io` flag of `runsc restore` controls whether gVisor uses
+`O_DIRECT` when reading the pages file, bypassing the host page cache. This
+optimization requires `--compression=none` during checkpoint and is only
+supported on filesystems that support direct I/O.
 
 This is particularly advantageous when the snapshot is being read for the first
 time from disk and will not be restored on the same machine again, making
 caching in the host page cache undesirable.
 
+The default, `--direct-io=auto`, uses `O_DIRECT` for GPU restores if the
+filesystem containing the pages file supports it. `--direct-io=on` always uses
+`O_DIRECT` and `--direct-io=off` always reads through the page cache.
+
+`runsc checkpoint --direct` likewise uses `O_DIRECT` when writing the pages
+file.
+
 ### Background Restore
 
-By providing the `--background` flag to `runsc restore`, the application can
-start execution as soon as the kernel state is loaded. The remaining application
-memory and file data are restored asynchronously in the background while the
-application is running. This optimization requires `--compression=none` during
-checkpoint.
+By default, `runsc restore` lets the application start execution as soon as the
+kernel state is loaded. The remaining application memory and file data are
+restored asynchronously in the background while the application is running. This
+optimization requires `--compression=none` during checkpoint. Pass
+`--background=false` to make `runsc restore` wait for all data to be loaded
+instead.
 
 If the application accesses a memory page that has not yet been restored, gVisor
 prioritizes loading that page immediately to unblock the application thread.
@@ -170,6 +174,26 @@ With `--network=host`, host sockets cannot be saved, so:
 -   Network configuration visible inside the sandbox (interface statistics, TCP
     buffer sizes) reflects the host the sandbox was restored on.
 
+## Clocks
+
+The clocks behave across checkpoint and restore as they do across a Linux system
+suspend and resume:
+
+-   `CLOCK_MONOTONIC` does not count the time that the sandbox spends
+    checkpointed, or restoring. When the restored application resumes, it
+    continues from its value at checkpoint time. Timers and timeouts based on
+    it, such as `sleep(3)`, `poll(2)` and `epoll_wait(2)` timeouts, and
+    `CLOCK_MONOTONIC` timers, keep at least the time that they had left at
+    checkpoint time. They do not all expire at once on restore.
+-   `CLOCK_BOOTTIME` counts the time that the sandbox spends checkpointed. After
+    restore, it jumps forward by that time. `CLOCK_BOOTTIME` timers that became
+    due during that time expire on restore.
+-   `CLOCK_REALTIME` is the time of day on the host that the sandbox was
+    restored on, so it also jumps forward by the time that the sandbox spent
+    checkpointed. Timers set for an absolute `CLOCK_REALTIME` time that passed
+    during that time expire on restore. As on Linux, relative `CLOCK_REALTIME`
+    sleeps and timers measure their duration with `CLOCK_MONOTONIC`.
+
 ## Checkpoint & Restore with different CPU features
 
 When restoring a state file, gVisor verifies that the target host machine
@@ -185,10 +209,26 @@ different set of CPU features.
 
 CPU features in the annotation should be comma-separated. A comprehensive list
 of all supported CPU features can be found
-[here](https://github.com/google/gvisor/blob/61f4c77225e1f5128cad8982f3af0d4278494bd4/pkg/cpuid/features_amd64.go#L457).
+[here](https://github.com/gvisor/gvisor/blob/61f4c77225e1f5128cad8982f3af0d4278494bd4/pkg/cpuid/features_amd64.go#L457).
 
 The runsc command `runsc cpu-features` lists all CPU features on the current
 machine.
+
+Example to retrieve the cpu-features from statefile and `runsc cpu-features`:
+
+```bash
+runsc statefile --get cpu_features <image-path>/checkpoint.img | tr , '\n' | sort > checkpoint.txt
+runsc cpu-features | tr , '\n' | sort > host.txt
+comm -23 checkpoint.txt host.txt  # Prints features missing on this host.
+```
+
+Both commands also accept `--bitmask` to output the CPU features as
+comma-separated hex `uint32` block bitmasks:
+
+```bash
+runsc statefile --get cpu_features --bitmask <image-path>/checkpoint.img
+runsc cpu-features --bitmask
+```
 
 ## GPU Checkpoint/Restore
 
@@ -228,9 +268,9 @@ checkpoint at a specific, self-determined point (for example, after warming up a
 cache or finishing initialization) and for applications that need to react to
 being restored.
 
-This functionality is configured entirely through OCI runtime spec
+This functionality is configured through OCI runtime spec
 **annotations** and is exposed to the workload through files under
-`/proc/gvisor/`. No new `runsc` flags are involved.
+`/proc/gvisor/`.
 
 ### Enabling and Configuration
 
@@ -325,6 +365,8 @@ cat <&3   # blocks until resume/restore completes, prints "resume" or "restore"
 When application-driven checkpointing is enabled, gVisor also exposes
 `/proc/gvisor/spec_environ`. It contains the environment variables from the
 container's spec (NULL-separated, in the same format as `/proc/<pid>/environ`).
+Like `/proc/<pid>/environ`, it has mode `0400` and is owned by the container's
+user (`process.user` in the spec), so only that user and root can read it.
 
 Because the environment variables in the spec used to *restore* a container can
 differ from the one used to create it, this file gives the workload a way to

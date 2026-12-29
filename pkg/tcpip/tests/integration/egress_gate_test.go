@@ -23,6 +23,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -125,11 +126,11 @@ func gateStacks(t *testing.T, gate stack.EgressGate) (client, server *stack.Stac
 	}
 	clientAddrWithPrefix := tcpip.ProtocolAddress{
 		Protocol:          header.IPv4ProtocolNumber,
-		AddressWithPrefix: clientAddr.WithPrefix(),
+		AddressWithPrefix: netip.PrefixFrom(clientAddr, clientAddr.BitLen()),
 	}
 	serverAddrWithPrefix := tcpip.ProtocolAddress{
 		Protocol:          header.IPv4ProtocolNumber,
-		AddressWithPrefix: serverAddr.WithPrefix(),
+		AddressWithPrefix: netip.PrefixFrom(serverAddr, serverAddr.BitLen()),
 	}
 	if err := client.AddProtocolAddress(1, clientAddrWithPrefix, stack.AddressProperties{}); err != nil {
 		t.Fatalf("client.AddProtocolAddress: %s", err)

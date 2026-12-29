@@ -85,6 +85,9 @@ const (
 func (s *subprocess) getSharedContext() (*sharedContext, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.dead.Load() {
+		return nil, errDeadSubprocess
+	}
 
 	id, ok := s.threadContextPool.Get()
 	if !ok {
@@ -122,6 +125,9 @@ func (sc *sharedContext) isActiveInSubprocess(s *subprocess) bool {
 }
 
 func (sc *sharedContext) interruptStub() (*thread, error) {
+	if sc.subprocess.dead.Load() {
+		return nil, errDeadSubprocess
+	}
 	// If this context is not being worked on right now we need to mark it as
 	// interrupted so the next executor does not start working on it.
 	atomic.StoreUint32(&sc.shared.Interrupt, 1)
@@ -155,14 +161,7 @@ func (sc *sharedContext) interruptStub() (*thread, error) {
 
 // killSubprocess marks the subprocess dead and kills its syscall thread.
 func (sc *sharedContext) killSubprocess() {
-	s := sc.subprocess
-	s.dead.Store(true)
-	if !sc.shared.State.CompareAndSwap(sysmsg.ContextStateNone, sysmsg.ContextStateUnexpectedDeath) {
-		s.syscallThread.thread.Warningf("failed to set context state to ContextStateUnexpectedDeath; context state was %v", sc.state())
-	}
-	s.syscallThreadMu.Lock()
-	defer s.syscallThreadMu.Unlock()
-	s.syscallThread.thread.kill()
+	sc.subprocess.kill()
 }
 
 // NotifyInterrupt implements interrupt.Receiver.NotifyInterrupt.
@@ -251,10 +250,15 @@ const (
 	contextPreemptTimeout = 10 * time.Millisecond
 	contextCheckupTimeout = 5 * time.Second
 	stuckContextTimeout   = 30 * time.Second
+	hostStallThreshold    = time.Second
 )
 
 var (
-	errDeadSubprocess = fmt.Errorf("subprocess died")
+	errDeadSubprocess        = fmt.Errorf("subprocess died")
+	errDeadSubprocessContext = &platform.ContextError{
+		Err:   errDeadSubprocess,
+		Errno: unix.ECHILD,
+	}
 	errNoStubThread   = fmt.Errorf("no stub thread to interrupt")
 	errStubThreadGone = fmt.Errorf("stub thread does not exist")
 	errStuckContext   = fmt.Errorf("systrap context is stuck")
@@ -276,21 +280,42 @@ func (sc *sharedContext) sleepOnState(state sysmsg.ContextState) error {
 }
 
 func (sc *sharedContext) sleepOnStateWithTimeout(state sysmsg.ContextState, stuckTimeout, checkupTimeout time.Duration) error {
-	timeout := unix.NsecToTimespec(contextPreemptTimeout.Nanoseconds())
+	sleep := contextPreemptTimeout
+	timeout := unix.NsecToTimespec(sleep.Nanoseconds())
 	interruptsSent := 0
-	deadline := time.Now().Add(stuckTimeout)
+	var now, deadline time.Time
 	for sc.state() == state {
+		if sc.subprocess.dead.Load() {
+			return errDeadSubprocess
+		}
 		errno := sc.shared.SleepOnState(state, &timeout)
+		if errno == 0 && sc.state() != state {
+			return nil
+		}
+		if errno != 0 && errno != unix.ETIMEDOUT {
+			panic(fmt.Sprintf("error waiting for state: %v", errno))
+		}
+		// The clock is read only on wakeups that do not end the wait, so
+		// the stuck timeout starts at the first such wakeup.
+		prev := now
+		now = time.Now()
+		if prev.IsZero() {
+			deadline = now.Add(stuckTimeout)
+		} else if stall := now.Sub(prev) - sleep; stall > hostStallThreshold {
+			// Give the stub threads at least one checkup interval to
+			// respond once the sandbox runs again.
+			deadline = deadline.Add(stall)
+			if checkupDeadline := now.Add(checkupTimeout); checkupDeadline.After(deadline) {
+				deadline = checkupDeadline
+			}
+		}
 		if errno == 0 {
 			continue
-		}
-		if errno != unix.ETIMEDOUT {
-			panic(fmt.Sprintf("error waiting for state: %v", errno))
 		}
 		if !sc.subprocess.alive() {
 			return errDeadSubprocess
 		}
-		if interruptsSent > 0 && time.Now().After(deadline) {
+		if interruptsSent > 0 && now.After(deadline) {
 			// The context can recover between the futex timeout and here.
 			if sc.state() != state {
 				return nil
@@ -309,10 +334,11 @@ func (sc *sharedContext) sleepOnStateWithTimeout(state sysmsg.ContextState, stuc
 		if interruptsSent == 0 {
 			// Guarantee a full checkup interval if the first interrupt was
 			// sent close to the deadline.
-			if checkupDeadline := time.Now().Add(checkupTimeout); checkupDeadline.After(deadline) {
+			if checkupDeadline := now.Add(checkupTimeout); checkupDeadline.After(deadline) {
 				deadline = checkupDeadline
 			}
-			timeout = unix.NsecToTimespec(checkupTimeout.Nanoseconds())
+			sleep = checkupTimeout
+			timeout = unix.NsecToTimespec(sleep.Nanoseconds())
 		}
 		interruptsSent++
 	}

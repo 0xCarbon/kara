@@ -16,6 +16,7 @@ package stack
 
 import (
 	"fmt"
+	"net/netip"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -32,7 +33,7 @@ const (
 //
 // +stateify savable
 type NeighborEntry struct {
-	Addr      tcpip.Address
+	Addr      netip.Addr
 	LinkAddr  tcpip.LinkAddress
 	State     NeighborState
 	UpdatedAt tcpip.MonotonicTime
@@ -107,6 +108,12 @@ type neighborEntryMu struct {
 
 	// +checklocks:neighborEntryRWMutex
 	timer timer
+
+	// +checklocks:neighborEntryRWMutex
+	localAddr netip.Addr
+
+	// +checklocks:neighborEntryRWMutex
+	pendingPackets []pendingPacket
 }
 
 // neighborEntry implements a neighbor entry's individual node behavior, as per
@@ -130,7 +137,7 @@ type neighborEntry struct {
 // state, Unknown. Transition out of Unknown by calling either
 // `handlePacketQueuedLocked` or `handleProbeLocked` on the newly created
 // neighborEntry.
-func newNeighborEntry(cache *neighborCache, remoteAddr tcpip.Address, nudState *NUDState) *neighborEntry {
+func newNeighborEntry(cache *neighborCache, remoteAddr netip.Addr, nudState *NUDState) *neighborEntry {
 	n := &neighborEntry{
 		cache:    cache,
 		nudState: nudState,
@@ -148,7 +155,7 @@ func newNeighborEntry(cache *neighborCache, remoteAddr tcpip.Address, nudState *
 // newStaticNeighborEntry creates a neighbor cache entry starting at the
 // Static state. The entry can only transition out of Static by directly
 // calling `setStateLocked`.
-func newStaticNeighborEntry(cache *neighborCache, addr tcpip.Address, linkAddr tcpip.LinkAddress, state *NUDState) *neighborEntry {
+func newStaticNeighborEntry(cache *neighborCache, addr netip.Addr, linkAddr tcpip.LinkAddress, state *NUDState) *neighborEntry {
 	entry := NeighborEntry{
 		Addr:      addr,
 		LinkAddr:  linkAddr,
@@ -330,7 +337,7 @@ func (e *neighborEntry) setStateLocked(next NeighborState) {
 			timer: e.cache.nic.stack.Clock().AfterFunc(immediateDuration, func() {
 				var err tcpip.Error = &tcpip.ErrTimeout{}
 				if remaining != 0 {
-					err = e.cache.linkRes.LinkAddressRequest(addr, tcpip.Address{} /* localAddr */, linkAddr)
+					err = e.cache.linkRes.LinkAddressRequest(addr, netip.Addr{} /* localAddr */, linkAddr)
 				}
 
 				e.mu.Lock()
@@ -369,11 +376,12 @@ func (e *neighborEntry) setStateLocked(next NeighborState) {
 // Follows the logic defined in RFC 4861 section 7.3.3.
 //
 // +checklocks:e.mu.neighborEntryRWMutex
-func (e *neighborEntry) handlePacketQueuedLocked(localAddr tcpip.Address) {
+func (e *neighborEntry) handlePacketQueuedLocked(localAddr netip.Addr) {
 	switch e.mu.neigh.State {
 	case Unknown, Unreachable:
 		prev := e.mu.neigh.State
 		e.mu.neigh.State = Incomplete
+		e.mu.localAddr = localAddr
 		e.mu.neigh.UpdatedAt = e.cache.nic.stack.clock.NowMonotonic()
 
 		switch prev {
@@ -384,52 +392,7 @@ func (e *neighborEntry) handlePacketQueuedLocked(localAddr tcpip.Address) {
 			e.cache.nic.stats.neighbor.unreachableEntryLookups.Increment()
 		}
 
-		config := e.nudState.Config()
-
-		// Protected by e.mu.
-		done := false
-
-		remaining := config.MaxMulticastProbes
-		addr := e.mu.neigh.Addr
-
-		// Send a probe in another gorountine to free this thread of execution
-		// for finishing the state transition. This is necessary to escape the
-		// currently held lock so we can send the probe message without holding
-		// a shared lock.
-		e.mu.timer = timer{
-			done: &done,
-			timer: e.cache.nic.stack.Clock().AfterFunc(immediateDuration, func() {
-				var err tcpip.Error = &tcpip.ErrTimeout{}
-				if remaining != 0 {
-					// As per RFC 4861 section 7.2.2:
-					//
-					//  If the source address of the packet prompting the solicitation is
-					//  the same as one of the addresses assigned to the outgoing interface,
-					//  that address SHOULD be placed in the IP Source Address of the
-					//  outgoing solicitation.
-					//
-					err = e.cache.linkRes.LinkAddressRequest(addr, localAddr, "" /* linkAddr */)
-				}
-
-				e.mu.Lock()
-				defer e.mu.Unlock()
-
-				if done {
-					// The timer was stopped because the entry changed state.
-					return
-				}
-
-				if err != nil {
-					e.setStateLocked(Unreachable)
-					e.notifyCompletionLocked(err)
-					e.dispatchChangeEventLocked()
-					return
-				}
-
-				remaining--
-				e.mu.timer.timer.Reset(config.RetransmitTimer)
-			}),
-		}
+		e.scheduleMulticastProbeLocked()
 
 	case Stale:
 		e.setStateLocked(Delay)
@@ -439,6 +402,57 @@ func (e *neighborEntry) handlePacketQueuedLocked(localAddr tcpip.Address) {
 		// Do nothing
 	default:
 		panic(fmt.Sprintf("Invalid cache entry state: %s", e.mu.neigh.State))
+	}
+}
+
+// +checklocks:e.mu.neighborEntryRWMutex
+func (e *neighborEntry) scheduleMulticastProbeLocked() {
+	config := e.nudState.Config()
+
+	// Protected by e.mu.
+	done := false
+
+	remaining := config.MaxMulticastProbes
+	addr := e.mu.neigh.Addr
+	localAddr := e.mu.localAddr
+
+	// Send a probe in another gorountine to free this thread of execution
+	// for finishing the state transition. This is necessary to escape the
+	// currently held lock so we can send the probe message without holding
+	// a shared lock.
+	e.mu.timer = timer{
+		done: &done,
+		timer: e.cache.nic.stack.Clock().AfterFunc(immediateDuration, func() {
+			var err tcpip.Error = &tcpip.ErrTimeout{}
+			if remaining != 0 {
+				// As per RFC 4861 section 7.2.2:
+				//
+				//  If the source address of the packet prompting the solicitation is
+				//  the same as one of the addresses assigned to the outgoing interface,
+				//  that address SHOULD be placed in the IP Source Address of the
+				//  outgoing solicitation.
+				//
+				err = e.cache.linkRes.LinkAddressRequest(addr, localAddr, "" /* linkAddr */)
+			}
+
+			e.mu.Lock()
+			defer e.mu.Unlock()
+
+			if done {
+				// The timer was stopped because the entry changed state.
+				return
+			}
+
+			if err != nil {
+				e.setStateLocked(Unreachable)
+				e.notifyCompletionLocked(err)
+				e.dispatchChangeEventLocked()
+				return
+			}
+
+			remaining--
+			e.mu.timer.timer.Reset(config.RetransmitTimer)
+		}),
 	}
 }
 

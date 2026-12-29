@@ -28,16 +28,17 @@ go_test(
         "//pkg/tcpip/link/channel",
         "//pkg/tcpip/link/loopback",
         "//pkg/tcpip/link/sniffer",
+        "//pkg/tcpip/network/arp",
         "//pkg/tcpip/network/ipv4",
         "//pkg/tcpip/network/ipv6",
         "//pkg/tcpip/seqnum",
         "//pkg/tcpip/stack",
-        "//pkg/tcpip/testutil",
         "//pkg/tcpip/transport/tcp",
         "//pkg/tcpip/transport/tcp/testing/context",
         "//pkg/test/testutil",
         "//pkg/waiter",
         "@com_github_google_go_cmp//cmp:go_default_library",
+        "@com_github_google_go_cmp//cmp/cmpopts:go_default_library",
     ],
 )
 
@@ -129,6 +130,7 @@ go_test(
         "//pkg/tcpip/transport/tcp/testing/context",
         "//pkg/waiter",
         "@com_github_google_go_cmp//cmp:go_default_library",
+        "@com_github_google_go_cmp//cmp/cmpopts:go_default_library",
     ],
 )
 
@@ -141,6 +143,7 @@ go_test(
         "//pkg/buffer",
         "//pkg/refs",
         "//pkg/tcpip",
+        "//pkg/tcpip/faketime",
         "//pkg/tcpip/header",
         "//pkg/tcpip/seqnum",
         "//pkg/tcpip/transport/tcp",
@@ -166,6 +169,27 @@ go_test(
 )
 
 go_test(
+    name = "tcp_delayed_ack_test",
+    size = "small",
+    srcs = ["tcp_delayed_ack_test.go"],
+    deps = [
+        ":e2e",
+        "//pkg/state",
+        "//pkg/tcpip",
+        "//pkg/tcpip/checker",
+        "//pkg/tcpip/faketime",
+        "//pkg/tcpip/header",
+        "//pkg/tcpip/link/channel",
+        "//pkg/tcpip/network/ipv4",
+        "//pkg/tcpip/stack",
+        "//pkg/tcpip/stack/gro",
+        "//pkg/tcpip/transport/tcp",
+        "//pkg/tcpip/transport/tcp/testing/context",
+        "//pkg/test/testutil",
+    ],
+)
+
+go_test(
     name = "tcp_sack_test",
     size = "small",
     srcs = ["tcp_sack_test.go"],
@@ -175,6 +199,7 @@ go_test(
         "//pkg/refs",
         "//pkg/tcpip",
         "//pkg/tcpip/checker",
+        "//pkg/tcpip/faketime",
         "//pkg/tcpip/header",
         "//pkg/tcpip/seqnum",
         "//pkg/tcpip/transport/tcp",
@@ -191,7 +216,6 @@ go_test(
     # so exclude them from gotsan runs.
     tags = ["nogotsan"],
     deps = [
-        ":e2e",
         "//pkg/refs",
         "//pkg/tcpip",
         "//pkg/tcpip/header",

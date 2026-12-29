@@ -16,6 +16,7 @@
 #include <err.h>
 #include <fcntl.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
@@ -27,7 +28,9 @@
 #include <sys/syscall.h>
 #include <sys/timerfd.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cstdio>
@@ -299,7 +302,8 @@ void runFchdir() {
     err(1, "mkdir");
   }
   int fd = open(pathname, O_DIRECTORY | O_RDONLY);
-  int res = fchdir(fd);
+  // fchdir only takes an FD. Tracing must ignore the unused argument register.
+  int res = syscall(SYS_fchdir, fd, "ignored-fchdir-argument");
   if (res != 0) {
     err(1, "fchdir");
   }

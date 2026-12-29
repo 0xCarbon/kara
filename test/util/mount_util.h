@@ -17,7 +17,9 @@
 
 #include <errno.h>
 #include <sys/mount.h>
+#include <sys/types.h>
 
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -99,6 +101,7 @@ struct MountOptional {
   int shared;
   int master;
   int propagate_from;
+  bool unbindable;
 };
 
 // MountOptionals returns a map of mount points to their optional fields as

@@ -40,6 +40,7 @@ go_library(
         "nftables_types.go",
         "nftinterp.go",
     ],
+    importpath = "gvisor.dev/gvisor/pkg/tcpip/nftables",
     visibility = [
         "//:sandbox",
     ],
@@ -65,7 +66,7 @@ go_test(
         "nftables_test.go",
         "nftinterp_test.go",
     ],
-    library = ":nftables",
+    embed = [":nftables"],
     deps = [
         "//pkg/abi/linux",
         "//pkg/atomicbitops",
@@ -78,7 +79,11 @@ go_test(
         "//pkg/tcpip",
         "//pkg/tcpip/faketime",
         "//pkg/tcpip/header",
+        "//pkg/tcpip/link/channel",
+        "//pkg/tcpip/link/loopback",
+        "//pkg/tcpip/network/ipv4",
         "//pkg/tcpip/stack",
         "@com_github_google_go_cmp//cmp:go_default_library",
+        "@com_github_google_go_cmp//cmp/cmpopts:go_default_library",
     ],
 )

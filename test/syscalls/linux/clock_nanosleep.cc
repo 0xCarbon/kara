@@ -12,15 +12,25 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <signal.h>
+#include <sys/syscall.h>
+#include <sys/time.h>
 #include <time.h>
+#include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
+#include <cstdint>
+#include <initializer_list>
 #include <utility>
 
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "test/util/cleanup.h"
 #include "test/util/posix_error.h"
+#include "test/util/save_util.h"
 #include "test/util/signal_util.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
@@ -49,6 +59,38 @@ PosixErrorOr<absl::Time> GetTime(clockid_t clk) {
     return PosixError(errno, "clock_gettime");
   }
   return absl::TimeFromTimespec(ts);
+}
+
+TEST(ClockNanosleepTest, UnsupportedClock) {
+  const struct timespec duration = {};
+  const struct timespec invalid = {.tv_sec = 0, .tv_nsec = -1};
+  for (clockid_t clock : {CLOCK_MONOTONIC_RAW, CLOCK_REALTIME_COARSE,
+                          CLOCK_MONOTONIC_COARSE, CLOCK_THREAD_CPUTIME_ID}) {
+    SCOPED_TRACE(clock);
+    EXPECT_THAT(sys_clock_nanosleep(clock, 0, &duration, nullptr),
+                SyscallFailsWithErrno(EOPNOTSUPP));
+    EXPECT_THAT(sys_clock_nanosleep(clock, 0, &invalid, nullptr),
+                SyscallFailsWithErrno(EOPNOTSUPP));
+    EXPECT_THAT(sys_clock_nanosleep(clock, 0, nullptr, nullptr),
+                SyscallFailsWithErrno(EOPNOTSUPP));
+  }
+}
+
+TEST(ClockNanosleepTest, InvalidClock) {
+  const struct timespec duration = {};
+  EXPECT_THAT(sys_clock_nanosleep(INT32_MAX, 0, &duration, nullptr),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(sys_clock_nanosleep(INT32_MAX, 0, nullptr, nullptr),
+              SyscallFailsWithErrno(EINVAL));
+}
+
+TEST(ClockNanosleepTest, BadRequest) {
+  for (clockid_t clock : {-1, CLOCK_MONOTONIC, CLOCK_REALTIME_ALARM,
+                          CLOCK_BOOTTIME_ALARM, CLOCK_TAI}) {
+    SCOPED_TRACE(clock);
+    EXPECT_THAT(sys_clock_nanosleep(clock, 0, nullptr, nullptr),
+                SyscallFailsWithErrno(EFAULT));
+  }
 }
 
 class WallClockNanosleepTest : public ::testing::TestWithParam<clockid_t> {};
@@ -151,6 +193,61 @@ TEST_P(WallClockNanosleepTest, SleepUntil) {
 
 INSTANTIATE_TEST_SUITE_P(Sleepers, WallClockNanosleepTest,
                          ::testing::Values(CLOCK_REALTIME, CLOCK_MONOTONIC));
+
+struct RelativeNanosleepParam {
+  // The clock to sleep on.
+  clockid_t sleep_clock;
+
+  // The clock that measures the duration of the sleep.
+  clockid_t elapsed_clock;
+};
+
+class RelativeNanosleepTest
+    : public ::testing::TestWithParam<RelativeNanosleepParam> {};
+
+// A relative sleep lasts for at least the requested duration, even if the
+// sandbox is checkpointed and restored during the sleep. Relative
+// CLOCK_REALTIME sleeps measure their duration with CLOCK_MONOTONIC, so that
+// changes to the realtime clock do not affect them.
+TEST_P(RelativeNanosleepTest, SleepsRequestedDurationAcrossSave) {
+  constexpr absl::Duration kSleepDuration = absl::Seconds(2);
+  const RelativeNanosleepParam param = GetParam();
+
+  // Checkpoint and restore during the sleep, if save/restore is enabled.
+  ScopedThread saver([] {
+    absl::SleepFor(absl::Milliseconds(500));
+    MaybeSave();
+  });
+
+  struct timespec before, after;
+  ASSERT_THAT(clock_gettime(param.elapsed_clock, &before), SyscallSucceeds());
+  struct timespec duration = absl::ToTimespec(kSleepDuration);
+  ASSERT_THAT(RetryEINTR(sys_clock_nanosleep)(param.sleep_clock, 0, &duration,
+                                              &duration),
+              SyscallSucceeds());
+  ASSERT_THAT(clock_gettime(param.elapsed_clock, &after), SyscallSucceeds());
+
+  EXPECT_GE(absl::TimeFromTimespec(after) - absl::TimeFromTimespec(before),
+            kSleepDuration);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Sleepers, RelativeNanosleepTest,
+    ::testing::Values(RelativeNanosleepParam{CLOCK_REALTIME, CLOCK_MONOTONIC},
+                      RelativeNanosleepParam{CLOCK_MONOTONIC, CLOCK_MONOTONIC},
+                      RelativeNanosleepParam{CLOCK_BOOTTIME, CLOCK_BOOTTIME}),
+    [](const ::testing::TestParamInfo<RelativeNanosleepParam>& info) {
+      switch (info.param.sleep_clock) {
+        case CLOCK_REALTIME:
+          return "CLOCK_REALTIME";
+        case CLOCK_MONOTONIC:
+          return "CLOCK_MONOTONIC";
+        case CLOCK_BOOTTIME:
+          return "CLOCK_BOOTTIME";
+        default:
+          return "unknown";
+      }
+    });
 
 TEST(ClockNanosleepProcessTest, SleepFiveSeconds) {
   const absl::Duration kSleepDuration = absl::Seconds(5);

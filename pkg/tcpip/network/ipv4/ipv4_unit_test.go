@@ -18,6 +18,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"net/netip"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/buffer"
@@ -66,21 +67,17 @@ func TestRecalculateChecksum(t *testing.T) {
 			return nil, fmt.Errorf("CreateNIC(1, _) failed: %s", err)
 		}
 
-		src := tcpip.AddrFrom4([4]byte{16, 0, 0, 1})
-		dst := tcpip.AddrFrom4([4]byte{16, 0, 0, 2})
+		src := netip.AddrFrom4([4]byte{16, 0, 0, 1})
+		dst := netip.AddrFrom4([4]byte{16, 0, 0, 2})
 		protocolAddr := tcpip.ProtocolAddress{
 			Protocol:          ProtocolNumber,
-			AddressWithPrefix: src.WithPrefix(),
+			AddressWithPrefix: tcpip.FullPrefix(src),
 		}
 		if err := s.AddProtocolAddress(1, protocolAddr, stack.AddressProperties{}); err != nil {
 			return nil, fmt.Errorf("AddProtocolAddress(1, %+v, {}) failed: %s", protocolAddr, err)
 		}
 		{
-			mask := tcpip.MaskFromBytes(header.IPv4Broadcast.AsSlice())
-			subnet, err := tcpip.NewSubnet(dst, mask)
-			if err != nil {
-				return nil, fmt.Errorf("NewSubnet(%s, %s) failed: %s", dst, mask, err)
-			}
+			subnet := tcpip.FullPrefix(dst)
 			s.SetRouteTable([]tcpip.Route{{
 				Destination: subnet,
 				NIC:         1,
@@ -123,6 +120,8 @@ func TestRecalculateChecksum(t *testing.T) {
 				ipHeader := header.IPv4(pkt.NetworkHeader().Push(header.IPv4MinimumSize))
 				ipHeader.Encode(&header.IPv4Fields{
 					Protocol:    uint8(header.UDPProtocolNumber),
+					SrcAddr:     r.LocalAddress(),
+					DstAddr:     r.RemoteAddress(),
 					TOS:         0,
 					TotalLength: uint16(header.IPv4MinimumSize + header.UDPMinimumSize + len(payload)),
 				})
@@ -150,6 +149,8 @@ func TestRecalculateChecksum(t *testing.T) {
 				ipHeader := header.IPv4(pkt.NetworkHeader().Push(header.IPv4MinimumSize))
 				ipHeader.Encode(&header.IPv4Fields{
 					Protocol:    uint8(header.UDPProtocolNumber),
+					SrcAddr:     r.LocalAddress(),
+					DstAddr:     r.RemoteAddress(),
 					TOS:         0,
 					TotalLength: uint16(header.IPv4MinimumSize + header.UDPMinimumSize + len(payload)),
 				})
@@ -179,6 +180,8 @@ func TestRecalculateChecksum(t *testing.T) {
 				ipHeader := header.IPv4(pkt.NetworkHeader().Push(header.IPv4MinimumSize))
 				ipHeader.Encode(&header.IPv4Fields{
 					Protocol:    uint8(header.TCPProtocolNumber),
+					SrcAddr:     r.LocalAddress(),
+					DstAddr:     r.RemoteAddress(),
 					TOS:         0,
 					TotalLength: uint16(header.IPv4MinimumSize + header.TCPMinimumSize + len(payload)),
 				})
@@ -262,7 +265,7 @@ func TestRecalculateChecksum(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			pkt := test.pkt
 			defer pkt.DecRef()
-			err := recalculateChecksum(pkt, r)
+			err := recalculateChecksum(pkt)
 			if test.wantErr {
 				if err == nil {
 					t.Errorf("recalculateChecksum succeeded, wanted error")

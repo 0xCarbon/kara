@@ -42,32 +42,29 @@ genrule(
         ":syscallmd",
         "//website/blog:posts",
         "//website/cmd/server",
-        "@google_root_pem//file",
     ],
     outs = ["files.tgz"],
     cmd = "set -x; " +
           "T=$$(mktemp -d); " +
           "mkdir -p $$T/input && " +
           "mkdir -p $$T/output/_site && " +
-          "tar -xf $(location :config)    -C $$T/input && " +
-          "tar -xf $(location :css)       -C $$T/input && " +
-          "tar -xf $(location :docs)      -C $$T/input && " +
-          "tar -xf $(location :syscallmd) -C $$T/input && " +
-          "tar -xf $(location //website/blog:posts) -C $$T/input && " +
+          "tar -xf $(execpath :config)    -C $$T/input && " +
+          "tar -xf $(execpath :css)       -C $$T/input && " +
+          "tar -xf $(execpath :docs)      -C $$T/input && " +
+          "tar -xf $(execpath :syscallmd) -C $$T/input && " +
+          "tar -xf $(execpath //website/blog:posts) -C $$T/input && " +
           "find $$T/input -type f -exec chmod u+rw {} \\; && " +
           "docker run -i --user $$(id -u):$$(id -g) " +
           "-v $$(readlink -m $$T/input):/input " +
           "-v $$(readlink -m $$T/output/_site):/output " +
           "gvisor.dev/images/jekyll && " +
-          "tar -xf $(location :static) -C $$T/output/_site && " +
+          "tar -xf $(execpath :static) -C $$T/output/_site && " +
           "docker run -i --user $$(id -u):$$(id -g) " +
           "-v $$(readlink -m $$T/output/_site):/output " +
           "gvisor.dev/images/jekyll " +
           "ruby /checks.rb " +
           "/output && " +
-          "cp $(location //website/cmd/server) $$T/output/server && " +
-          "mkdir -p $$T/output/etc/ssl && " +
-          "cp $(location @google_root_pem//file) $$T/output/etc/ssl/cert.pem && " +
+          "cp $(execpath //website/cmd/server) $$T/output/server && " +
           "tar -zcf $@ -C $$T/output . && " +
           "rm -rf $$T",
     tags = [
@@ -149,7 +146,9 @@ docs(
         "//:security",
         "//g3doc:community",
         "//g3doc:index",
+        "//g3doc:release",
         "//g3doc:roadmap",
+        "//g3doc:security_distributors",
         "//g3doc:style",
         "//g3doc/architecture_guide:intro_to_gvisor",
         "//g3doc/architecture_guide:networking",
@@ -168,6 +167,7 @@ docs(
         "//g3doc/user_guide:gpu",
         "//g3doc/user_guide:install",
         "//g3doc/user_guide:networking",
+        "//g3doc/user_guide:no_root_container",
         "//g3doc/user_guide:observability",
         "//g3doc/user_guide:platforms",
         "//g3doc/user_guide:production",
@@ -178,13 +178,15 @@ docs(
         "//g3doc/user_guide:systemd",
         "//g3doc/user_guide:tpu",
         "//g3doc/user_guide/containerd:configuration",
-        "//g3doc/user_guide/containerd:containerd_11",
         "//g3doc/user_guide/containerd:crio",
         "//g3doc/user_guide/containerd:quick_start",
+        "//g3doc/user_guide/personalities:bwrap",
         "//g3doc/user_guide/quick_start:docker",
         "//g3doc/user_guide/quick_start:kubernetes",
         "//g3doc/user_guide/quick_start:oci",
         "//g3doc/user_guide/sdk:go",
+        "//g3doc/user_guide/sdk:python",
+        "//g3doc/user_guide/sdk:python_quickstart",
         "//g3doc/user_guide/sdk:quickstart",
         "//g3doc/user_guide/tutorials:cni",
         "//g3doc/user_guide/tutorials:docker",
@@ -201,8 +203,8 @@ docs(
 genrule(
     name = "syscalljson",
     outs = ["syscalls.json"],
-    cmd = "$(location //runsc) -- help syscalls -format json -filename $@",
-    tools = ["//runsc"],
+    cmd = "$(execpath //runsc/cmd/sentry:gvisor_sentry) -- help syscalls -format json -filename $@",
+    tools = ["//runsc/cmd/sentry:gvisor_sentry"],
 )
 
 # Generate markdown from the json dump.
@@ -211,7 +213,7 @@ genrule(
     srcs = [":syscalljson"],
     outs = ["syscallsmd"],
     cmd = "T=$$(mktemp -d) && " +
-          "$(location //website/cmd/syscalldocs) -in $< -out $$T && " +
+          "$(execpath //website/cmd/syscalldocs) -in $< -out $$T && " +
           "tar -C $$T -czf $@ . && " +
           "rm -rf $$T",
     tools = ["//website/cmd/syscalldocs"],

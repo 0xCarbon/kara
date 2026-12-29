@@ -15,20 +15,29 @@
 #include "test/syscalls/linux/socket_unix_cmsg.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#include <linux/capability.h>
 #include <net/if.h>
+#include <poll.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <cstring>
 #include <vector>
 
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "test/syscalls/linux/unix_domain_socket_test_util.h"
 #include "test/util/cleanup.h"
+#include "test/util/file_descriptor.h"
 #include "test/util/linux_capability_util.h"
+#include "test/util/memory_util.h"
+#include "test/util/posix_error.h"
 #include "test/util/socket_util.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
@@ -151,6 +160,90 @@ TEST_P(UnixSocketPairCmsgTest, BadFDPass) {
               SyscallFailsWithErrno(EBADF));
 }
 
+TEST_P(UnixSocketPairCmsgTest, FDPassReceiverClose) {
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+  int pipe_fds[2];
+  ASSERT_THAT(pipe2(pipe_fds, O_NONBLOCK), SyscallSucceeds());
+  Cleanup close_read_end([&] { close(pipe_fds[0]); });
+
+  char sent_data = 'a';
+  ASSERT_NO_FATAL_FAILURE(SendSingleFD(sockets->first_fd(), pipe_fds[1],
+                                       &sent_data, sizeof(sent_data)));
+  ASSERT_THAT(close(pipe_fds[1]), SyscallSucceeds());
+
+  char c;
+  EXPECT_THAT(ReadFd(pipe_fds[0], &c, 1), SyscallFailsWithErrno(EAGAIN));
+  ASSERT_THAT(close(sockets->release_second_fd()), SyscallSucceeds());
+  EXPECT_THAT(ReadFd(pipe_fds[0], &c, 1), SyscallSucceedsWithValue(0));
+}
+
+// A receive that fails with EFAULT doesn't leak the passed FDs.
+TEST_P(UnixSocketPairCmsgTest, FDPassRecvEFAULT) {
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+  int pipe_fds[2];
+  ASSERT_THAT(pipe2(pipe_fds, O_NONBLOCK), SyscallSucceeds());
+  Cleanup close_read_end([&] { close(pipe_fds[0]); });
+
+  char sent_data[] = {'a', 'b'};
+  ASSERT_NO_FATAL_FAILURE(SendSingleFD(sockets->first_fd(), pipe_fds[1],
+                                       sent_data, sizeof(sent_data)));
+  ASSERT_THAT(close(pipe_fds[1]), SyscallSucceeds());
+
+  // Only the first byte of the destination is accessible.
+  Mapping inaccessible =
+      ASSERT_NO_ERRNO_AND_VALUE(MmapAnon(kPageSize, PROT_NONE, MAP_PRIVATE));
+  char received_data = 0;
+  struct iovec iov[] = {
+      {.iov_base = &received_data, .iov_len = sizeof(received_data)},
+      {.iov_base = inaccessible.ptr(), .iov_len = 1},
+  };
+  char control[CMSG_SPACE(sizeof(int))] = {};
+  struct msghdr msg = {};
+  msg.msg_iov = iov;
+  msg.msg_iovlen = 2;
+  msg.msg_control = control;
+  msg.msg_controllen = sizeof(control);
+  EXPECT_THAT(RetryEINTR(recvmsg)(sockets->second_fd(), &msg, 0),
+              SyscallFailsWithErrno(EFAULT));
+
+  // Once the sockets are closed, nothing holds the pipe's write end.
+  sockets.reset();
+  char c;
+  EXPECT_THAT(ReadFd(pipe_fds[0], &c, 1), SyscallSucceedsWithValue(0));
+}
+
+// Like FDPassRecvEFAULT, but peeking without room for control messages.
+TEST_P(UnixSocketPairCmsgTest, FDPassPeekEFAULTNoControl) {
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+  int pipe_fds[2];
+  ASSERT_THAT(pipe2(pipe_fds, O_NONBLOCK), SyscallSucceeds());
+  Cleanup close_read_end([&] { close(pipe_fds[0]); });
+
+  char sent_data[] = {'a', 'b'};
+  ASSERT_NO_FATAL_FAILURE(SendSingleFD(sockets->first_fd(), pipe_fds[1],
+                                       sent_data, sizeof(sent_data)));
+  ASSERT_THAT(close(pipe_fds[1]), SyscallSucceeds());
+
+  // Only the first byte of the destination is accessible.
+  Mapping inaccessible =
+      ASSERT_NO_ERRNO_AND_VALUE(MmapAnon(kPageSize, PROT_NONE, MAP_PRIVATE));
+  char received_data = 0;
+  struct iovec iov[] = {
+      {.iov_base = &received_data, .iov_len = sizeof(received_data)},
+      {.iov_base = inaccessible.ptr(), .iov_len = 1},
+  };
+  struct msghdr msg = {};
+  msg.msg_iov = iov;
+  msg.msg_iovlen = 2;
+  EXPECT_THAT(RetryEINTR(recvmsg)(sockets->second_fd(), &msg, MSG_PEEK),
+              SyscallFailsWithErrno(EFAULT));
+
+  // Once the sockets are closed, nothing holds the pipe's write end.
+  sockets.reset();
+  char c;
+  EXPECT_THAT(ReadFd(pipe_fds[0], &c, 1), SyscallSucceedsWithValue(0));
+}
+
 TEST_P(UnixSocketPairCmsgTest, ShortCmsg) {
   auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
 
@@ -253,9 +346,6 @@ TEST_P(UnixSocketPairCmsgTest, BasicFDPassNoSpaceMsgCtrunc) {
 // accommodate the FD, but msg_control is set to NULL. In this case, msg_control
 // should override msg_controllen.
 TEST_P(UnixSocketPairCmsgTest, BasicFDPassNullControlMsgCtrunc) {
-  // FIXME(gvisor.dev/issue/207): Fix handling of NULL msg_control.
-  SKIP_IF(IsRunningOnGvisor());
-
   auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
 
   char sent_data[20];
@@ -886,9 +976,7 @@ TEST_P(UnixSocketPairCmsgTest, SendNullCredsBeforeSoPassCredRecvEnd) {
 
   EXPECT_EQ(0, memcmp(sent_data, received_data, sizeof(sent_data)));
 
-  struct ucred want_creds {
-    0, 65534, 65534
-  };
+  struct ucred want_creds{0, 65534, 65534};
 
   EXPECT_EQ(want_creds.pid, received_creds.pid);
   EXPECT_EQ(want_creds.uid, received_creds.uid);
@@ -1009,9 +1097,7 @@ TEST_P(UnixSocketPairCmsgTest, WriteBeforeSoPassCredRecvEnd) {
 
   EXPECT_EQ(0, memcmp(sent_data, received_data, sizeof(sent_data)));
 
-  struct ucred want_creds {
-    0, 65534, 65534
-  };
+  struct ucred want_creds{0, 65534, 65534};
 
   EXPECT_EQ(want_creds.pid, received_creds.pid);
   EXPECT_EQ(want_creds.uid, received_creds.uid);
@@ -1461,9 +1547,7 @@ TEST_P(UnixSocketPairCmsgTest, FDPassBeforeSoPassCred) {
 
   EXPECT_EQ(0, memcmp(sent_data, received_data, sizeof(sent_data)));
 
-  struct ucred want_creds {
-    0, 65534, 65534
-  };
+  struct ucred want_creds{0, 65534, 65534};
 
   EXPECT_EQ(want_creds.pid, received_creds.pid);
   EXPECT_EQ(want_creds.uid, received_creds.uid);
@@ -1776,6 +1860,39 @@ TEST_P(UnixSocketPairCmsgTest, ZeroLengthRecvReceivesFD) {
     EXPECT_EQ(received_data, sent_data);
     EXPECT_EQ(CMSG_FIRSTHDR(&recv_msg2), nullptr);
   }
+}
+
+// A zero-length send on a packet socket delivers its SCM_RIGHTS fds. The
+// received fd stays valid after the sender closes its copy.
+TEST_P(UnixSocketPairCmsgTest, ZeroLengthSendWithFD) {
+  SKIP_IF((GetParam().type & ~(SOCK_NONBLOCK | SOCK_CLOEXEC)) == SOCK_STREAM);
+
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+
+  int pipe_fds[2];
+  ASSERT_THAT(pipe(pipe_fds), SyscallSucceeds());
+  FileDescriptor read_end(pipe_fds[0]);
+  FileDescriptor write_end(pipe_fds[1]);
+
+  ASSERT_NO_FATAL_FAILURE(
+      SendSingleFD(sockets->second_fd(), write_end.get(), nullptr, 0));
+  write_end.reset();
+
+  // Fail now instead of blocking in RecvSingleFD if no message was queued.
+  struct pollfd pfd = {.fd = sockets->first_fd(), .events = POLLIN};
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, 0), SyscallSucceedsWithValue(1));
+
+  int fd = -1;
+  ASSERT_NO_FATAL_FAILURE(RecvSingleFD(sockets->first_fd(), &fd, nullptr, 0));
+  FileDescriptor received_write_end(fd);
+
+  char sent = 'a';
+  ASSERT_THAT(WriteFd(received_write_end.get(), &sent, sizeof(sent)),
+              SyscallSucceedsWithValue(sizeof(sent)));
+  char received;
+  ASSERT_THAT(ReadFd(read_end.get(), &received, sizeof(received)),
+              SyscallSucceedsWithValue(sizeof(received)));
+  EXPECT_EQ(sent, received);
 }
 
 }  // namespace

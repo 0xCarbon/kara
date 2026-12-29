@@ -19,7 +19,9 @@ package bwrap
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -41,9 +43,43 @@ func generateUID() string {
 	return fmt.Sprintf("runsc-bwrap-%06d", rand.Int31n(1000000))
 }
 
+// CapOpType represents the type of capability operation.
+type CapOpType string
+
+const (
+	// CapOpDrop represents a capability drop operation.
+	CapOpDrop CapOpType = "drop"
+	// CapOpAdd represents a capability add operation.
+	CapOpAdd CapOpType = "add"
+)
+
+// CapOp represents a capability operation.
+type CapOp struct {
+	Type CapOpType
+	Cap  string
+}
+
+// defaultDirPerms is the mode bubblewrap gives a --dir without --perms.
+const defaultDirPerms = 0755
+
+// HostDir is a --dir that a bind mount backs, so it is created on the host
+// rather than mounted as a tmpfs.
+type HostDir struct {
+	// Dest is the sandbox path, as given on the command line.
+	Dest string
+	// Path is the host path behind Dest.
+	Path string
+	// ReadOnly reports whether the bind mount behind Dest is read-only.
+	ReadOnly bool
+	// Perms is the mode of the directory, from --perms or defaultDirPerms.
+	Perms uint32
+}
+
 // bwrapConfig represents the configuration for the bwrap sandbox.
 type bwrapConfig struct {
 	Mounts      []sandbox.Mount
+	HostDirs    []HostDir
+	CapOps      []*CapOp
 	UnshareNet  bool
 	Args        []string
 	Chdir       string
@@ -54,7 +90,14 @@ type bwrapConfig struct {
 	GID         int64
 	UnshareUser bool
 	Hostname    string
-	ShareNet    bool
+	Argv0       string
+	AsPID1      bool
+	hasArgv0    bool
+	nextPerms   *uint32
+
+	// PrintVersion reports whether to print the version instead of running a
+	// command.
+	PrintVersion bool
 }
 
 // String returns a string representation of the bwrapConfig.
@@ -173,9 +216,46 @@ func (c *bwrapConfig) mapCWD() (string, error) {
 	return "/", nil
 }
 
-// userNamespace returns the namespace and the user options implied by
+// hostPath maps a sandbox path to the host path behind it. Mounts stack in
+// command-line order, so the most recent mount that covers path decides: a
+// bind mount yields its source plus the rest of path, while any other mount
+// type, or no mount at all, means the path exists only inside the sandbox.
+func (c *bwrapConfig) hostPath(path string) (bind sandbox.Mount, host string, ok bool) {
+	path = filepath.Clean(path)
+	for i := len(c.Mounts) - 1; i >= 0; i-- {
+		m := c.Mounts[i]
+		rel, err := filepath.Rel(m.Destination, path)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
+			continue
+		}
+		if m.Type != sandbox.MountTypeBind {
+			return sandbox.Mount{}, "", false
+		}
+		return m, filepath.Join(m.Source, rel), true
+	}
+	return sandbox.Mount{}, "", false
+}
+
+// hasMountAtOrBelow reports whether the sandbox already has a directory at
+// path because of the mounts declared so far: path is the root, a mount
+// point, or a parent of one.
+func (c *bwrapConfig) hasMountAtOrBelow(path string) bool {
+	path = filepath.Clean(path)
+	if path == "/" {
+		return true
+	}
+	for _, m := range c.Mounts {
+		rel, err := filepath.Rel(path, m.Destination)
+		if err == nil && rel != ".." && !strings.HasPrefix(rel, "../") {
+			return true
+		}
+	}
+	return false
+}
+
+// userNamespace returns the user and ID mapping options implied by
 // --unshare-user, --uid and --gid.
-func (c *bwrapConfig) userNamespace() []sandbox.Option {
+func (c *bwrapConfig) userNamespace(sudoUID, sudoGID uint32) ([]sandbox.Option, error) {
 	hostUID := os.Getuid()
 	targetUID := int64(hostUID)
 	if c.UID != -1 {
@@ -187,11 +267,6 @@ func (c *bwrapConfig) userNamespace() []sandbox.Option {
 		targetGID = c.GID
 	}
 
-	// When running under sudo (e.g. in CI tests), SUDO_UID/SUDO_GID point to the true non-root workspace owner.
-	// When running without sudo, they gracefully fallback to the current host UID/GID.
-	sudoUID := getEnvUint32("SUDO_UID", uint32(hostUID))
-	sudoGID := getEnvUint32("SUDO_GID", uint32(hostGID))
-
 	uidMappings := []specs.LinuxIDMapping{
 		{ContainerID: uint32(targetUID), HostID: sudoUID, Size: 1},
 	}
@@ -199,27 +274,29 @@ func (c *bwrapConfig) userNamespace() []sandbox.Option {
 		{ContainerID: uint32(targetGID), HostID: sudoGID, Size: 1},
 	}
 
-	// When runsc is executed by root (hostUID == 0), gVisor's Gofer initialization requires Container 0:0
-	// to be mapped to Host 0:0 so the Gofer process can successfully call setuid(0)/setgid(0).
-	// TODO(gvisor.dev/issue/13747): Have the sandbox bindings add the 0:0 mapping for root sandboxes with a user namespace.
-	if hostUID == 0 {
-		if targetUID != 0 {
-			uidMappings = append(uidMappings, specs.LinuxIDMapping{ContainerID: 0, HostID: 0, Size: 1})
-		}
-		if targetGID != 0 {
-			gidMappings = append(gidMappings, specs.LinuxIDMapping{ContainerID: 0, HostID: 0, Size: 1})
-		}
-	}
-
-	return []sandbox.Option{
+	opts := []sandbox.Option{
 		sandbox.WithUser(uint32(targetUID), uint32(targetGID)),
 		sandbox.WithIDMappings(uidMappings, gidMappings),
 	}
+
+	// A sandbox created by root must map container UID 0 and GID 0. Map them
+	// to host root.
+	if hostUID == 0 {
+		// Without SUDO_UID and SUDO_GID, the command's own IDs map to host ID 0,
+		// which container ID 0 then cannot use.
+		if targetUID != 0 && sudoUID == 0 {
+			return nil, fmt.Errorf("bwrap: --uid %d as root requires SUDO_UID to name a non-root user", targetUID)
+		}
+		if targetGID != 0 && sudoGID == 0 {
+			return nil, fmt.Errorf("bwrap: --gid %d as root requires SUDO_GID to name a non-root group", targetGID)
+		}
+		opts = append(opts, sandbox.WithHostRootIDMapping())
+	}
+	return opts, nil
 }
 
-// sandboxOptions translates the parsed bubblewrap configuration into options
-// for the sandbox bindings.
-func (c *bwrapConfig) sandboxOptions() ([]sandbox.Option, error) {
+// prepareSandbox validates the sandbox options before creating host directories.
+func (c *bwrapConfig) prepareSandbox() ([]sandbox.Option, error) {
 	if c.UID != -1 && !c.UnshareUser {
 		return nil, fmt.Errorf("bwrap: Specifying --uid requires --unshare-user")
 	}
@@ -240,7 +317,6 @@ func (c *bwrapConfig) sandboxOptions() ([]sandbox.Option, error) {
 	opts := []sandbox.Option{
 		sandbox.WithID(generateUID()),
 		sandbox.WithWorkingDir(cwd),
-		sandbox.WithCapabilities(specutils.AllCapabilities()),
 		// A bubblewrap sandbox holds only what the command line asks for.
 		sandbox.WithoutLinuxSystemMounts(),
 		sandbox.WithoutHostBinaryMounts(),
@@ -270,18 +346,130 @@ func (c *bwrapConfig) sandboxOptions() ([]sandbox.Option, error) {
 	opts = append(opts, sandbox.WithMount(mounts...))
 
 	var namespaces []specs.LinuxNamespace
+	// Leave ownership unchanged without a user namespace. Otherwise the mapped
+	// user must own new host directories so it can enter them even with mode 0700.
+	dirUID, dirGID := -1, -1
 	if c.UnshareUser {
+		sudoUID, err := getEnvID("SUDO_UID", uint32(os.Getuid()))
+		if err != nil {
+			return nil, err
+		}
+		sudoGID, err := getEnvID("SUDO_GID", uint32(os.Getgid()))
+		if err != nil {
+			return nil, err
+		}
 		namespaces = append(namespaces, specs.LinuxNamespace{Type: specs.UserNamespace})
-		opts = append(opts, c.userNamespace()...)
+		userOpts, err := c.userNamespace(sudoUID, sudoGID)
+		if err != nil {
+			return nil, err
+		}
+		opts = append(opts, userOpts...)
+		dirUID, dirGID = int(sudoUID), int(sudoGID)
 	}
 	opts = append(opts, sandbox.WithNamespaces(namespaces...))
 
+	caps := specutils.AllCapabilities()
+	for _, capOp := range c.CapOps {
+		normCap, err := normalizeCap(capOp.Cap)
+		if err != nil {
+			return nil, err
+		}
+		switch capOp.Type {
+		case CapOpAdd:
+			addCapability(caps, normCap)
+		case CapOpDrop:
+			dropCapability(caps, normCap)
+		}
+	}
+	opts = append(opts, sandbox.WithCapabilities(caps))
+
+	if err := c.makeHostDirs(dirUID, dirGID); err != nil {
+		return nil, err
+	}
 	return opts, nil
+}
+
+// makeHostDirs applies every --dir that a bind mount backs, as bubblewrap's
+// --dir would inside the sandbox: an existing directory is left as it
+// is, a missing one is created along with its parents, and a missing one
+// under a read-only bind fails with EROFS. The directories outlive the
+// sandbox, as they do with bubblewrap.
+func (c *bwrapConfig) makeHostDirs(uid, gid int) error {
+	for _, d := range c.HostDirs {
+		if err := d.make(uid, gid); err != nil {
+			return fmt.Errorf("bwrap: Can't mkdir %s: %v", d.Dest, err)
+		}
+	}
+	return nil
+}
+
+// make creates d on the host unless it already exists. Every directory it
+// creates is handed to uid:gid.
+func (d HostDir) make(uid, gid int) error {
+	if info, err := os.Stat(d.Path); err == nil {
+		if !info.IsDir() {
+			return unix.ENOTDIR
+		}
+		return nil
+	}
+	if d.ReadOnly {
+		return unix.EROFS
+	}
+	// Collect the missing parents, nearest first, then create them from the
+	// top down.
+	var parents []string
+	for p := filepath.Dir(d.Path); p != "/"; p = filepath.Dir(p) {
+		if _, err := os.Stat(p); err == nil {
+			break
+		}
+		parents = append(parents, p)
+	}
+	for i := len(parents) - 1; i >= 0; i-- {
+		if err := mkdir(parents[i], d.parentPerms(), uid, gid); err != nil {
+			return err
+		}
+	}
+	return mkdir(d.Path, d.Perms, uid, gid)
+}
+
+// parentPerms returns the mode bubblewrap gives the parents it creates for d:
+// 0755, minus the group and other bits that d itself does not grant.
+func (d HostDir) parentPerms() uint32 {
+	perms := uint32(0755)
+	if d.Perms&0070 == 0 {
+		perms &^= 0050
+	}
+	if d.Perms&0007 == 0 {
+		perms &^= 0005
+	}
+	return perms
+}
+
+// mkdir creates path with mode perms and hands it to uid:gid. bubblewrap
+// clears its umask while it sets up the sandbox, so the umask runsc inherits
+// must not narrow perms: a chmod after mkdir(2) restores any bits it masked,
+// keeping a setgid bit inherited from the parent as mkdir(2) would. A path
+// that appeared in the meantime is left as it is.
+func mkdir(path string, perms uint32, uid, gid int) error {
+	if err := unix.Mkdir(path, perms); err != nil {
+		if errors.Is(err, unix.EEXIST) {
+			return nil
+		}
+		return err
+	}
+	if err := os.Chown(path, uid, gid); err != nil {
+		return err
+	}
+	var st unix.Stat_t
+	if err := unix.Stat(path, &st); err != nil {
+		return err
+	}
+	return unix.Chmod(path, perms|st.Mode&unix.S_ISGID)
 }
 
 // do runs the command in a gVisor sandbox and records its exit status.
 func do(ctx context.Context, c *bwrapConfig, waitStatus *unix.WaitStatus) subcommands.ExitStatus {
-	opts, err := c.sandboxOptions()
+	opts, err := c.prepareSandbox()
 	if err != nil {
 		return util.Errorf("%v", err)
 	}
@@ -300,9 +488,22 @@ func do(ctx context.Context, c *bwrapConfig, waitStatus *unix.WaitStatus) subcom
 		}
 	}()
 
-	res, err := sb.Exec(ctx, c.Args,
+	execOpts := []sandbox.ExecOption{
 		sandbox.WithExecStdio(os.Stdin, os.Stdout, os.Stderr),
-		sandbox.WithExecSignalRelay())
+		sandbox.WithExecSignalRelay(),
+	}
+	if c.AsPID1 {
+		execOpts = append(execOpts, sandbox.WithExecNewPIDNamespace())
+	}
+	argv := c.Args
+	if c.hasArgv0 {
+		// bwrap names the program with COMMAND and lets --argv0 replace argv[0],
+		// so pass the program path separately from the argv it runs with.
+		execOpts = append(execOpts, sandbox.WithExecPath(argv[0]))
+		argv = append([]string{c.Argv0}, argv[1:]...)
+	}
+
+	res, err := sb.Exec(ctx, argv, execOpts...)
 	if err != nil {
 		return util.Errorf("bwrap: %v", err)
 	}
@@ -310,15 +511,22 @@ func do(ctx context.Context, c *bwrapConfig, waitStatus *unix.WaitStatus) subcom
 	return subcommands.ExitSuccess
 }
 
-// getEnvUint32 parses an environment variable as a user or group ID, returning
-// fallback if empty, negative, out of range, or otherwise invalid.
-func getEnvUint32(key string, fallback uint32) uint32 {
-	if s := os.Getenv(key); s != "" {
-		if v, err := strconv.ParseUint(s, 10, 32); err == nil {
-			return uint32(v)
-		}
+// getEnvID returns fallback when the variable is unset. Invalid IDs
+// must not silently select a different host user or group.
+func getEnvID(key string, fallback uint32) (uint32, error) {
+	s, ok := os.LookupEnv(key)
+	if !ok {
+		return fallback, nil
 	}
-	return fallback
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%s=%q: %w", key, s, err)
+	}
+	// Linux reserves the all-ones ID; it cannot identify a host user or group.
+	if v < 0 || v >= math.MaxUint32 {
+		return 0, fmt.Errorf("%s=%q: %w", key, s, strconv.ErrRange)
+	}
+	return uint32(v), nil
 }
 
 func (c *bwrapConfig) resolveEnv() {
@@ -337,4 +545,81 @@ func (c *bwrapConfig) resolveEnv() {
 		}
 	}
 	c.Env = env
+}
+
+// normalizeCap normalizes a capability name to uppercase and prepends "CAP_"
+// if necessary. "ALL" is treated as a special CLI keyword and returned as-is.
+func normalizeCap(capName string) (string, error) {
+	normCap := strings.ToUpper(strings.TrimSpace(capName))
+	if normCap != "ALL" {
+		if !strings.HasPrefix(normCap, "CAP_") {
+			normCap = "CAP_" + normCap
+		}
+		if !isKnownCapability(normCap) {
+			return "", fmt.Errorf("bwrap: unknown cap: %s", capName)
+		}
+	}
+	return normCap, nil
+}
+
+// isKnownCapability checks if capName is a valid Linux capability known to gVisor.
+func isKnownCapability(capName string) bool {
+	for _, c := range specutils.AllCapabilities().Bounding {
+		if c == capName {
+			return true
+		}
+	}
+	return false
+}
+
+// addCapability adds a single capability to all 5 capability sets.
+// This is used by bwrap to support re-adding capabilities after --cap-drop ALL.
+// If capName is "ALL" (a CLI keyword for --cap-add ALL), every capability is
+// restored, which is a no-op unless a previous --cap-drop removed some.
+func addCapability(caps *specs.LinuxCapabilities, capName string) {
+	if capName == "ALL" {
+		*caps = *specutils.AllCapabilities()
+		return
+	}
+
+	addUnique := func(set []string) []string {
+		for _, c := range set {
+			if c == capName {
+				return set
+			}
+		}
+		return append(set, capName)
+	}
+	caps.Bounding = addUnique(caps.Bounding)
+	caps.Effective = addUnique(caps.Effective)
+	caps.Inheritable = addUnique(caps.Inheritable)
+	caps.Permitted = addUnique(caps.Permitted)
+	caps.Ambient = addUnique(caps.Ambient)
+}
+
+// dropCapability removes a capability from all 5 capability sets.
+//
+// If capName is "ALL" (a CLI keyword for --cap-drop ALL), all capability
+// sets are cleared. This logic is kept in bwrap rather than specutils because
+// "ALL" is not a valid Linux capability name, and bwrap uniquely supports
+// dropping all capabilities and subsequently re-adding specific ones via --cap-add.
+func dropCapability(caps *specs.LinuxCapabilities, capName string) {
+	if capName == "ALL" {
+		caps.Bounding = nil
+		caps.Effective = nil
+		caps.Inheritable = nil
+		caps.Permitted = nil
+		caps.Ambient = nil
+		return
+	}
+	specutils.DropCapability(caps, capName)
+}
+
+// takePerms returns the pending --perms value if one was given, otherwise nil,
+// and clears the pending value either way. A nil result leaves the mount at the
+// filesystem's own default mode, which is 01777 for tmpfs.
+func (c *bwrapConfig) takePerms() *uint32 {
+	perms := c.nextPerms
+	c.nextPerms = nil
+	return perms
 }

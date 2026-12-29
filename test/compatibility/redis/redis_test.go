@@ -15,7 +15,7 @@
 // Package redis is a gVisor compatibility test for Redis.
 //
 // The Redis version under test is pinned in
-// images/compatibility/redis/redis/Dockerfile.
+// MODULE.bazel.
 package redis
 
 import (
@@ -81,7 +81,7 @@ func TestRedis(t *testing.T) {
 }
 
 func TestMain(m *testing.M) {
-	dockerutil.EnsureSupportedDockerVersion()
 	flag.Parse()
+	dockerutil.EnsureSupportedDockerVersion()
 	os.Exit(m.Run())
 }

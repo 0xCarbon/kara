@@ -48,12 +48,12 @@
 //
 // Lock order:
 //
-//	kernel.CgroupRegistry.mu
-//		kernfs.filesystem.mu
-//		kernel.TaskSet.mu
-//	  	kernel.Task.mu
-//	    	cgroupfs.filesystem.tasksMu.
-//	      	cgroupfs.dir.OrderedChildren.mu
+//	kernfs.filesystem.mu
+//	kernel.TaskSet.mu
+//	  kernel.Task.mu
+//	    cgroupfs.filesystem.tasksMu
+//	      cgroupfs.dir.OrderedChildren.mu
+//	    kernel.CgroupRegistry.mu
 package cgroupfs
 
 import (
@@ -186,6 +186,14 @@ func (fs *filesystem) RootCgroup() kernel.Cgroup {
 	return kernel.Cgroup{
 		Dentry:     fs.root,
 		CgroupImpl: fs.root.Inode().(kernel.CgroupImpl),
+	}
+}
+
+// EffectiveRootCgroup implements kernel.cgroupFS.EffectiveRootCgroup.
+func (fs *filesystem) EffectiveRootCgroup() kernel.Cgroup {
+	return kernel.Cgroup{
+		Dentry:     fs.effectiveRoot,
+		CgroupImpl: fs.effectiveRoot.Inode().(kernel.CgroupImpl),
 	}
 }
 
@@ -398,7 +406,7 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	}
 
 	// Move all existing tasks to the root of the new hierarchy.
-	k.PopulateNewCgroupHierarchy(fs.effectiveRootCgroup())
+	k.PopulateNewCgroupHierarchy(fs.EffectiveRootCgroup())
 
 	return fs.VFSFilesystem(), rootD.VFSDentry(), nil
 }
@@ -428,8 +436,8 @@ func (fs *filesystem) prepareInitialCgroup(ctx context.Context, vfsObj *vfs.Virt
 
 	ownerCreds := auth.CredentialsFromContext(ctx).Fork()
 	if idata.InitialCgroup.SetOwner {
-		ownerCreds.EffectiveKUID = idata.InitialCgroup.UID
-		ownerCreds.EffectiveKGID = idata.InitialCgroup.GID
+		ownerCreds.FilesystemKUID = idata.InitialCgroup.UID
+		ownerCreds.FilesystemKGID = idata.InitialCgroup.GID
 	}
 	mode := defaultDirMode
 	if idata.InitialCgroup.SetMode {
@@ -456,17 +464,13 @@ func (fs *filesystem) prepareInitialCgroup(ctx context.Context, vfsObj *vfs.Virt
 	return nil
 }
 
-func (fs *filesystem) effectiveRootCgroup() kernel.Cgroup {
-	return kernel.Cgroup{
-		Dentry:     fs.effectiveRoot,
-		CgroupImpl: fs.effectiveRoot.Inode().(kernel.CgroupImpl),
-	}
-}
-
 // Release implements vfs.FilesystemImpl.Release.
 func (fs *filesystem) Release(ctx context.Context) {
 	k := kernel.KernelFromContext(ctx)
 	r := k.CgroupRegistry()
+
+	// Remove registry entries for cgroups still owned by this filesystem.
+	fs.removeCgroupsFromRegistry(r)
 
 	if fs.hierarchyID != kernel.InvalidCgroupHierarchyID {
 		k.ReleaseCgroupHierarchy(fs.hierarchyID)
@@ -479,6 +483,27 @@ func (fs *filesystem) Release(ctx context.Context) {
 
 	fs.Filesystem.VFSFilesystem().VirtualFilesystem().PutAnonBlockDevMinor(fs.devMinor)
 	fs.Filesystem.Release(ctx)
+}
+
+// removeCgroupsFromRegistry removes each cgroup in fs.root from the registry.
+func (fs *filesystem) removeCgroupsFromRegistry(r *kernel.CgroupRegistry) {
+	if fs.root == nil {
+		return
+	}
+	rootInode, ok := fs.root.Inode().(*cgroupInode)
+	if !ok {
+		return
+	}
+	var walk func(c *cgroupInode)
+	walk = func(c *cgroupInode) {
+		r.RemoveCgroup(c.id)
+		c.dir.forEachChildDir(func(child *dir) {
+			if child.cgi != nil {
+				walk(child.cgi)
+			}
+		})
+	}
+	walk(rootInode)
 }
 
 // MountOptions implements vfs.FilesystemImpl.MountOptions.

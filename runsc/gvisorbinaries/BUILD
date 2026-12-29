@@ -8,8 +8,11 @@ package(
 go_test(
     name = "gvisorbinaries_test",
     size = "small",
-    srcs = ["resolver_test.go"],
-    library = ":gvisorbinaries",
+    srcs = [
+        "gvisorbinaries_test.go",
+        "resolver_test.go",
+    ],
+    embed = [":gvisorbinaries"],
     deps = [
         "//runsc/config",
         "//runsc/version",
@@ -19,6 +22,7 @@ go_test(
 go_library(
     name = "gvisorbinaries",
     srcs = ["gvisorbinaries.go"],
+    importpath = "gvisor.dev/gvisor/runsc/gvisorbinaries",
     visibility = [
         "//visibility:public",
     ],

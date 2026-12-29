@@ -564,13 +564,13 @@ func TestABIDocMIDTableFreshness(t *testing.T) {
 	// handler table: no MID may exist without a handler slot, and the top MID
 	// must match the last table row.
 	rows := strings.Split(got, "\n")
-	if want := int(RenameAt2) + 1; len(rows) != want+2 { // +2 header lines
-		t.Errorf("generated table has %d rows; want %d MIDs (0..RenameAt2)", len(rows)-2, want)
+	if want := int(ConnectWithGroups) + 1; len(rows) != want+2 { // +2 header lines
+		t.Errorf("generated table has %d rows; want %d MIDs (0..ConnectWithGroups)", len(rows)-2, want)
 	}
-	if len(handlers) < int(RenameAt2)+1 {
-		t.Errorf("len(handlers) = %d; want >= %d", len(handlers), int(RenameAt2)+1)
+	if len(handlers) < int(ConnectWithGroups)+1 {
+		t.Errorf("len(handlers) = %d; want >= %d", len(handlers), int(ConnectWithGroups)+1)
 	}
-	fmt.Fprintf(os.Stderr, "ABI freshness: %d MIDs, top = RenameAt2 (%d)\n", len(rows)-2, RenameAt2)
+	fmt.Fprintf(os.Stderr, "ABI freshness: %d MIDs, top = ConnectWithGroups (%d)\n", len(rows)-2, ConnectWithGroups)
 }
 
 // extractMIDTableForTest re-implements abi_gen's table rendering (the tool is
